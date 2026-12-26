@@ -33,6 +33,8 @@ SOURCES = \
 	region.c \
 	registry.c \
 	request.c \
+	shared_surface.c \
+	shared_surface_broker.c \
 	security.h \
 	semaphore.c \
 	serial.c \
@@ -52,6 +54,6 @@ SOURCES = \
 	winstation.c
 
 UNIX_CFLAGS = $(INOTIFY_CFLAGS)
-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
+UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS) $(IGAMECX_IOSURFACE_LIBS)
 
 unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""

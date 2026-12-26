@@ -1243,7 +1243,8 @@ static pthread_mutex_t wgl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 NTSTATUS return_wow64_string( const void *str, PTR32 *wow64_str )
 {
-    struct opengl_wow64_str *ret = CONTAINING_RECORD( UlongToPtr( *wow64_str ), struct opengl_wow64_str, ptr );
+    struct opengl_wow64_str *ret = CONTAINING_RECORD( igamecx_guest_to_host32( *wow64_str ),
+                                                      struct opengl_wow64_str, ptr );
     SIZE_T max = ret->len;
 
     if (!str)
@@ -1257,6 +1258,16 @@ NTSTATUS return_wow64_string( const void *str, PTR32 *wow64_str )
 
     memcpy( ret->ptr, str, ret->len );
     return STATUS_SUCCESS;
+}
+
+void *wow64_buffer_pointer( TEB *teb, GLenum binding, PTR32 ptr )
+{
+    const struct opengl_funcs *funcs = teb->glTable;
+    GLint buffer = 0;
+
+    if (ptr < 0x10000) return ULongToPtr( ptr );
+    funcs->p_glGetIntegerv( binding, &buffer );
+    return buffer ? ULongToPtr( ptr ) : igamecx_guest_to_host32( ptr );
 }
 
 static GLuint get_target_name( TEB *teb, GLenum target )
@@ -1971,7 +1982,7 @@ void wow64_glNamedBufferStorageMemEXT( TEB *teb, GLuint name, GLsizeiptr size, G
 
 NTSTATUS wow64_thread_attach( void *args )
 {
-    return thread_attach( get_teb64( (ULONG_PTR)args ));
+    return thread_attach( args );
 }
 
 NTSTATUS wow64_process_detach( void *args )
@@ -2020,7 +2031,7 @@ NTSTATUS wow64_get_pixel_formats( void *args )
     {
         .teb = get_teb64(params32->teb),
         .hdc = ULongToPtr(params32->hdc),
-        .formats = ULongToPtr(params32->formats),
+        .formats = igamecx_guest_to_host32(params32->formats),
         .max_formats = params32->max_formats,
     };
     NTSTATUS status;

@@ -55,6 +55,15 @@ ALL_SYSCALLS
 __ASM_GLOBAL_FUNC( __chkstk, "ret" );
 
 
+__ASM_GLOBAL_FUNC( __wine_igamecx_raise_exception,
+                   "sub $0x28,%rsp\n\t"
+                   __ASM_SEH(".seh_stackalloc 0x28\n\t")
+                   __ASM_SEH(".seh_endprologue\n\t")
+                   "call " __ASM_NAME("NtRaiseException") "\n\t"
+                   "movl %eax,%ecx\n\t"
+                   "call " __ASM_NAME("RtlRaiseStatus") "\n\t"
+                   "ud2" );
+
 __ASM_GLOBAL_FUNC( relay_call,
                    "pushq %rbp\n\t"
                    __ASM_SEH(".seh_pushreg %rbp\n\t")
@@ -1104,9 +1113,56 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
 /******************************************************************
  *		LdrInitializeThunk (NTDLL.@)
  */
+extern void igamecx_defer_spawn_rpcss(void);
+extern void igamecx_defer_spawn_plugplay(void);
+extern void igamecx_ntoskrnl_device_loop_diag(void);
+extern void igamecx_ntoskrnl_winebus_bootstrap(void);
+extern NTSTATUS igamecx_nsi_session_bootstrap(void *);
+#ifdef IGAMECX_NSI_RACE_TEST
+struct igamecx_nsi_race_call
+{
+    ULONG generation, pid, tid, session;
+    ULONG_PTR module_base;
+    LONG call_id;
+    ULONG owner_gate, route_gate, skip_gate, initial_gate, once_gate;
+};
+extern void igamecx_nsi_race_transition_receipt(const void *, const char *, NTSTATUS);
+#endif
+
 void WINAPI LdrInitializeThunk( CONTEXT *context, ULONG_PTR unk2, ULONG_PTR unk3, ULONG_PTR unk4 )
 {
+#ifdef IGAMECX_NSI_RACE_TEST
+    struct igamecx_nsi_race_call nsi_race_call;
+#endif
     loader_init( context, (void **)&context->Rcx );
+
+    {
+        NTSTATUS nsi_status;
+#ifdef IGAMECX_NSI_RACE_TEST
+        nsi_status = igamecx_nsi_session_bootstrap( &nsi_race_call );
+        igamecx_nsi_race_transition_receipt( &nsi_race_call, "bootstrap-return", nsi_status );
+#else
+        nsi_status = igamecx_nsi_session_bootstrap( NULL );
+#endif
+        if (nsi_status != STATUS_SUCCESS && nsi_status != STATUS_NOT_SUPPORTED)
+        {
+            NtTerminateProcess( 0, nsi_status );
+            for (;;) NtTerminateProcess( GetCurrentProcess(), nsi_status );
+        }
+    }
+
+    igamecx_defer_spawn_rpcss();
+
+    igamecx_defer_spawn_plugplay();
+
+    igamecx_ntoskrnl_device_loop_diag();
+
+    igamecx_ntoskrnl_winebus_bootstrap();
+
+#ifdef IGAMECX_NSI_RACE_TEST
+    igamecx_nsi_race_transition_receipt( &nsi_race_call, "before-signal-start-thread", STATUS_SUCCESS );
+#endif
+
     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context->Rcx, (void *)context->Rdx );
     signal_start_thread( context );
 }

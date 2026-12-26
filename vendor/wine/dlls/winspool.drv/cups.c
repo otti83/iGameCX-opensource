@@ -42,6 +42,9 @@
 #endif
 
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #define GetCurrentProcess GetCurrentProcess_Mac
 #define GetCurrentThread GetCurrentThread_Mac
 #define GetProcessInformation GetProcessInformation_Mac
@@ -69,6 +72,10 @@
 #include "wine/unixlib.h"
 
 #include "wspool.h"
+
+#include "wine/igamecx_guest_ptr.h"
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
 
 WINE_DEFAULT_DEBUG_CHANNEL(winspool);
 
@@ -318,7 +325,7 @@ static NTSTATUS get_ppd( void *args )
 
 static NTSTATUS get_default_page_size( void *args )
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const struct get_default_page_size_params *params = args;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
     PMPrintSession session = NULL;

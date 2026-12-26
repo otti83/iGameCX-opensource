@@ -24,6 +24,8 @@
 #endif
 
 #include <assert.h>
+#include <unistd.h>
+#include <pthread.h>
 
 #include "ntstatus.h"
 #include "ntgdi_private.h"
@@ -31,6 +33,7 @@
 #include "wine/opengl_driver.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 
@@ -622,10 +625,10 @@ WND *get_win_ptr( HWND hwnd )
 {
     WND *win;
 
-    if ((win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW )) == WND_OTHER_PROCESS)
-    {
-        if (is_desktop_window( hwnd )) win = WND_DESKTOP;
-    }
+    win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW );
+
+    if ((win == WND_OTHER_PROCESS || !win) && is_desktop_window( hwnd )) win = WND_DESKTOP;
+
     return win;
 }
 
@@ -2266,6 +2269,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
                                                   struct window_rects *rects, RECT *surface_rect )
 {
     BOOL shaped, needs_surface, create_opaque, is_layered, is_child;
+    const char *surface_reason = "style-hidden";
     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
     struct window_surface *new_surface;
     struct window_rects monitor_rects;
@@ -2288,14 +2292,16 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     if (is_child) monitor_rects = map_dpi_window_rects( *rects, get_thread_dpi() * scale.den, scale.num );
     else monitor_rects = map_window_rects_virt_to_raw( *rects, get_thread_dpi() );
 
-    if (!user_driver->pWindowPosChanging( hwnd, swp_flags, shaped, &monitor_rects )) needs_surface = FALSE;
-    else if (is_child) needs_surface = FALSE;
-    else if (swp_flags & SWP_HIDEWINDOW) needs_surface = FALSE;
-    else if (swp_flags & SWP_SHOWWINDOW) needs_surface = TRUE;
-    else needs_surface = !!(style & WS_VISIBLE);
+    if (!user_driver->pWindowPosChanging( hwnd, swp_flags, shaped, &monitor_rects ))
+        needs_surface = FALSE, surface_reason = "driver-rejected";
+    else if (is_child) needs_surface = FALSE, surface_reason = "child";
+    else if (swp_flags & SWP_HIDEWINDOW) needs_surface = FALSE, surface_reason = "hide";
+    else if (swp_flags & SWP_SHOWWINDOW) needs_surface = TRUE, surface_reason = "show";
+    else if ((needs_surface = !!(style & WS_VISIBLE))) surface_reason = "visible-style";
 
     if (!is_child) rects->visible = get_visible_rect( hwnd, shaped, style, ex_style, rects );
-    if (!get_surface_rect( &rects->visible, surface_rect )) needs_surface = FALSE;
+    if (!get_surface_rect( &rects->visible, surface_rect ))
+        needs_surface = FALSE, surface_reason = "surface-rect-failed";
     if (!get_default_window_surface( hwnd, surface_rect, &new_surface )) return NULL;
 
     is_layered = new_surface && new_surface->alpha_mask;
@@ -2308,8 +2314,35 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     }
     else if (!create_opaque && is_layered) create_layered = TRUE;
 
-    if (IsRectEmpty( surface_rect )) needs_surface = FALSE;
-    else if (create_layered || is_layered) needs_surface = TRUE;
+    if (IsRectEmpty( surface_rect )) needs_surface = FALSE, surface_reason = "empty-surface-rect";
+    else if (create_layered || is_layered) needs_surface = TRUE, surface_reason = "layered";
+
+    {
+        static int enabled = -1;
+        static unsigned int count;
+        if (enabled < 0)
+        {
+            const char *e = getenv( "IGAMECX_WINTREE" );
+            enabled = e && atoi( e ) >= 2;
+        }
+        if (enabled && count++ < 512)
+            fprintf( stderr, "[iGameCX SURFACE] pid=%u hwnd=%p parent=%p style=%#x ex=%#x "
+                     "swp=%#x child=%u shaped=%u layered_req=%u old=%s needs=%u reason=%s "
+                     "window=(%d,%d)-(%d,%d) client=(%d,%d)-(%d,%d) "
+                     "visible=(%d,%d)-(%d,%d) surface=(%d,%d)-(%d,%d)\n",
+                     (unsigned int)getpid(), hwnd, parent, style, ex_style,
+                     swp_flags, is_child, shaped, create_layered,
+                     new_surface == &dummy_surface ? "dummy" : new_surface ? "driver" : "parent",
+                     needs_surface, surface_reason,
+                     (int)rects->window.left, (int)rects->window.top,
+                     (int)rects->window.right, (int)rects->window.bottom,
+                     (int)rects->client.left, (int)rects->client.top,
+                     (int)rects->client.right, (int)rects->client.bottom,
+                     (int)rects->visible.left, (int)rects->visible.top,
+                     (int)rects->visible.right, (int)rects->visible.bottom,
+                     (int)surface_rect->left, (int)surface_rect->top,
+                     (int)surface_rect->right, (int)surface_rect->bottom );
+    }
 
     if (needs_surface)
         create_window_surface( hwnd, create_layered, surface_rect, scale, &new_surface );
@@ -5871,7 +5904,18 @@ static WND *create_window_handle( HWND parent, HWND owner, UNICODE_STRING *name,
             else assert( full_parent == thread_info->top_window );
             if (!thread_info->top_window) ERR_(win)( "failed to create desktop window\n" );
             else user_driver->pSetDesktopWindow( thread_info->top_window );
-            register_builtin_classes();
+            if (!register_builtin_classes())
+            {
+                thread_info->top_window = 0;
+                SERVER_START_REQ( destroy_window )
+                {
+                    req->handle = wine_server_user_handle( handle );
+                    wine_server_call( req );
+                }
+                SERVER_END_REQ;
+                free( win );
+                return NULL;
+            }
         }
         else  /* HWND_MESSAGE parent */
         {
@@ -5972,10 +6016,48 @@ static void map_dpi_create_struct( CREATESTRUCTW *cs, UINT dpi_to )
     cs->cy = rect.bottom - rect.top;
 }
 
-/***********************************************************************
- *           NtUserCreateWindowEx (win32u.@)
- */
-HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+static pthread_once_t igx_create_trace_once = PTHREAD_ONCE_INIT;
+static BOOL igx_create_trace_enabled;
+static BOOL igx_popup_wait_enabled;
+static DWORD igx_popup_wait_tid;
+static unsigned int igx_popup_wait_count;
+static unsigned int igx_create_trace_count;
+static HWND igx_create_trace_root;
+static __thread unsigned int igx_create_trace_seq, igx_create_trace_depth;
+
+static void igx_create_trace_init(void)
+{
+    const char *value = getenv( "IGAMECX_CREATEWINDOW_TRACE" );
+    igx_create_trace_enabled = value && !strcmp( value, "1" );
+    value = getenv( "IGAMECX_POPUP_WAIT_TRACE" );
+    igx_popup_wait_enabled = value && !strcmp( value, "1" );
+}
+
+unsigned int igx_popup_wait_begin( DWORD count, DWORD timeout, DWORD mask, DWORD flags )
+{
+    unsigned int seq;
+    if (__atomic_load_n( &igx_popup_wait_tid, __ATOMIC_RELAXED ) !=
+        HandleToULong(NtCurrentTeb()->ClientId.UniqueThread)) return 0;
+    if (igx_popup_wait_count >= 1536) return 0;
+    seq = ++igx_popup_wait_count;
+    if (seq > 8 && seq % 64) return 0;
+    ERR( "IGX_POPUP_WAIT pid=%lu tid=%lu seq=%u enter count=%lu timeout=%lu mask=%lx flags=%lx\n",
+         (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+         (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread),
+         seq, (unsigned long)count, (unsigned long)timeout, (unsigned long)mask, (unsigned long)flags );
+    return seq;
+}
+
+static void igx_create_trace( const char *phase, HWND hwnd, HWND parent )
+{
+    if (!igx_create_trace_seq) return;
+    ERR( "IGX_CREATE pid=%lu tid=%lu seq=%u depth=%u phase=%s hwnd=%p parent=%p\n",
+         (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+         (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread),
+         igx_create_trace_seq, igx_create_trace_depth, phase, hwnd, parent );
+}
+
+static HWND create_window_ex_impl( DWORD ex_style, UNICODE_STRING *class_name,
                                   UNICODE_STRING *version, UNICODE_STRING *window_name,
                                   DWORD style, INT x, INT y, INT cx, INT cy,
                                   HWND parent, HMENU menu, HINSTANCE class_instance, void *params,
@@ -5991,6 +6073,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     INT sw = SW_SHOW;
     RECT surface_rect;
     UINT context;
+    LRESULT create_result;
     WND *win;
 
     TRACE( "ex_style %#x, class_name %s, version %s, window_name %s, style %#x, x %u, y %u, cx %u, cy %u, "
@@ -6057,6 +6140,13 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
                                       &cs, ansi, style, ex_style )))
         return 0;
     hwnd = win->handle;
+    if (igx_create_trace_seq && cx == 705 && cy == 440 && !(style & WS_CHILD))
+    {
+        HWND expected = 0;
+        __atomic_compare_exchange_n( &igx_create_trace_root, &expected, hwnd, FALSE,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+    }
+    igx_create_trace( "handle", hwnd, parent );
 
     /* Fill the window structure */
 
@@ -6181,7 +6271,10 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     /* send WM_NCCREATE */
 
     TRACE( "hwnd %p cs %d,%d %dx%d %s\n", hwnd, cs.x, cs.y, cs.cx, cs.cy, debugstr_window_rects(&new_rects) );
-    if (!send_message_timeout( hwnd, WM_NCCREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi ))
+    igx_create_trace( "NCCREATE-enter", hwnd, parent );
+    create_result = send_message_timeout( hwnd, WM_NCCREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi );
+    igx_create_trace( "NCCREATE-return", hwnd, parent );
+    if (!create_result)
     {
         WARN( "%p: aborted by WM_NCCREATE\n", hwnd );
         goto failed;
@@ -6216,7 +6309,10 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
     else goto failed;
 
     /* send WM_CREATE */
-    if (send_message_timeout( hwnd, WM_CREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi ) == -1)
+    igx_create_trace( "CREATE-enter", hwnd, parent );
+    create_result = send_message_timeout( hwnd, WM_CREATE, 0, (LPARAM)&cs, SMTO_NORMAL, 0, ansi );
+    igx_create_trace( "CREATE-return", hwnd, parent );
+    if (create_result == -1)
         goto failed;
 
     /* call the driver */
@@ -6296,6 +6392,46 @@ failed:
     destroy_window( hwnd );
     set_thread_dpi_awareness_context( context );
     return 0;
+}
+
+/***********************************************************************
+ *           NtUserCreateWindowEx (win32u.@)
+ */
+HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+                                  UNICODE_STRING *version, UNICODE_STRING *window_name,
+                                  DWORD style, INT x, INT y, INT cx, INT cy,
+                                  HWND parent, HMENU menu, HINSTANCE class_instance, void *params,
+                                  DWORD flags, HINSTANCE instance, const WCHAR *class, BOOL ansi )
+{
+    unsigned int saved_seq = igx_create_trace_seq, saved_depth = igx_create_trace_depth;
+    HWND result, root;
+    BOOL selected = FALSE;
+
+    pthread_once( &igx_create_trace_once, igx_create_trace_init );
+    if (igx_create_trace_enabled)
+    {
+        root = __atomic_load_n( &igx_create_trace_root, __ATOMIC_RELAXED );
+        selected = saved_seq || (!root && cx == 705 && cy == 440 && !(style & WS_CHILD)) ||
+                   (root && parent && (parent == root || NtUserGetAncestor( parent, GA_ROOT ) == root));
+    }
+    igx_create_trace_seq = selected ? __atomic_add_fetch( &igx_create_trace_count, 1, __ATOMIC_RELAXED ) : 0;
+    if (igx_create_trace_seq > 32) igx_create_trace_seq = 0;
+    igx_create_trace_depth = saved_depth + 1;
+    igx_create_trace( "enter", 0, parent );
+    result = create_window_ex_impl( ex_style, class_name, version, window_name, style,
+                                   x, y, cx, cy, parent, menu, class_instance, params,
+                                   flags, instance, class, ansi );
+    igx_create_trace( result ? "return-ok" : "return-failed", result, parent );
+    if (igx_popup_wait_enabled && result && cx == 705 && cy == 440 && !(style & WS_CHILD))
+    {
+        DWORD expected = 0;
+        __atomic_compare_exchange_n( &igx_popup_wait_tid, &expected,
+                                     HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), FALSE,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+    }
+    igx_create_trace_seq = saved_seq;
+    igx_create_trace_depth = saved_depth;
+    return result;
 }
 
 static void *get_dialog_info( HWND hwnd )

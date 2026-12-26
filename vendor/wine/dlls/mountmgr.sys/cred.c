@@ -28,6 +28,9 @@
 #include <stdlib.h>
 
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <CoreFoundation/CFString.h>
 #define LoadResource mac_LoadResource
 #define GetCurrentThread mac_GetCurrentThread
@@ -42,7 +45,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 
 #define TICKSPERSEC        10000000
 #define SECSPERDAY         86400

@@ -6,6 +6,12 @@
 @ stdcall BTCpuSetContext(long long ptr ptr)
 @ stdcall -norelay BTCpuSimulate()
 @ stdcall BTCpuTurboThunkControl(long)
+@ stdcall -arch=arm64 BTCpuGetGuestBase()
+@ stdcall -arch=arm64 BTCpuThreadInit()
+@ stdcall -arch=arm64 BTCpuThreadTerm(long long)
+@ stdcall -arch=arm64 BTCpuFlushInstructionCache2(ptr long)
+@ stdcall -arch=arm64 BTCpuNotifyMemoryDirty(ptr long)
 #@ stub TurboDispatchJumpAddressEnd
 #@ stub TurboDispatchJumpAddressStart
 @ stdcall __wine_get_unix_opcode()
+@ stdcall -arch=arm64 IGXExceptionCopyV2(long ptr)

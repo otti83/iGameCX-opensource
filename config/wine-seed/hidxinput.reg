@@ -1,0 +1,20 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[System\\CurrentControlSet\\Services\\winehid] 1779173172
+#time=1dce75d019935f1
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\drivers\\winehid.sys"
+"DisplayName"="Wine HID minidriver"
+
+[System\\CurrentControlSet\\Services\\xinput] 1779173172
+#time=1dce75d019935f1
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\drivers\\winexinput.sys"
+"DisplayName"="Wine XInput compatible HID driver"

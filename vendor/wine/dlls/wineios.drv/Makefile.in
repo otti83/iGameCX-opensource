@@ -1,0 +1,11 @@
+MODULE    = wineios.drv
+UNIXLIB   = wineios.so
+UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
+
+SOURCES = \
+	cursor.c \
+	dllmain.c \
+	init.c \
+	opengl.c \
+	vulkan.c \
+	window.c

@@ -255,6 +255,20 @@ static const char *ntsyscall_names[] =
 #undef SYSCALL_ENTRY
 };
 
+BOOL ntdll_syscall_is( const void *func, enum ntdll_syscall_semantic semantic )
+{
+    switch (semantic)
+    {
+    case NTDLL_SYSCALL_NT_CONTINUE:               return func == (const void *)NtContinue;
+    case NTDLL_SYSCALL_NT_CONTINUE_EX:            return func == (const void *)NtContinueEx;
+    case NTDLL_SYSCALL_NT_RAISE_EXCEPTION:        return func == (const void *)NtRaiseException;
+    case NTDLL_SYSCALL_NT_GET_CONTEXT_THREAD:     return func == (const void *)NtGetContextThread;
+    case NTDLL_SYSCALL_NT_SET_CONTEXT_THREAD:     return func == (const void *)NtSetContextThread;
+    case NTDLL_SYSCALL_NT_CREATE_NAMED_PIPE_FILE: return func == (const void *)NtCreateNamedPipeFile;
+    }
+    return FALSE;
+}
+
 static const char **syscall_names[4] = { ntsyscall_names };
 static const char **usercall_names;
 

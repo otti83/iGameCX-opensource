@@ -1,0 +1,8 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[Software\\Microsoft\\Wow64\\x86] 0
+#time=0
+@="wow64cpu.dll"

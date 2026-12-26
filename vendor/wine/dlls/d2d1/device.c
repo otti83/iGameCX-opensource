@@ -189,6 +189,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     else
         ID3D11DeviceContext1_Draw(context, index_count, 0);
 
+    ID3D11DeviceContext1_ClearState(context);
     ID3D11DeviceContext1_SwapDeviceContextState(context, prev_state, NULL);
     ID3D11DeviceContext1_Release(context);
     ID3DDeviceContextState_Release(prev_state);

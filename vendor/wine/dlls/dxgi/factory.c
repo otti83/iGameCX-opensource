@@ -77,7 +77,8 @@ static ULONG STDMETHODCALLTYPE dxgi_factory_Release(IWineDXGIFactory *iface)
         if (factory->device_window)
             DestroyWindow(factory->device_window);
 
-        wined3d_decref(factory->wined3d);
+        if (factory->wined3d)
+            wined3d_decref(factory->wined3d);
         wined3d_private_store_cleanup(&factory->private_store);
         free(factory);
     }
@@ -137,9 +138,14 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumAdapters1(IWineDXGIFactory *if
     if (!adapter)
         return DXGI_ERROR_INVALID_CALL;
 
-    wined3d_mutex_lock();
-    adapter_count = wined3d_get_adapter_count(factory->wined3d);
-    wined3d_mutex_unlock();
+    if (factory->d12mt_native)
+        adapter_count = 1;
+    else
+    {
+        wined3d_mutex_lock();
+        adapter_count = wined3d_get_adapter_count(factory->wined3d);
+        wined3d_mutex_unlock();
+    }
 
     if (adapter_idx >= adapter_count)
     {
@@ -177,6 +183,12 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_MakeWindowAssociation(IWineDXGIFac
 
     if (flags > DXGI_MWA_VALID)
         return DXGI_ERROR_INVALID_CALL;
+
+    if (factory->d12mt_native)
+    {
+        TRACE("d12mt-native association records no implicit Alt+Enter window handling.\n");
+        return S_OK;
+    }
 
     if (!window)
     {
@@ -305,6 +317,32 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForHwnd(IWineDXGIFa
 
     if (output)
         FIXME("Ignoring output %p.\n", output);
+
+    {
+        ID3D12CommandQueue *fe_queue;
+        if (SUCCEEDED(IUnknown_QueryInterface(device, &IID_D12MT_FEQueueAccess, (void **)&fe_queue)))
+        {
+            IWineDXGISwapChainFactory *fe_scf;
+            IDXGISwapChain1 *inner = NULL;
+
+            hr = ID3D12CommandQueue_QueryInterface(fe_queue, &IID_IWineDXGISwapChainFactory, (void **)&fe_scf);
+            if (SUCCEEDED(hr))
+            {
+                hr = IWineDXGISwapChainFactory_create_swapchain(fe_scf,
+                        (IDXGIFactory *)iface, window, desc, fullscreen_desc, output, &inner);
+                IWineDXGISwapChainFactory_Release(fe_scf);
+            }
+            else
+                ERR("FE queue does not answer IWineDXGISwapChainFactory (hr %#lx).\n", hr);
+            ID3D12CommandQueue_Release(fe_queue);
+
+            if (SUCCEEDED(hr) && inner)
+                hr = d3d11on12_swapchain_create(device, inner, desc->SwapEffect, swapchain);
+            if (inner)
+                IDXGISwapChain1_Release(inner);
+            return hr;
+        }
+    }
 
     if (SUCCEEDED(IUnknown_QueryInterface(device, &IID_IWineDXGISwapChainFactory, (void **)&swapchain_factory)))
     {
@@ -448,20 +486,29 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumAdapterByLuid(IWineDXGIFactory
 static HRESULT STDMETHODCALLTYPE dxgi_factory_EnumWarpAdapter(IWineDXGIFactory *iface,
         REFIID iid, void **adapter)
 {
-    IDXGIAdapter1 *adapter_object;
+    static LONG warned;
+    IDXGIAdapter *hw;
     HRESULT hr;
 
-    FIXME("iface %p, iid %s, adapter %p semi-stub, returning a hardware adapter.\n",
-            iface, debugstr_guid(iid), adapter);
+    TRACE("iface %p, iid %s, adapter %p.\n", iface, debugstr_guid(iid), adapter);
 
     if (!adapter)
-        return DXGI_ERROR_INVALID_CALL;
+        return E_INVALIDARG;
+    *adapter = NULL;
 
-    if (FAILED(hr = dxgi_factory_EnumAdapters1(iface, 0, &adapter_object)))
+    if (!InterlockedExchange(&warned, 1))
+        FIXME("iGameCX P6-198: no WARP adapter on this lane; returning the FIRST HARDWARE "
+              "ADAPTER instead, as DXVK does. Anything that believes this is a software "
+              "rasteriser will be wrong about that -- what it renders with is real hardware.\n");
+
+    if (FAILED(hr = IWineDXGIFactory_EnumAdapters(iface, 0, &hw)))
+    {
+        WARN("No hardware adapter either, hr %#lx.\n", hr);
         return hr;
+    }
 
-    hr = IDXGIAdapter1_QueryInterface(adapter_object, iid, adapter);
-    IDXGIAdapter1_Release(adapter_object);
+    hr = IDXGIAdapter_QueryInterface(hw, iid, adapter);
+    IDXGIAdapter_Release(hw);
     return hr;
 }
 
@@ -585,17 +632,36 @@ struct dxgi_factory *unsafe_impl_from_IDXGIFactory(IDXGIFactory *iface)
 
 static HRESULT dxgi_factory_init(struct dxgi_factory *factory, BOOL extended)
 {
+    HRESULT hr;
+
     factory->IWineDXGIFactory_iface.lpVtbl = &dxgi_factory_vtbl;
     factory->refcount = 1;
     wined3d_private_store_init(&factory->private_store);
 
-    wined3d_mutex_lock();
-    factory->wined3d = wined3d_create(0);
-    wined3d_mutex_unlock();
-    if (!factory->wined3d)
+    if (dxgi_d12mt_provider_requested()
+            && SUCCEEDED(hr = dxgi_d12mt_provider_get_snapshot(&factory->d12mt_snapshot)))
     {
-        wined3d_private_store_cleanup(&factory->private_store);
-        return DXGI_ERROR_UNSUPPORTED;
+        factory->d12mt_native = TRUE;
+        TRACE("Using d12mt-native DXGI adapter %s, LUID %08x:%08x.\n",
+                factory->d12mt_snapshot.name_utf8,
+                (unsigned int)factory->d12mt_snapshot.luid_high,
+                factory->d12mt_snapshot.luid_low);
+    }
+    else
+    {
+        if (dxgi_d12mt_provider_requested())
+        {
+            wined3d_private_store_cleanup(&factory->private_store);
+            return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+        }
+        wined3d_mutex_lock();
+        factory->wined3d = wined3d_create(0);
+        wined3d_mutex_unlock();
+        if (!factory->wined3d)
+        {
+            wined3d_private_store_cleanup(&factory->private_store);
+            return DXGI_ERROR_UNSUPPORTED;
+        }
     }
 
     factory->extended = extended;

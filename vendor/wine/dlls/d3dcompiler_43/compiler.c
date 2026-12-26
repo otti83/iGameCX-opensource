@@ -309,6 +309,7 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
         const void *secondary_data, SIZE_T secondary_data_size, ID3DBlob **shader_blob,
         ID3DBlob **messages_blob)
 {
+    static LONG igx_compile_count;
     struct d3dcompiler_include_from_file include_from_file;
     ID3DBlob *dummy_blob;
     HRESULT hr;
@@ -334,6 +335,24 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
 
     hr = vkd3d_D3DCompile2VKD3D(data, data_size, filename, macros, include, entry_point, profile, flags, effect_flags,
             secondary_flags, secondary_data, secondary_data_size, shader_blob, messages_blob, D3D_COMPILER_VERSION);
+    if (getenv("IGAMECX_D3DCOMPILER_TRACE") && InterlockedIncrement(&igx_compile_count) <= 12)
+    {
+        const BYTE *b = SUCCEEDED(hr) && *shader_blob ? ID3D10Blob_GetBufferPointer(*shader_blob) : NULL;
+        SIZE_T size = b ? ID3D10Blob_GetBufferSize(*shader_blob) : 0;
+        fprintf(stderr, "[iGameCX D3DCOMPILER] version=%u profile=%s entry=%s hr=%#lx size=%Iu sections=",
+                D3D_COMPILER_VERSION, profile ? profile : "(null)", entry_point ? entry_point : "(null)", hr, size);
+        if (b && size >= 32 && !memcmp(b, "DXBC", 4))
+        {
+            UINT count = *(const UINT *)(b + 28), i;
+            for (i = 0; i < count && 32 + 4 * i + 4 <= size; ++i)
+            {
+                UINT off = *(const UINT *)(b + 32 + 4 * i);
+                if (off + 4 <= size) fprintf(stderr, "%c%c%c%c%s", b[off], b[off+1], b[off+2], b[off+3],
+                                             i + 1 == count ? "" : ",");
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     if (SUCCEEDED(hr) && shader_blob == &dummy_blob)
         ID3D10Blob_Release(dummy_blob);
     return hr;

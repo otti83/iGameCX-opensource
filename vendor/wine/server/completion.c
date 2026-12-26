@@ -276,6 +276,16 @@ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_
 
     list_add_tail( &completion->queue, &msg->queue_entry );
     completion->depth++;
+    {
+        static int igx_iocp = -1;
+        if (igx_iocp < 0) { const char *e = getenv( "IGAMECX_IOCP_TRACE" ); igx_iocp = (e && *e == '1') ? 1 : 0; }
+        if (igx_iocp) {
+            int nwait = 0;
+            LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry ) nwait++;
+            fprintf( stderr, "[iGameCX IOCP] add comp=%p depth=%u waiters=%d status=%08x info=%08x\n",
+                     (void *)completion, completion->depth, nwait, status, (unsigned)information );
+        }
+    }
     LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
     {
         wake_up( &wait->obj, 1 );

@@ -23,6 +23,7 @@
 #include "user_private.h"
 #include "controls.h"
 #include "wine/debug.h"
+#include "wine/exception.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(class);
 
@@ -277,15 +278,62 @@ static void load_uxtheme(void)
 /***********************************************************************
  *           User32InitBuiltinClasses
  */
+static enum { BUILTINS_UNSTARTED, BUILTINS_REGISTERING, BUILTINS_CLASSES_READY,
+              BUILTINS_COMPLETE, BUILTINS_FAILED } builtin_state;
+
+struct builtin_init_lock
+{
+    ULONG_PTR cookie;
+    NTSTATUS unlock_status;
+    BOOL initializing;
+};
+
+static void CALLBACK builtin_init_unlock( BOOL normal, void *arg )
+{
+    struct builtin_init_lock *lock = arg;
+    if (!normal && lock->initializing) builtin_state = BUILTINS_FAILED;
+    lock->unlock_status = LdrUnlockLoaderLock( 0, lock->cookie );
+}
+
 NTSTATUS WINAPI User32InitBuiltinClasses( void *args, ULONG size )
 {
+    struct builtin_init_lock lock = {0};
+    NTSTATUS status;
+    ULONG disposition;
     DWORD layout;
 
-    GetProcessDefaultLayout( &layout ); /* make sure that process layout is initialized */
-
-    /* Load uxtheme.dll so that standard scrollbars and dialogs are hooked for theming support */
-    load_uxtheme();
-    return STATUS_SUCCESS;
+    if ((status = LdrLockLoaderLock( 0, &disposition, &lock.cookie ))) return status;
+    __TRY
+    {
+        switch (builtin_state)
+        {
+        case BUILTINS_UNSTARTED:
+            lock.initializing = TRUE;
+            builtin_state = BUILTINS_REGISTERING;
+            if (!NtUserCallNoParam( NtUserCallNoParam_RegisterBuiltinClasses ))
+            {
+                builtin_state = BUILTINS_FAILED;
+                status = STATUS_UNSUCCESSFUL;
+                break;
+            }
+            builtin_state = BUILTINS_CLASSES_READY;
+            GetProcessDefaultLayout( &layout );
+            load_uxtheme();
+            builtin_state = BUILTINS_COMPLETE;
+            break;
+        case BUILTINS_REGISTERING:
+            status = STATUS_POSSIBLE_DEADLOCK;
+            break;
+        case BUILTINS_FAILED:
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        case BUILTINS_CLASSES_READY:
+        case BUILTINS_COMPLETE:
+            break;
+        }
+    }
+    __FINALLY_CTX( builtin_init_unlock, &lock );
+    return status ? status : lock.unlock_status;
 }
 
 

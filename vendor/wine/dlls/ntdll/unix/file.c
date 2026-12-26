@@ -26,6 +26,10 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <assert.h>
 #include <sys/types.h>
 #include <dirent.h>
@@ -122,9 +126,11 @@
 #define WINE_MOUNTMGR_EXTENSIONS
 #include "ddk/mountmgr.h"
 #include "wine/server.h"
+#include "wine/igamecx_role_census.h"
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#include "igx_guest_accessor_shim.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -2126,21 +2132,75 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
 }
 
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static int igamecx_cwd_safe_dir_enabled(void)
+{
+    static int cached = -1;
+    if (cached == -1)
+    {
+        const char *e = getenv( "IGAMECX_CWD_SAFE_DIR" );
+        cached = (e && !strcmp( e, "0" )) ? 0 : 1;
+    }
+    return cached;
+}
+#else
+static inline int igamecx_cwd_safe_dir_enabled(void) { return 0; }
+#endif
+
+static int igamecx_direnum_trace_enabled(void)
+{
+    static int cached = -1;
+    if (cached == -1)
+    {
+        const char *e = getenv( "IGAMECX_DIRENUM_TRACE" );
+        cached = (e && !strcmp( e, "1" )) ? 1 : 0;
+    }
+    return cached;
+}
+
+static int get_file_info_at( int dir_fd, const char *name, struct stat *st, ULONG *attr, ULONG *reparse_tag )
+{
+    int ret;
+
+    *attr = 0;
+    ret = fstatat( dir_fd, name, st, AT_SYMLINK_NOFOLLOW );
+    if (ret == -1) return ret;
+    if (S_ISLNK( st->st_mode ))
+    {
+        ret = fstatat( dir_fd, name, st, 0 );
+        if (ret == -1) return ret;
+        if (S_ISDIR( st->st_mode ))
+        {
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+            if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_LX_SYMLINK;
+        }
+    }
+    *attr |= get_file_attributes( st );
+    if (is_hidden_file( name )) *attr |= FILE_ATTRIBUTE_HIDDEN;
+    return ret;
+}
+
+
 /***********************************************************************
  *           get_dir_data_entry
  *
  * Return a directory entry from the cached data.
  */
-static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
+static NTSTATUS get_dir_data_entry( int dir_fd, struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
                                     ULONG max_length, FILE_INFORMATION_CLASS class,
                                     union file_directory_info **last_info )
 {
     const struct dir_data_names *names = &dir_data->names[dir_data->pos];
     union file_directory_info *info;
     struct stat st;
-    ULONG name_len, start, dir_size, attributes, reparse_tag;
+    ULONG name_len, start, dir_size, attributes, reparse_tag = 0;
+    int info_ret;
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+    if (dir_fd >= 0)
+        info_ret = get_file_info_at( dir_fd, names->unix_name, &st, &attributes, &reparse_tag );
+    else
+        info_ret = get_file_info( names->unix_name, &st, &attributes, &reparse_tag );
+    if (info_ret == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
         return STATUS_SUCCESS;
@@ -2294,9 +2354,10 @@ done:
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using getattrlist.
  */
-static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_getattrlist( int fd, struct dir_data *data, const char *unix_name )
 {
     struct attrlist attrlist;
+    int cwd_safe = igamecx_cwd_safe_dir_enabled();
 #pragma pack(push,4)
     struct
     {
@@ -2307,10 +2368,15 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
     } buffer;
 #pragma pack(pop)
 
+#ifndef VLNK
+# define VLNK 5
+#endif
+
     memset( &attrlist, 0, sizeof(attrlist) );
     attrlist.bitmapcount = ATTR_BIT_MAP_COUNT;
     attrlist.commonattr = ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
-    if (getattrlist( unix_name, &attrlist, &buffer, sizeof(buffer), FSOPT_NOFOLLOW ) == -1)
+    if ((cwd_safe ? getattrlistat( fd, unix_name, &attrlist, &buffer, sizeof(buffer), FSOPT_NOFOLLOW )
+                  : getattrlist( unix_name, &attrlist, &buffer, sizeof(buffer), FSOPT_NOFOLLOW )) == -1)
         return STATUS_NO_SUCH_FILE;
     /* If unix_name named a symlink, the above may have succeeded even if the symlink is broken.
        Check that with another call without FSOPT_NOFOLLOW.  We don't ask for any attributes. */
@@ -2318,7 +2384,8 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
     {
         u_int32_t dummy;
         attrlist.commonattr = 0;
-        if (getattrlist( unix_name, &attrlist, &dummy, sizeof(dummy), 0 ) == -1)
+        if ((cwd_safe ? getattrlistat( fd, unix_name, &attrlist, &dummy, sizeof(dummy), 0 )
+                      : getattrlist( unix_name, &attrlist, &dummy, sizeof(dummy), 0 )) == -1)
             return STATUS_NO_SUCH_FILE;
     }
 
@@ -2337,13 +2404,14 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using stat.
  */
-static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_stat( int fd, struct dir_data *data, const char *unix_name )
 {
     struct stat st;
+    int cwd_safe = igamecx_cwd_safe_dir_enabled();
 
     /* if the file system is not case sensitive we can't find the actual name through stat() */
-    if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
+    if (!get_dir_case_sensitivity( cwd_safe ? fd : AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
+    if ((cwd_safe ? fstatat( fd, unix_name, &st, 0 ) : stat( unix_name, &st )) == -1) return STATUS_NO_SUCH_FILE;
 
     TRACE( "found %s\n", debugstr_a(unix_name) );
 
@@ -2358,11 +2426,20 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
  *
  * Read a directory using the POSIX readdir interface; helper for NtQueryDirectoryFile.
  */
-static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICODE_STRING *mask )
+static NTSTATUS read_directory_data_readdir( int fd, struct dir_data *data, const UNICODE_STRING *mask )
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
-    DIR *dir = opendir( "." );
+    DIR *dir;
+
+    if (igamecx_cwd_safe_dir_enabled())
+    {
+        int dfd = dup( fd );
+        dir = (dfd != -1) ? fdopendir( dfd ) : NULL;
+        if (!dir && dfd != -1) close( dfd );
+        if (dir) rewinddir( dir );
+    }
+    else dir = opendir( "." );
 
     if (!dir) return STATUS_NO_SUCH_FILE;
 
@@ -2404,13 +2481,13 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
         {
             unix_name[ret] = 0;
 #ifdef HAVE_GETATTRLIST
-            if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
+            if (!(status = read_directory_data_getattrlist( fd, data, unix_name ))) return status;
 #endif
-            if (!(status = read_directory_data_stat( data, unix_name ))) return status;
+            if (!(status = read_directory_data_stat( fd, data, unix_name ))) return status;
         }
     }
 
-    return read_directory_data_readdir( data, mask );
+    return read_directory_data_readdir( fd, data, mask );
 }
 
 
@@ -2472,6 +2549,17 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
     TRACE( "mask %s found %u files\n", debugstr_us( mask ), data->count );
     for (i = 0; i < data->count; i++)
         TRACE( "%s %s\n", debugstr_w(data->names[i].long_name), debugstr_w(data->names[i].short_name) );
+
+    if (igamecx_direnum_trace_enabled())
+    {
+        char pathbuf[PATH_MAX];
+        const char *dpath = "?";
+#ifdef F_GETPATH
+        if (fcntl( fd, F_GETPATH, pathbuf ) != -1) dpath = pathbuf;
+#endif
+        fprintf( stderr, "[iGameCX DIRENUM] dir=%s count=%u cwd_safe=%d\n",
+                 dpath, data->count, igamecx_cwd_safe_dir_enabled() );
+    }
 
     *data_ret = data;
     return data->count ? STATUS_SUCCESS : STATUS_NO_SUCH_FILE;
@@ -2628,16 +2716,16 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     mutex_lock( &dir_mutex );
 
-    cwd = open( ".", O_RDONLY );
-    if (fchdir( fd ) != -1)
+    if (igamecx_cwd_safe_dir_enabled())
     {
+        cwd = -1;
         if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
         {
             union file_directory_info *last_info = NULL;
 
             while (!status && data->pos < data->count)
             {
-                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info );
+                status = get_dir_data_entry( fd, data, buffer, io, length, info_class, &last_info );
                 if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
                 if (single_entry && last_info) break;
             }
@@ -2645,9 +2733,30 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
             if (!last_info) status = STATUS_NO_MORE_FILES;
             else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
         }
-        if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
     }
-    else status = errno_to_status( errno );
+    else
+    {
+        cwd = open( ".", O_RDONLY );
+        if (fchdir( fd ) != -1)
+        {
+            if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
+            {
+                union file_directory_info *last_info = NULL;
+
+                while (!status && data->pos < data->count)
+                {
+                    status = get_dir_data_entry( -1, data, buffer, io, length, info_class, &last_info );
+                    if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
+                    if (single_entry && last_info) break;
+                }
+
+                if (!last_info) status = STATUS_NO_MORE_FILES;
+                else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
+            }
+            if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
+        }
+        else status = errno_to_status( errno );
+    }
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
 
@@ -2667,6 +2776,69 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
+#ifdef __APPLE__
+static BOOL igx_home_component( char *unix_name, int pos, const WCHAR *name, int length )
+{
+    static char homes[3][PATH_MAX + 16];
+    static int inited, trace;
+    WCHAR buffer[MAX_DIR_ENTRY_LEN];
+    const char *dir = unix_name;
+    size_t dlen;
+    int i;
+
+    if (!inited)
+    {
+        const char *h = getenv( "HOME" ), *t = getenv( "IGAMECX_HOME_CASE_TRACE" );
+        char real[PATH_MAX];
+        trace = t && t[0] == '1';
+        if (h && h[0] == '/' && strlen( h ) < PATH_MAX)
+        {
+            strcpy( homes[0], h );
+            if (realpath( h, real )) strcpy( homes[1], real );
+            if (!strncmp( homes[1][0] ? homes[1] : homes[0], "/private/", 9 ))
+                strcpy( homes[2], (homes[1][0] ? homes[1] : homes[0]) + 8 );
+            else
+                snprintf( homes[2], sizeof(homes[2]), "/private%s", homes[0] );
+        }
+        inited = 1;
+        if (trace) fprintf( stderr, "[iGameCX HOMECASE] homes='%s' '%s' '%s'\n", homes[0], homes[1], homes[2] );
+    }
+    {
+        const char *z = dir, *next;
+        while ((next = strstr( z, "/dosdevices/z:" ))) { z = next + 14; dir = z; }
+    }
+    while (dir[0] == '/') dir++;
+    dlen = strlen( dir );
+    while (dlen && dir[dlen - 1] == '/') dlen--;
+    for (i = 0; i < 3; i++)
+    {
+        const char *h = homes[i], *comp, *end;
+        int ret;
+
+        if (!h[0]) continue;
+        h++;
+        if (dlen)
+        {
+            if (strncasecmp( h, dir, dlen ) || h[dlen] != '/') continue;
+            comp = h + dlen + 1;
+        }
+        else comp = h;
+        end = strchr( comp, '/' );
+        if (!end) end = comp + strlen( comp );
+        if (end == comp || end - comp >= MAX_DIR_ENTRY_LEN) continue;
+        ret = ntdll_umbstowcs( comp, end - comp, buffer, MAX_DIR_ENTRY_LEN );
+        if (ret != length || wcsnicmp( buffer, name, ret )) continue;
+        unix_name[pos - 1] = '/';
+        memcpy( unix_name + pos, comp, end - comp );
+        unix_name[pos + (end - comp)] = 0;
+        if (trace) fprintf( stderr, "[iGameCX HOMECASE] resolved '%s'\n", unix_name );
+        return TRUE;
+    }
+    if (trace) fprintf( stderr, "[iGameCX HOMECASE] miss dir='%s' pos=%d len=%d\n", unix_name, pos, length );
+    return FALSE;
+}
+#endif
+
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
                                   BOOLEAN check_case )
 {
@@ -2698,7 +2870,21 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
+#ifdef __APPLE__
+    {
+        static int p6_78_casefold = -1;
+        if (p6_78_casefold == -1)
+        {
+            const char *e = getenv( "IGAMECX_DISABLE_DARWIN_CASEFOLD_NTOPEN" );
+            p6_78_casefold = (e && e[0] == '1' && e[1] == 0) ? 0 : 1;
+            e = getenv( "IGAMECX_P6_78_DARWIN_CASEFOLD_NTOPEN" );
+            if (e && e[0] == '1' && e[1] == 0) p6_78_casefold = 1;
+        }
+        if (!p6_78_casefold && !is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+    }
+#else
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+#endif
 
     /* now look for it through the directory */
 
@@ -2750,7 +2936,15 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
-    if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
+    if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1)
+    {
+#ifdef __APPLE__
+        int err = errno;
+        if (igx_home_component( unix_name, pos, name, length )) return STATUS_SUCCESS;
+        errno = err;
+#endif
+        return errno_to_status( errno );
+    }
     if (!(dir = fdopendir( fd )))
     {
         close( fd );
@@ -2765,6 +2959,19 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
+#ifdef __APPLE__
+            {
+                static int p6_78_trace = -1;
+                if (p6_78_trace == -1)
+                {
+                    const char *e = getenv( "IGAMECX_P6_78_DARWIN_CASEFOLD_TRACE" );
+                    p6_78_trace = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
+                }
+                if (p6_78_trace && wcsncmp( buffer, name, ret ) != 0)
+                    fprintf( stderr, "[P6-78NF CASEFOLD] dir=%.*s requested basename mismatched canonical=%s\n",
+                             pos - 1, unix_name, de->d_name );
+            }
+#endif
             return STATUS_SUCCESS;
         }
 
@@ -2783,6 +2990,10 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         }
     }
     closedir( dir );
+#ifdef __APPLE__
+    unix_name[pos - 1] = 0;
+    if (igx_home_component( unix_name, pos, name, length )) return STATUS_SUCCESS;
+#endif
 
 not_found:
     unix_name[pos - 1] = 0;
@@ -2952,6 +3163,74 @@ static void get_redirect( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
 
 #endif
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static void igamecx_redirect_sysx64( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
+{
+    static const WCHAR igx_windirW[]   = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\',0};
+    static const WCHAR igx_system32W[] = {'s','y','s','t','e','m','3','2',0};
+    static const WCHAR igx_sysx64W[]   = {'s','y','s','x','6','4',0};
+    static const ULONG windir_len  = 15;
+    static const ULONG match_len   = 8;
+    static const ULONG replace_len = 6;
+    const WCHAR *name;
+    ULONG name_len, i;
+    WCHAR *p;
+
+    if (main_image_info.Machine != IMAGE_FILE_MACHINE_AMD64) return;
+    if (attr->RootDirectory) return;
+    if (!attr->ObjectName || !attr->ObjectName->Buffer) return;
+
+    name = attr->ObjectName->Buffer;
+    name_len = attr->ObjectName->Length / sizeof(WCHAR);
+    if (name_len < windir_len + match_len) return;
+    for (i = 0; i < windir_len; ++i) {
+        WCHAR a = name[i], b = igx_windirW[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return;
+    }
+    for (i = 0; i < match_len; ++i) {
+        WCHAR a = name[windir_len + i], b = igx_system32W[i];
+        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+        if (a != b) return;
+    }
+    if (name_len > windir_len + match_len && name[windir_len + match_len] != '\\') return;
+
+    redir->Length = (name_len + replace_len - match_len) * sizeof(WCHAR);
+    redir->MaximumLength = redir->Length + sizeof(WCHAR);
+    if (!(p = redir->Buffer = malloc( redir->MaximumLength ))) return;
+    memcpy( p, name, windir_len * sizeof(WCHAR) );
+    p += windir_len;
+    memcpy( p, igx_sysx64W, replace_len * sizeof(WCHAR) );
+    p += replace_len;
+    memcpy( p, name + windir_len + match_len, (name_len - windir_len - match_len) * sizeof(WCHAR) );
+    p[name_len - windir_len - match_len] = 0;
+    {
+        ULONG leaf_start = windir_len + replace_len;
+        ULONG new_len = name_len + replace_len - match_len;
+        for (ULONG j = leaf_start; j < new_len; ++j) {
+            WCHAR w = redir->Buffer[j];
+            if (w >= 'A' && w <= 'Z') redir->Buffer[j] = w + ('a' - 'A');
+        }
+    }
+    attr->ObjectName = redir;
+    {
+        static int igx_redirect_count = 0;
+        if (igx_redirect_count < 40) {
+            char ascii[200] = {0};
+            unsigned int nch = redir->Length / sizeof(WCHAR);
+            if (nch > 199) nch = 199;
+            for (unsigned int j = 0; j < nch; ++j) {
+                WCHAR w = redir->Buffer[j];
+                ascii[j] = (w < 0x80 && w >= 0x20) ? (char)w : '?';
+            }
+            fprintf( stderr, "[iGameCX FEX] sysx64 redirect -> \"%s\"\n", ascii );
+            igx_redirect_count++;
+        }
+    }
+}
+#endif
 
 #define IS_OPTION_TRUE(ch) ((ch) == 'y' || (ch) == 'Y' || (ch) == 't' || (ch) == 'T' || (ch) == '1')
 
@@ -4067,17 +4346,100 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         lenA = ntdll_wcstoumbs( name, lenW, unix_name, lenW * 3, FALSE );
         for (ULONG i = 0; i < lenA; i++) if (unix_name[i] == '\\') unix_name[i] = '/';
 
+        if (lenA >= 9 && !memcmp(unix_name, "/private/", 9))
+        {
+            const char *rewrite_root = getenv( "IGAMECX_UNIX_PATH_REWRITE_ROOT" );
+            if (rewrite_root && *rewrite_root)
+            {
+                memmove(unix_name, unix_name + 9, lenA - 9 + 1);
+                lenA -= 9;
+                fprintf( stderr,
+                         "[iGameCX unix path /private/ strip] -> %s\n", unix_name );
+            }
+        }
+
+        if (lenA && unix_name[0] != '/')
+        {
+            const char *rewrite_root = getenv( "IGAMECX_UNIX_PATH_REWRITE_ROOT" );
+            fprintf( stderr,
+                     "[iGameCX unix path probe] relative=\"%s\" rewrite_root=%s\n",
+                     unix_name, rewrite_root ? rewrite_root : "(unset)" );
+            if (rewrite_root && *rewrite_root)
+            {
+                size_t root_len = strlen( rewrite_root );
+                while (root_len && rewrite_root[root_len - 1] == '/') root_len--;
+                char *expanded = malloc( root_len + 1 + lenA + 1 );
+                if (expanded)
+                {
+                    memcpy( expanded, rewrite_root, root_len );
+                    expanded[root_len] = '/';
+                    memcpy( expanded + root_len + 1, unix_name, lenA + 1 );
+                    free( unix_name );
+                    *unix_name_ret = unix_name = expanded;
+                    lenA = root_len + 1 + lenA;
+                    fprintf( stderr,
+                             "[iGameCX unix path rewrite] -> %s\n", unix_name );
+                }
+            }
+        }
+
         status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
         if (buffer)
         {
             init_unicode_string( nt_name, buffer );
             attr->ObjectName = nt_name;
         }
+        if (!buffer && lenA > 1 && unix_name[0] == '/')
+        {
+            const char *do_abs = getenv( "IGAMECX_UNIX_PATH_REWRITE_ABSOLUTE" );
+            const char *rewrite_root = getenv( "IGAMECX_UNIX_PATH_REWRITE_ROOT" );
+            static const char *system_roots[] = {
+                "/Users/", "/Library/", "/System/", "/private/",
+                "/var/", "/tmp/", "/usr/", "/Applications/",
+                "/bin/", "/sbin/", "/etc/", "/dev/", "/Volumes/", NULL
+            };
+            int is_system_path = 0;
+            for (const char **r = system_roots; *r; r++)
+            {
+                size_t rl = strlen(*r);
+                if (lenA >= rl && !memcmp(unix_name, *r, rl)) {
+                    is_system_path = 1;
+                    break;
+                }
+            }
+            if (!is_system_path
+                && do_abs && *do_abs == '1' && rewrite_root && *rewrite_root)
+            {
+                size_t root_len = strlen( rewrite_root );
+                while (root_len && rewrite_root[root_len - 1] == '/') root_len--;
+                char *expanded = malloc( root_len + lenA + 1 );
+                if (expanded)
+                {
+                    memcpy( expanded, rewrite_root, root_len );
+                    memcpy( expanded + root_len, unix_name, lenA + 1 );
+                    fprintf( stderr,
+                             "[iGameCX unix path abs-fallback] %s -> %s\n",
+                             unix_name, expanded );
+                    free( unix_name );
+                    *unix_name_ret = unix_name = expanded;
+                    lenA = root_len + lenA;
+                    status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
+                    if (buffer)
+                    {
+                        init_unicode_string( nt_name, buffer );
+                        attr->ObjectName = nt_name;
+                    }
+                }
+            }
+        }
     }
     else
     {
 #ifndef _WIN64
         get_redirect( attr, nt_name );
+#endif
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        igamecx_redirect_sysx64( attr, nt_name );
 #endif
         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
     }
@@ -4428,7 +4790,24 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 NTSTATUS WINAPI NtOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                             IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
 {
-    return NtCreateFile( handle, access, attr, io, NULL, 0, sharing, FILE_OPEN, options, NULL, 0 );
+    NTSTATUS status = NtCreateFile( handle, access, attr, io, NULL, 0, sharing, FILE_OPEN, options, NULL, 0 );
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    const char *diagnostic = getenv( "IGAMECX_SIM_STEAM_ROLE_CENSUS" );
+    if ((status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND) &&
+        attr && attr->ObjectName && diagnostic && !strcmp( diagnostic, "1" ))
+    {
+        static unsigned int seen;
+        int index = igx_role_dependency_index( (const uint16_t *)attr->ObjectName->Buffer, attr->ObjectName->Length );
+        if (index >= 0 && !(__atomic_fetch_or( &seen, 1u << index, __ATOMIC_RELAXED ) & (1u << index)))
+        {
+            FILE *stream = igx_role_census_private_stream();
+            if (stream) fprintf( stream, "[igx-role-v1] phase=dependency-open-failed host-pid=%u wine-pid=%u module=%s status=%08x\n",
+                                 (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                                 igx_role_dependency_names[index], (unsigned int)status );
+        }
+    }
+#endif
+    return status;
 }
 
 
@@ -5139,7 +5518,59 @@ struct async_fileio_read
     unsigned int        already;
     unsigned int        count;
     BOOL                avail_mode;
+    BOOL                igx_java_stdin;
 };
+
+static void igx_role_note_stdin_identification( enum igx_role_stdin_identification result )
+{
+    static unsigned int emitted;
+    unsigned int bit = 1u << result;
+    FILE *stream;
+
+    if (__atomic_fetch_or( &emitted, bit, __ATOMIC_RELAXED ) & bit) return;
+    if ((stream = igx_role_census_private_stream()))
+        igx_role_write_stdin_identification( stream, (unsigned int)getpid(),
+                                             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                                             result );
+}
+
+static void igx_role_note_stdin_read( enum igx_role_stdin_completion completion,
+                                      unsigned int status, ULONG_PTR bytes )
+{
+    static unsigned int success_count;
+    static unsigned int other_emitted;
+    static unsigned int terminal_emitted;
+    enum igx_role_stdin_status trace_status = status == STATUS_SUCCESS ? IGX_ROLE_STDIN_SUCCESS :
+        status == STATUS_END_OF_FILE ? IGX_ROLE_STDIN_EOF :
+        status == STATUS_PIPE_BROKEN ? IGX_ROLE_STDIN_PIPE_BROKEN : IGX_ROLE_STDIN_OTHER;
+    FILE *stream;
+
+    if (bytes > UINT32_MAX) return;
+    if (trace_status == IGX_ROLE_STDIN_SUCCESS)
+    {
+        unsigned int count = __atomic_load_n( &success_count, __ATOMIC_RELAXED );
+        do
+        {
+            if (count >= 8) return;
+        } while (!__atomic_compare_exchange_n( &success_count, &count, count + 1, FALSE,
+                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED ));
+        stream = igx_role_census_private_stream();
+    }
+    else if (trace_status == IGX_ROLE_STDIN_EOF || trace_status == IGX_ROLE_STDIN_PIPE_BROKEN)
+    {
+        if (__atomic_exchange_n( &terminal_emitted, 1, __ATOMIC_RELAXED )) return;
+        stream = igx_role_census_private_terminal_stream();
+    }
+    else
+    {
+        if (__atomic_exchange_n( &other_emitted, 1, __ATOMIC_RELAXED )) return;
+        stream = igx_role_census_private_stream();
+    }
+    if (stream)
+        igx_role_write_stdin_read( stream, (unsigned int)getpid(),
+                                   (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                                   completion, trace_status, bytes );
+}
 
 struct async_fileio_write
 {
@@ -5165,6 +5596,12 @@ struct async_irp
     struct async_fileio io;
     void               *buffer;   /* buffer for output */
     ULONG               size;     /* size of buffer */
+};
+
+struct async_stdin_read
+{
+    struct async_irp irp;
+    enum igx_role_stdin_completion completion;
 };
 
 struct async_scsi_pass_through_direct
@@ -5222,6 +5659,17 @@ static BOOL irp_completion( void *user, ULONG_PTR *info, unsigned int *status )
     }
     release_fileio( &async->io );
     return TRUE;
+}
+
+static BOOL stdin_read_completion( void *user, ULONG_PTR *info, unsigned int *status )
+{
+    struct async_stdin_read *async = user;
+    enum igx_role_stdin_completion completion = async->completion;
+    BOOL complete;
+
+    complete = irp_completion( user, info, status );
+    if (complete) igx_role_note_stdin_read( completion, *status, *info );
+    return complete;
 }
 
 typedef struct _SCSI_PASS_THROUGH32
@@ -5365,6 +5813,8 @@ static BOOL async_read_proc( void *user, ULONG_PTR *info, unsigned int *status )
     }
 
     *info = fileio->already;
+    if (fileio->igx_java_stdin)
+        igx_role_note_stdin_read( IGX_ROLE_STDIN_ASYNC, *status, fileio->already );
     release_fileio( &fileio->io );
     return TRUE;
 }
@@ -5463,18 +5913,31 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
 /* do a read call through the server */
 static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
                                       IO_STATUS_BLOCK *io, void *buffer, ULONG size,
-                                      LARGE_INTEGER *offset, ULONG *key )
+                                      LARGE_INTEGER *offset, ULONG *key, BOOL igx_java_stdin )
 {
     struct async_irp *async;
     unsigned int status;
     HANDLE wait_handle;
     ULONG options;
+    data_size_t reply_size;
+    enum igx_role_stdin_completion completion;
+    sigset_t old_set;
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (igx_java_stdin)
+    {
+        struct async_stdin_read *stdin_read;
+        if (!(stdin_read = (struct async_stdin_read *)alloc_fileio( sizeof(*stdin_read),
+                                                                    stdin_read_completion )))
+            return STATUS_NO_MEMORY;
+        async = &stdin_read->irp;
+    }
+    else if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
         return STATUS_NO_MEMORY;
 
     async->buffer  = buffer;
     async->size    = size;
+
+    if (igx_java_stdin) pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
 
     SERVER_START_REQ( read )
     {
@@ -5484,12 +5947,22 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
         status = virtual_locked_server_call( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
+        reply_size  = wine_server_reply_size( reply );
         if (wait_handle && status != STATUS_PENDING)
-            set_sync_iosb( io, status, wine_server_reply_size( reply ), options );
+            set_sync_iosb( io, status, reply_size, options );
     }
     SERVER_END_REQ;
 
-    if (status != STATUS_PENDING) free( async );
+    completion = options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) ?
+                 IGX_ROLE_STDIN_SYNC : IGX_ROLE_STDIN_ASYNC;
+    if (igx_java_stdin && status == STATUS_PENDING)
+        ((struct async_stdin_read *)async)->completion = completion;
+    if (igx_java_stdin) pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+    if (status != STATUS_PENDING)
+    {
+        if (igx_java_stdin) igx_role_note_stdin_read( completion, status, reply_size );
+        free( async );
+    }
 
     if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
     return status;
@@ -5773,7 +6246,8 @@ static NTSTATUS get_io_avail_mode( HANDLE handle, enum server_fd_type type, BOOL
 static unsigned int register_async_file_read( HANDLE handle, HANDLE event,
                                               PIO_APC_ROUTINE apc, void *apc_user,
                                               client_ptr_t iosb, void *buffer,
-                                              ULONG already, ULONG length, BOOL avail_mode )
+                                              ULONG already, ULONG length, BOOL avail_mode,
+                                              BOOL igx_java_stdin )
 {
     struct async_fileio_read *fileio;
     unsigned int status;
@@ -5786,6 +6260,7 @@ static unsigned int register_async_file_read( HANDLE handle, HANDLE event,
     fileio->count = length;
     fileio->buffer = buffer;
     fileio->avail_mode = avail_mode;
+    fileio->igx_java_stdin = igx_java_stdin;
 
     SERVER_START_REQ( register_async )
     {
@@ -5887,20 +6362,43 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     client_ptr_t iosb_ptr = iosb_client_ptr(io);
     enum server_fd_type type;
     ULONG_PTR cvalue = apc ? 0 : (ULONG_PTR)apc_user;
-    BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE;
+    BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE, igx_java_stdin = FALSE;
+    HANDLE stdin_handle;
 
     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p)\n",
            handle, event, apc, apc_user, io, buffer, length, offset, key );
 
     if (!io) return STATUS_ACCESS_VIOLATION;
 
+    if (igx_role_census_is_java())
+    {
+        if (!igx_role_current_stdin_handle( &stdin_handle ))
+            igx_role_note_stdin_identification( IGX_ROLE_STDIN_NO_INPUT_COPY );
+        else if (handle != stdin_handle)
+            igx_role_note_stdin_identification( IGX_ROLE_STDIN_MISMATCH );
+        else
+        {
+            igx_java_stdin = TRUE;
+            igx_role_note_stdin_identification( IGX_ROLE_STDIN_MATCH );
+        }
+    }
+
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
 
-    if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+    if (!virtual_check_buffer_for_write( buffer, length ))
+    {
+        static unsigned int seen;
+        if (seen < 16)
+            ERR( "iGameCX P6-155: refusing NtReadFile into %p+%u — the buffer is not "
+                 "writable in Wine's view (refusal #%u). The caller may not check.\n",
+                 buffer, (unsigned int)length, ++seen );
+        return STATUS_ACCESS_VIOLATION;
+    }
 
     if (status == STATUS_BAD_DEVICE_TYPE)
-        return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+        return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key,
+                                 igx_java_stdin );
 
     async_read = !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
 
@@ -5915,13 +6413,21 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
             /* async I/O doesn't make sense on regular files */
-            while ((result = virtual_locked_pread( unix_handle, buffer, length, offset->QuadPart )) == -1)
             {
-                if (errno != EINTR)
+                struct igx_guest_pin _pin;
+                void *_host = igx_guest_io_begin( buffer, length, IGX_PIN_WRITE, &_pin );
+                if (!_host) { status = STATUS_ACCESS_VIOLATION; goto done; }
+                while ((result = virtual_locked_pread( unix_handle, _host, length, offset->QuadPart )) == -1)
                 {
-                    status = errno_to_status( errno );
-                    goto done;
+                    if (errno != EINTR)
+                    {
+                        igx_guest_io_end_read( &_pin, 0 );
+                        status = errno_to_status( errno );
+                        goto done;
+                    }
+                    igx_quit_poll();
                 }
+                igx_guest_io_end_read( &_pin, result );
             }
             if (!async_read) /* update file pointer position */
                 lseek( unix_handle, offset->QuadPart + result, SEEK_SET );
@@ -5955,14 +6461,21 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
         if (timeouts.interval > 0)
         {
             status = register_async_file_read( handle, event, apc, apc_user, iosb_ptr,
-                                               buffer, total, length, FALSE );
+                                               buffer, total, length, FALSE, igx_java_stdin );
             goto err;
         }
     }
 
     for (;;)
     {
-        if ((result = virtual_locked_read( unix_handle, (char *)buffer + total, length - total )) >= 0)
+        {
+            struct igx_guest_pin _pin;
+            void *_host = igx_guest_io_begin( (char *)buffer + total, length - total, IGX_PIN_WRITE, &_pin );
+            if (!_host) { status = STATUS_ACCESS_VIOLATION; goto done; }
+            result = virtual_locked_read( unix_handle, _host, length - total );
+            igx_guest_io_end_read( &_pin, result );
+        }
+        if (result >= 0)
         {
             total += result;
             if (!result || total == length)
@@ -5995,7 +6508,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
         }
         else if (errno != EAGAIN)
         {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) { igx_quit_poll(); continue; }
             if (!total) status = errno_to_status( errno );
             goto err;
         }
@@ -6011,7 +6524,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
                 goto done;
             }
             status = register_async_file_read( handle, event, apc, apc_user, iosb_ptr,
-                                               buffer, total, length, avail_mode );
+                                               buffer, total, length, avail_mode, igx_java_stdin );
             goto err;
         }
         else  /* synchronous read, wait for the fd to become ready */
@@ -6030,7 +6543,10 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
             pfd.fd = unix_handle;
             pfd.events = POLLIN;
 
-            if (!timeout || !(ret = poll( &pfd, 1, timeout )))
+            if (timeout) igx_safe_wait_begin();
+            ret = timeout ? poll( &pfd, 1, timeout ) : 0;
+            if (timeout) igx_safe_wait_end();
+            if (!timeout || !ret)
             {
                 if (total)  /* return with what we got so far */
                     status = STATUS_SUCCESS;
@@ -6071,6 +6587,9 @@ err:
 
     if (send_completion && async_read)
         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+    if (igx_java_stdin && status != STATUS_PENDING)
+        igx_role_note_stdin_read( async_read ? IGX_ROLE_STDIN_ASYNC : IGX_ROLE_STDIN_SYNC,
+                                  status, total );
     return ret_status;
 }
 
@@ -6116,7 +6635,7 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 
         if (result == -1)
         {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) { igx_quit_poll(); continue; }
             status = errno_to_status( errno );
             break;
         }
@@ -6231,14 +6750,22 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
             }
 
             /* async I/O doesn't make sense on regular files */
-            while ((result = pwrite( unix_handle, buffer, length, off )) == -1)
             {
-                if (errno != EINTR)
+                struct igx_guest_pin _wpin;
+                const void *_wsrc = igx_guest_io_begin( (void *)buffer, length, IGX_PIN_READ, &_wpin );
+                if (!_wsrc) { status = STATUS_INVALID_USER_BUFFER; goto done; }
+                while ((result = pwrite( unix_handle, _wsrc, length, off )) == -1)
                 {
-                    if (errno == EFAULT) status = STATUS_INVALID_USER_BUFFER;
-                    else status = errno_to_status( errno );
-                    goto done;
+                    if (errno != EINTR)
+                    {
+                        igx_guest_io_end_write( &_wpin );
+                        if (errno == EFAULT) status = STATUS_INVALID_USER_BUFFER;
+                        else status = errno_to_status( errno );
+                        goto done;
+                    }
+                    igx_quit_poll();
                 }
+                igx_guest_io_end_write( &_wpin );
             }
 
             if (!async_write) /* update file pointer position */
@@ -6267,7 +6794,14 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
 
     for (;;)
     {
-        result = write( unix_handle, (const char *)buffer + total, length - total );
+        {
+            struct igx_guest_pin _wpin;
+            const void *_wsrc = igx_guest_io_begin( (void *)((const char *)buffer + total),
+                                                    length - total, IGX_PIN_READ, &_wpin );
+            if (!_wsrc) { status = STATUS_INVALID_USER_BUFFER; goto done; }
+            result = write( unix_handle, _wsrc, length - total );
+            igx_guest_io_end_write( &_wpin );
+        }
 
         if (result >= 0)
         {
@@ -6281,7 +6815,7 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
         }
         else if (errno != EAGAIN)
         {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) { igx_quit_poll(); continue; }
             if (!total)
             {
                 if (errno == EFAULT) status = STATUS_INVALID_USER_BUFFER;
@@ -6334,7 +6868,10 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
             pfd.fd = unix_handle;
             pfd.events = POLLOUT;
 
-            if (!timeout || !(ret = poll( &pfd, 1, timeout )))
+            if (timeout) igx_safe_wait_begin();
+            ret = timeout ? poll( &pfd, 1, timeout ) : 0;
+            if (timeout) igx_safe_wait_end();
+            if (!timeout || !ret)
             {
                 /* return with what we got so far */
                 status = total ? STATUS_SUCCESS : STATUS_TIMEOUT;
@@ -6417,7 +6954,7 @@ NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 
         if (result == -1)
         {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) { igx_quit_poll(); continue; }
             if (errno == EFAULT)
             {
                 status = STATUS_INVALID_USER_BUFFER;
@@ -7099,6 +7636,15 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
             break;
         }
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__APPLE__)
+#ifndef D_TAPE
+# define D_TAPE 0x0
+#endif
+#ifndef D_DISK
+# define D_DISK 0x1
+#endif
+#ifndef D_TTY
+# define D_TTY  0x2
+#endif
         {
             int d_type;
             if (ioctl(fd, FIODTYPE, &d_type) == 0)

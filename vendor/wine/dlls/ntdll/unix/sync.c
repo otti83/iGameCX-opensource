@@ -56,6 +56,7 @@
 #include <time.h>
 #ifdef __APPLE__
 # include <mach/mach_time.h>
+# include <TargetConditionals.h>
 # include <mach/mach_traps.h>
 #endif
 #ifdef HAVE_KQUEUE
@@ -307,6 +308,58 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
     else if (attr->RootDirectory) return STATUS_OBJECT_NAME_INVALID;
 
     return STATUS_SUCCESS;
+}
+
+
+static const char *igx_obj_filter;
+int igx_obj_trace_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char *e = getenv( "IGAMECX_OBJ_TRACE" );
+        if (!e || !e[0] || (e[0] == '0' && !e[1])) mode = 0;
+        else if (e[0] == '1' && !e[1]) mode = 1;
+        else { igx_obj_filter = e; mode = 2; }
+    }
+    return mode;
+}
+struct igx_obj_sec igx_obj_secs[64];
+int igx_obj_nsecs;
+void igx_obj_log( const char *op, const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access,
+                  unsigned int status, HANDLE h, int is_section )
+{
+    char name[160];
+    size_t j = 0;
+    int mode = igx_obj_trace_mode();
+    if (!mode) return;
+    if (attr && attr->ObjectName && attr->ObjectName->Buffer)
+    {
+        const WCHAR *s = attr->ObjectName->Buffer;
+        size_t k, n = attr->ObjectName->Length / sizeof(WCHAR);
+        for (k = 0; k < n && j < sizeof(name) - 1; k++)
+        {
+            WCHAR c = s[k];
+            name[j++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+        }
+    }
+    name[j] = 0;
+    if (!j) return;
+    if (mode == 2 && !strstr( name, igx_obj_filter )) return;
+    fprintf( stderr, "[iGameCX OBJ] p%04x t%04x %s name=%s root=%p access=%08x ret=%08x h=%p\n",
+             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+             op, name, attr ? attr->RootDirectory : 0, (unsigned int)access, status, h );
+    if (is_section && !status && h)
+    {
+        int n = __atomic_load_n( &igx_obj_nsecs, __ATOMIC_ACQUIRE );
+        if (n < 64)
+        {
+            igx_obj_secs[n].h = h;
+            snprintf( igx_obj_secs[n].name, sizeof(igx_obj_secs[n].name), "%s", name );
+            __atomic_store_n( &igx_obj_nsecs, n + 1, __ATOMIC_RELEASE );
+        }
+    }
 }
 
 #ifdef NTSYNC_IOC_EVENT_READ
@@ -989,6 +1042,7 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
     SERVER_END_REQ;
 
     free( objattr );
+    igx_obj_log( "NtCreateSemaphore", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -1003,7 +1057,11 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
 
     *handle = 0;
-    if ((ret = validate_open_object_attributes( attr ))) return ret;
+    if ((ret = validate_open_object_attributes( attr )))
+    {
+        igx_obj_log( "NtOpenSemaphore(validate)", attr, access, ret, 0, 0 );
+        return ret;
+    }
 
     SERVER_START_REQ( open_semaphore )
     {
@@ -1016,6 +1074,7 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    igx_obj_log( "NtOpenSemaphore", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -1118,6 +1177,7 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     SERVER_END_REQ;
 
     free( objattr );
+    igx_obj_log( "NtCreateEvent", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -1132,7 +1192,11 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
 
     *handle = 0;
-    if ((ret = validate_open_object_attributes( attr ))) return ret;
+    if ((ret = validate_open_object_attributes( attr )))
+    {
+        igx_obj_log( "NtOpenEvent(validate)", attr, access, ret, 0, 0 );
+        return ret;
+    }
 
     SERVER_START_REQ( open_event )
     {
@@ -1145,6 +1209,7 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    igx_obj_log( "NtOpenEvent", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -1307,6 +1372,7 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
     SERVER_END_REQ;
 
     free( objattr );
+    igx_obj_log( "NtCreateMutant", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -1321,7 +1387,11 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
 
     *handle = 0;
-    if ((ret = validate_open_object_attributes( attr ))) return ret;
+    if ((ret = validate_open_object_attributes( attr )))
+    {
+        igx_obj_log( "NtOpenMutant(validate)", attr, access, ret, 0, 0 );
+        return ret;
+    }
 
     SERVER_START_REQ( open_mutex )
     {
@@ -1334,6 +1404,7 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    igx_obj_log( "NtOpenMutant", attr, access, ret, *handle, 0 );
     return ret;
 }
 
@@ -2301,15 +2372,20 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
 }
 
 
+static int igx_ldrowner_wait_note( const char *fn, HANDLE handle );
+static void igx_ldrowner_wait_ret( int seq, unsigned int status );
+static unsigned int igx_wait_census_begin( HANDLE handle, const LARGE_INTEGER *timeout, unsigned int operation );
+static void igx_wait_census_end( unsigned int seq, NTSTATUS status );
+
 /******************************************************************
  *		NtWaitForMultipleObjects (NTDLL.@)
  */
-NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+static NTSTATUS wait_multiple_impl( DWORD count, const HANDLE *handles, WAIT_TYPE type,
                                           BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     union select_op select_op;
     UINT i, flags = SELECT_INTERRUPTIBLE;
-    unsigned int ret;
+    unsigned int ret, census_seq;
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
@@ -2327,8 +2403,10 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
         if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
     }
 
+    census_seq = igx_wait_census_begin( NULL, timeout, 1 );
     if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+        igx_wait_census_end( census_seq, ret );
         TRACE( "-> %#x\n", ret );
         return ret;
     }
@@ -2336,7 +2414,12 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+    {
+        int igx_seq = igx_ldrowner_wait_note( "NtWaitForMultipleObjects", count ? handles[0] : NULL );
+        ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+        igx_ldrowner_wait_ret( igx_seq, ret );
+    }
+    igx_wait_census_end( census_seq, ret );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2345,7 +2428,153 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
 /******************************************************************
  *		NtWaitForSingleObject (NTDLL.@)
  */
-NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+static int igx_ldrowner_wait_note( const char *fn, HANDLE handle )
+{
+    static int en = -1;
+    if (en == -1) en = getenv("IGAMECX_LDROWNER_WAIT_TRACE") ? 1 : 0;
+    if (!en || !pLdrSystemDllInitBlock || !pLdrSystemDllInitBlock->ntdll_handle) return 0;
+    {
+        volatile unsigned char *ls = (volatile unsigned char *)(ULONG_PTR)pLdrSystemDllInitBlock->ntdll_handle + 0x733e0;
+        unsigned int owner = *(volatile unsigned int *)(ls + 0x10);
+        unsigned int me = (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+        static __thread unsigned long seq = 0;
+        if (owner == me && me)
+        {
+            char tbuf[128]; const WCHAR *tn = NULL; ULONG tlen = 0;
+            OBJECT_TYPE_INFORMATION *ti = (OBJECT_TYPE_INFORMATION *)tbuf;
+            char tname[32]; unsigned i;
+            char nbuf[512]; char oname[200]; oname[0] = 0;
+            OBJECT_NAME_INFORMATION *ni = (OBJECT_NAME_INFORMATION *)nbuf; ULONG nlen = 0;
+            if (!NtQueryObject( handle, ObjectTypeInformation, tbuf, sizeof(tbuf), &tlen ))
+            { tn = ti->TypeName.Buffer; tlen = ti->TypeName.Length / sizeof(WCHAR); }
+            for (i = 0; tn && i < tlen && i < sizeof(tname)-1; i++) tname[i] = (char)tn[i];
+            tname[tn ? (tlen < sizeof(tname)-1 ? tlen : sizeof(tname)-1) : 0] = 0;
+            if (!NtQueryObject( handle, ObjectNameInformation, nbuf, sizeof(nbuf), &nlen ) && ni->Name.Buffer)
+            { ULONG j, nl = ni->Name.Length / sizeof(WCHAR);
+              for (j = 0; j < nl && j < sizeof(oname)-1; j++) oname[j] = (char)ni->Name.Buffer[j];
+              oname[nl < sizeof(oname)-1 ? nl : sizeof(oname)-1] = 0; }
+            seq++;
+            fprintf( stderr, "[iGameCX LDR-OWNER-WAIT] ENTER seq=%lu tid=%04x -> %s handle=%p type=%s name=\"%s\"\n",
+                     seq, me, fn, handle, tn ? tname : "?", oname );
+            return (int)seq;
+        }
+    }
+    return 0;
+}
+static void igx_ldrowner_wait_ret( int seq, unsigned int status )
+{
+    if (seq) fprintf( stderr, "[iGameCX LDR-OWNER-WAIT] RETURN seq=%d status=0x%x\n", seq, status );
+}
+
+static int igx_wait_trace_note( const char *fn, HANDLE handle, const LARGE_INTEGER *timeout )
+{
+    static int en = -1;
+    static LONG g_seq;
+    static __thread int in_note;
+    if (en == -1) en = getenv( "IGAMECX_WAIT_TRACE" ) ? 1 : 0;
+    if (!en || timeout || in_note) return 0;
+    in_note = 1;
+    {
+        char tbuf[128], nbuf[512], tname[40], oname[220];
+        const WCHAR *tn = NULL; ULONG tlen = 0, nlen = 0; unsigned i; int seq;
+        OBJECT_TYPE_INFORMATION *ti = (OBJECT_TYPE_INFORMATION *)tbuf;
+        OBJECT_NAME_INFORMATION *ni = (OBJECT_NAME_INFORMATION *)nbuf;
+        unsigned me = (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+        oname[0] = 0; tname[0] = 0;
+        if (!NtQueryObject( handle, ObjectTypeInformation, tbuf, sizeof(tbuf), &tlen ))
+        { tn = ti->TypeName.Buffer; tlen = ti->TypeName.Length / sizeof(WCHAR);
+          for (i = 0; i < tlen && i < sizeof(tname)-1; i++) tname[i] = (char)tn[i]; tname[i] = 0; }
+        if (!NtQueryObject( handle, ObjectNameInformation, nbuf, sizeof(nbuf), &nlen ) && ni->Name.Buffer)
+        { ULONG j, nl = ni->Name.Length / sizeof(WCHAR);
+          for (j = 0; j < nl && j < sizeof(oname)-1; j++) oname[j] = (char)ni->Name.Buffer[j];
+          oname[j] = 0; }
+        seq = (int)InterlockedIncrement( &g_seq );
+        fprintf( stderr, "[iGameCX WAIT-TRACE] ENTER seq=%d tid=%04x -> %s handle=%p type=%s name=\"%s\"\n",
+                 seq, me, fn, handle, tname[0] ? tname : "?", oname );
+        in_note = 0;
+        return seq;
+    }
+}
+static void igx_wait_trace_ret( int seq, unsigned int status )
+{
+    if (seq) fprintf( stderr, "[iGameCX WAIT-TRACE] RETURN seq=%d tid=%04x status=0x%x\n",
+                      seq, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, status );
+}
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+static int igx_wait_census_enabled;
+#endif
+
+void igx_wait_census_init(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    int saved_errno = errno;
+    const char *value = getenv( "IGAMECX_SIM_WAIT_CENSUS" );
+    igx_wait_census_enabled = value && !strcmp( value, "1" );
+    errno = saved_errno;
+#endif
+}
+
+static unsigned int igx_wait_census_begin( HANDLE handle, const LARGE_INTEGER *timeout, unsigned int operation )
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    static unsigned int sequence;
+    static __thread unsigned int thread_count[4];
+    static __thread int querying;
+    static const char *const operations[] = { "unknown", "Multiple", "Completion", "CompletionEx" };
+    const char *kind;
+    static const char *const types[] = { "Event", "Thread", "Process", "Mutant", "Semaphore", "Timer", "File" };
+    struct { OBJECT_TYPE_INFORMATION info; WCHAR text[128]; } data;
+    unsigned int seq, i, j;
+    ULONG length;
+    FILE *stream;
+    int saved_errno = errno;
+    if (process_exiting || !igx_wait_census_enabled) return 0;
+    if (timeout || querying || operation >= ARRAY_SIZE(operations) ||
+        thread_count[operation] >= 4 || __atomic_load_n( &sequence, __ATOMIC_RELAXED ) >= 64) return 0;
+    kind = operations[operation];
+    seq = __atomic_fetch_add( &sequence, 1, __ATOMIC_RELAXED ) + 1;
+    if (seq > 64) return 0;
+    thread_count[operation]++;
+    querying = 1;
+    memset( &data, 0, sizeof(data) );
+    if (!operation && !NtQueryObject( handle, ObjectTypeInformation, &data, sizeof(data), &length ) &&
+        (ULONG_PTR)data.info.TypeName.Buffer >= (ULONG_PTR)&data &&
+        (ULONG_PTR)data.info.TypeName.Buffer <= (ULONG_PTR)&data + sizeof(data) &&
+        data.info.TypeName.Length <= (ULONG_PTR)&data + sizeof(data) - (ULONG_PTR)data.info.TypeName.Buffer)
+    {
+        for (i = 0; i < ARRAY_SIZE(types); ++i)
+        {
+            if (data.info.TypeName.Length != strlen(types[i]) * sizeof(WCHAR)) continue;
+            for (j = 0; j < strlen(types[i]) && data.info.TypeName.Buffer[j] == types[i][j]; ++j) {}
+            if (!types[i][j]) { kind = types[i]; break; }
+        }
+    }
+    querying = 0;
+    stream = igx_role_census_private_stream();
+    if (stream)
+        fprintf( stream, "[igx-role-v1] phase=wait-enter host-pid=%u wine-tid=%u seq=%u kind=%s\n",
+                 (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, seq, kind );
+    errno = saved_errno;
+    return stream ? seq : 0;
+#else
+    return 0;
+#endif
+}
+
+static void igx_wait_census_end( unsigned int seq, NTSTATUS status )
+{
+    int saved_errno = errno;
+    FILE *stream;
+    if (process_exiting) return;
+    if (seq && (stream = igx_role_census_private_stream()))
+        fprintf( stream, "[igx-role-v1] phase=wait-return host-pid=%u wine-tid=%u seq=%u status=%08x\n",
+                 (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 seq, (unsigned int)status );
+    errno = saved_errno;
+}
+
+static NTSTATUS wait_single_impl( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
@@ -2353,8 +2582,13 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
+    int igx_wt = igx_wait_trace_note( "NtWaitForSingleObject", handle, timeout );
+    unsigned int census_seq = igx_wait_census_begin( handle, timeout, 0 );
+
     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+        igx_wait_trace_ret( igx_wt, ret );
+        igx_wait_census_end( census_seq, ret );
         TRACE( "-> %#x\n", ret );
         return ret;
     }
@@ -2362,7 +2596,13 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = SELECT_WAIT;
     select_op.wait.handles[0] = wine_server_obj_handle( handle );
-    ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+    {
+        int igx_seq = igx_ldrowner_wait_note( "NtWaitForSingleObject", handle );
+        ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+        igx_ldrowner_wait_ret( igx_seq, ret );
+    }
+    igx_wait_trace_ret( igx_wt, ret );
+    igx_wait_census_end( census_seq, ret );
     TRACE( "-> %#x\n", ret );
     return ret;
 }
@@ -2438,7 +2678,12 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
-        for (;;) select( 0, NULL, NULL, NULL, NULL );
+        for (;;)
+        {
+            igx_safe_wait_begin();
+            select( 0, NULL, NULL, NULL, NULL );
+            igx_safe_wait_end();
+        }
     }
     else if (!timeout->QuadPart)
     {
@@ -2451,13 +2696,16 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
         ts.tv_sec  = diff / TICKSPERSEC;
         ts.tv_nsec = (diff % TICKSPERSEC) * 100;
+        igx_safe_wait_begin();
         while (nanosleep( &ts, &rem ) == -1 && errno == EINTR)
             ts = rem;
+        igx_safe_wait_end();
     }
     else
     {
         LARGE_INTEGER now;
         timeout_t when = timeout->QuadPart, diff;
+        int ret_sel, sleep_errno;
 
         for (;;)
         {
@@ -2467,7 +2715,11 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             if (diff <= 0) break;
             ts.tv_sec  = diff / TICKSPERSEC;
             ts.tv_nsec = (diff % TICKSPERSEC) * 100;
-            if (nanosleep( &ts, NULL ) != -1 || errno != EINTR) break;
+            igx_safe_wait_begin();
+            ret_sel = nanosleep( &ts, NULL );
+            sleep_errno = errno;
+            igx_safe_wait_end();
+            if (ret_sel != -1 || sleep_errno != EINTR) break;
         }
     }
     return STATUS_SUCCESS;
@@ -2481,6 +2733,19 @@ NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER
 {
     counter->QuadPart = monotonic_counter();
     if (frequency) frequency->QuadPart = TICKSPERSEC;
+    {
+        static int mode = -1;
+        static unsigned long n;
+        if (mode < 0) { const char *e = getenv("IGAMECX_QPC_TRACE"); mode = (e && e[0]=='1') ? 1 : 0; }
+        if (mode && ((n++ & 0xfff) == 0)) {
+            ULONG tick = user_shared_data->TickCount.LowPart;
+            ULONG itlo = user_shared_data->InterruptTime.LowPart;
+            LONG  ithi = user_shared_data->InterruptTime.High1Time;
+            fprintf( stderr, "[iGameCX QPC] #%lu qpc=%lld USD.TickCount=%u USD.IntTime=%lld\n",
+                     n, (long long)counter->QuadPart, (unsigned)tick,
+                     (long long)(((ULONGLONG)(ULONG)ithi << 32) | itlo) );
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2831,11 +3096,11 @@ NTSTATUS WINAPI NtSetIoCompletionEx( HANDLE completion_handle, HANDLE completion
 /***********************************************************************
  *             NtRemoveIoCompletion (NTDLL.@)
  */
-NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
+static NTSTATUS wait_completion_impl( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
                                       IO_STATUS_BLOCK *io, LARGE_INTEGER *timeout )
 {
     HANDLE wait_handle = NULL;
-    unsigned int status;
+    unsigned int status, census_seq = igx_wait_census_begin( NULL, timeout, 2 );
 
     TRACE( "(%p, %p, %p, %p, %p)\n", handle, key, value, io, timeout );
 
@@ -2853,10 +3118,10 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
         else wait_handle = wine_server_ptr_handle( reply->wait_handle );
     }
     SERVER_END_REQ;
-    if (status != STATUS_PENDING) return status;
+    if (status != STATUS_PENDING) { igx_wait_census_end( census_seq, status ); return status; }
     if (!timeout || timeout->QuadPart) status = server_wait_for_object( wait_handle, FALSE, timeout );
     else                               status = STATUS_TIMEOUT;
-    if (status != WAIT_OBJECT_0) return status;
+    if (status != WAIT_OBJECT_0) { igx_wait_census_end( census_seq, status ); return status; }
 
     SERVER_START_REQ( get_thread_completion )
     {
@@ -2870,6 +3135,7 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
     }
     SERVER_END_REQ;
 
+    igx_wait_census_end( census_seq, status );
     return status;
 }
 
@@ -2877,16 +3143,17 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
 /***********************************************************************
  *             NtRemoveIoCompletionEx (NTDLL.@)
  */
-NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
+static NTSTATUS wait_completion_ex_impl( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
                                         ULONG *written, LARGE_INTEGER *timeout, BOOLEAN alertable )
 {
     HANDLE wait_handle = NULL;
-    unsigned int status;
+    unsigned int status, census_seq;
     ULONG i = 0;
 
     TRACE( "%p %p %u %p %p %u\n", handle, info, count, written, timeout, alertable );
 
     if (!count) return STATUS_INVALID_PARAMETER;
+    census_seq = igx_wait_census_begin( NULL, timeout, 3 );
 
     while (i < count)
     {
@@ -2937,6 +3204,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
 
 done:
     *written = i ? i : 1;
+    igx_wait_census_end( census_seq, status );
     return status;
 }
 
@@ -3029,6 +3297,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
     SERVER_END_REQ;
 
     free( objattr );
+    igx_obj_log( "NtCreateSection", attr, access, ret, *handle, 1 );
     return ret;
 }
 
@@ -3053,7 +3322,11 @@ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     unsigned int ret;
 
     *handle = 0;
-    if ((ret = validate_open_object_attributes( attr ))) return ret;
+    if ((ret = validate_open_object_attributes( attr )))
+    {
+        igx_obj_log( "NtOpenSection(validate)", attr, access, ret, 0, 0 );
+        return ret;
+    }
 
     SERVER_START_REQ( open_mapping )
     {
@@ -3066,6 +3339,7 @@ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    igx_obj_log( "NtOpenSection", attr, access, ret, *handle, 1 );
     return ret;
 }
 
@@ -3536,6 +3810,14 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 
     if (!entry) return STATUS_INVALID_CID;
 
+    {
+        static int s_alert_trace = -1;
+        if (s_alert_trace == -1) s_alert_trace = getenv("IGAMECX_ALERT_TRACE") ? 1 : 0;
+        if (s_alert_trace)
+            fprintf( stderr, "[iGameCX ALERT] wake target_tid=%p by_tid=%p futex_was=%d\n",
+                     tid, NtCurrentTeb()->ClientId.UniqueThread, (int)entry->futex );
+    }
+
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
@@ -3590,7 +3872,7 @@ static LONGLONG update_timeout( ULONGLONG end )
 /***********************************************************************
  *             NtWaitForAlertByThreadId (NTDLL.@)
  */
-NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
+static NTSTATUS wait_address_impl( const void *address, const LARGE_INTEGER *timeout )
 {
     union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(get_thread_data()->tid) );
 
@@ -3614,6 +3896,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
         while (!InterlockedExchange( futex, 0 ))
         {
+            igx_safe_wait_begin();
             if (timeout)
             {
                 LONGLONG timeleft = update_timeout( end );
@@ -3625,9 +3908,28 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             }
             else
                 ret = futex_wait( futex, 0, NULL );
+            igx_safe_wait_end();
 
-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+                static int s_alert_trace = -1;
+                static unsigned long s_to = 0;
+                if (s_alert_trace == -1) s_alert_trace = getenv("IGAMECX_ALERT_TRACE") ? 1 : 0;
+                if (s_alert_trace && (++s_to % 2000) == 1)
+                    fprintf( stderr, "[iGameCX ALERT] timeout#%lu tid=%p addr=%p\n",
+                             s_to, NtCurrentTeb()->ClientId.UniqueThread, address );
+                igx_quit_poll();
+                return STATUS_TIMEOUT;
+            }
         }
+        {
+            static int s_alert_trace = -1;
+            if (s_alert_trace == -1) s_alert_trace = getenv("IGAMECX_ALERT_TRACE") ? 1 : 0;
+            if (s_alert_trace)
+                fprintf( stderr, "[iGameCX ALERT] woken tid=%p addr=%p\n",
+                         NtCurrentTeb()->ClientId.UniqueThread, address );
+        }
+        igx_quit_poll();
         return STATUS_ALERTED;
     }
 #elif defined(HAVE_KQUEUE)
@@ -3683,6 +3985,135 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 /***********************************************************************
  *           NtCreateTransaction (NTDLL.@)
  */
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+#define IGX_WAIT_CALL(api, timeout, call) do { \
+    struct igx_wait_scope scope = igx_wait_snapshot_begin( api, timeout ); \
+    NTSTATUS status = (call); \
+    igx_wait_snapshot_end( scope, status ); \
+    return status; \
+} while (0)
+#else
+#define IGX_WAIT_CALL(api, timeout, call) return (call)
+#endif
+
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+static int igx_busy_state;
+static double igx_busy_from_ms, igx_busy_scale, igx_busy_min = 1.0;
+static __thread double igx_busy_last_exit, igx_busy_entered;
+
+static double igx_busy_now(void)
+{
+    return (double)mach_absolute_time() * igx_busy_scale;
+}
+
+static void igx_busy_enter(void)
+{
+    double now;
+    if (igx_busy_state < 0 || process_exiting) return;
+    if (!igx_busy_state)
+    {
+        const char *value = getenv( "IGAMECX_BUSY_TIMELINE" );
+        mach_timebase_info_data_t tb;
+        if (!value || !*value) { igx_busy_state = -1; return; }
+        mach_timebase_info( &tb );
+        igx_busy_scale = (double)tb.numer / tb.denom / 1e6;
+        igx_busy_from_ms = igx_busy_now() + atof( value ) * 1e3;
+        if (strchr( value, ',' ) && atof( strchr( value, ',' ) + 1 ) > 0.0) igx_busy_min = atof( strchr( value, ',' ) + 1 );
+        igx_busy_state = 1;
+    }
+    now = igx_busy_entered = igx_busy_now();
+    if (igx_busy_last_exit && now - igx_busy_last_exit >= igx_busy_min &&
+        igx_busy_last_exit >= igx_busy_from_ms && igx_busy_last_exit < igx_busy_from_ms + 4000.0)
+    {
+        char name[64] = "";
+        int saved_errno = errno;
+        pthread_getname_np( pthread_self(), name, sizeof(name) );
+        fprintf( stderr, "[igx-busy] B %.2f %.2f %04x %s\n", igx_busy_last_exit, now - igx_busy_last_exit,
+                 (unsigned int)GetCurrentThreadId(), name );
+        errno = saved_errno;
+    }
+}
+
+static void igx_busy_exit(void)
+{
+    double now;
+    if (igx_busy_state <= 0) return;
+    now = igx_busy_last_exit = igx_busy_now();
+    if (igx_busy_entered && now - igx_busy_entered >= igx_busy_min &&
+        igx_busy_entered >= igx_busy_from_ms && igx_busy_entered < igx_busy_from_ms + 4000.0 && !process_exiting)
+    {
+        char name[64] = "";
+        int saved_errno = errno;
+        pthread_getname_np( pthread_self(), name, sizeof(name) );
+        fprintf( stderr, "[igx-busy] W %.2f %.2f %04x %s\n", igx_busy_entered, now - igx_busy_entered,
+                 (unsigned int)GetCurrentThreadId(), name );
+        errno = saved_errno;
+    }
+}
+#else
+static void igx_busy_enter(void) {}
+static void igx_busy_exit(void) {}
+#endif
+
+static NTSTATUS igx_timed_NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    IGX_WAIT_CALL( IGX_WAIT_SINGLE, timeout, wait_single_impl( handle, alertable, timeout ) );
+}
+
+NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    NTSTATUS status;
+    igx_busy_enter();
+    status = igx_timed_NtWaitForSingleObject( handle, alertable, timeout );
+    igx_busy_exit();
+    return status;
+}
+
+static NTSTATUS igx_timed_NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                        BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    IGX_WAIT_CALL( IGX_WAIT_MULTIPLE, timeout, wait_multiple_impl( count, handles, type, alertable, timeout ) );
+}
+
+NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                        BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    NTSTATUS status;
+    igx_busy_enter();
+    status = igx_timed_NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
+    igx_busy_exit();
+    return status;
+}
+
+NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *value,
+                                     IO_STATUS_BLOCK *io, LARGE_INTEGER *timeout )
+{
+    IGX_WAIT_CALL( IGX_WAIT_COMPLETION, timeout, wait_completion_impl( handle, key, value, io, timeout ) );
+}
+
+NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORMATION *info, ULONG count,
+                                       ULONG *written, LARGE_INTEGER *timeout, BOOLEAN alertable )
+{
+    IGX_WAIT_CALL( IGX_WAIT_COMPLETION_EX, timeout,
+                  wait_completion_ex_impl( handle, info, count, written, timeout, alertable ) );
+}
+
+static NTSTATUS igx_timed_NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
+{
+    IGX_WAIT_CALL( IGX_WAIT_ADDRESS, timeout, wait_address_impl( address, timeout ) );
+}
+
+NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
+{
+    NTSTATUS status;
+    igx_busy_enter();
+    status = igx_timed_NtWaitForAlertByThreadId( address, timeout );
+    igx_busy_exit();
+    return status;
+}
+#undef IGX_WAIT_CALL
+
 NTSTATUS WINAPI NtCreateTransaction( HANDLE *handle, ACCESS_MASK mask, OBJECT_ATTRIBUTES *obj_attr, GUID *guid, HANDLE tm,
         ULONG options, ULONG isol_level, ULONG isol_flags, PLARGE_INTEGER timeout, UNICODE_STRING *description )
 {

@@ -1,6 +1,8 @@
 @ stub Wow64AllocThreadHeap
 @ stub Wow64AllocateHeap
 @ stdcall Wow64AllocateTemp(long)
+@ cdecl igamecx_wow64_get_guest_base()
+@ cdecl igamecx_host_to_guest32(ptr str)
 @ stdcall Wow64ApcRoutine(long long long ptr)
 @ stub Wow64CheckIfNXEnabled
 @ stub Wow64EmulateAtlThunk

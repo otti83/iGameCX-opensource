@@ -1273,6 +1273,28 @@ BOOL WINAPI SHGetPathFromIDListEx(LPCITEMIDLIST pidl, WCHAR *path, DWORD path_si
 
     hr = StrRetToBufW(&strret, pidlLast, path, path_size);
 
+    if (SUCCEEDED(hr) && path[0] == L':' && path[1] == L':')
+    {
+        LPCITEMIDLIST simple_pidl = ILFindLastID(pidl);
+        IID *guid_from_pidl = simple_pidl ? _ILGetGUIDPointer(simple_pidl) : NULL;
+        if (guid_from_pidl)
+        {
+            int csidl = -1;
+            if (IsEqualIID(guid_from_pidl, &CLSID_MyDocuments))
+                csidl = CSIDL_PERSONAL;
+            if (csidl >= 0)
+            {
+                HRESULT hr2 = SHGetFolderPathW(NULL, csidl, NULL, 0, path);
+                if (SUCCEEDED(hr2) && path[0] != L':')
+                {
+                    TRACE_(shell)("-- %s, (iGameCX P6-47-A CSIDL=%d fallback for %s)\n",
+                                  debugstr_w(path), csidl, debugstr_guid(guid_from_pidl));
+                    return TRUE;
+                }
+            }
+        }
+    }
+
     TRACE_(shell)("-- %s, 0x%08lx\n",debugstr_w(path), hr);
     return SUCCEEDED(hr);
 }

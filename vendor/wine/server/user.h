@@ -112,6 +112,9 @@ extern void add_desktop_hook_count( struct desktop *desktop, struct thread *thre
 
 /* queue functions */
 
+struct igx_host_presentation_v1;
+extern const struct igx_host_presentation_v1 *igx_present_service( void );
+
 extern void free_msg_queue( struct thread *thread );
 extern struct hook_table *get_queue_hooks( struct thread *thread );
 extern void set_queue_hooks( struct thread *thread, struct hook_table *hooks );

@@ -26,6 +26,11 @@
 
 #include <sys/types.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
 
 #ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
@@ -42,6 +47,10 @@
 #include "unixlib.h"
 
 #include "dwrite_private.h"
+
+#include "wine/igamecx_guest_ptr.h"
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
 
 #ifdef SONAME_LIBFREETYPE
 
@@ -115,7 +124,7 @@ static NTSTATUS process_attach(void *args)
 {
     FT_Version_t FT_Version;
 
-    ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+    ft_handle = igx_dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if (!ft_handle)
     {
         WINE_MESSAGE("Wine cannot find the FreeType font library.\n");

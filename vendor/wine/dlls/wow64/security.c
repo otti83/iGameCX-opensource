@@ -41,7 +41,7 @@ static TOKEN_GROUPS *token_groups_32to64( const TOKEN_GROUPS32 *groups32 )
     groups->GroupCount = groups32->GroupCount;
     for (i = 0; i < groups->GroupCount; i++)
     {
-        groups->Groups[i].Sid = ULongToPtr( groups32->Groups[i].Sid );
+        groups->Groups[i].Sid = guest_to_host( groups32->Groups[i].Sid );
         groups->Groups[i].Attributes = groups32->Groups[i].Attributes;
     }
     return groups;
@@ -52,7 +52,7 @@ static inline OBJECT_TYPE_LIST *objtypelist_32to64( OBJECT_TYPE_LIST *list, cons
     if (!list32) return NULL;
     list->Level      = list32->Level;
     list->Sbz        = list32->Sbz;
-    list->ObjectType = ULongToPtr( list32->ObjectType );
+    list->ObjectType = guest_to_host( list32->ObjectType );
     return list;
 }
 
@@ -586,7 +586,7 @@ NTSTATUS WINAPI wow64_NtSetInformationToken( UINT *args )
             TOKEN_MANDATORY_LABEL32 *label32 = ptr;
             TOKEN_MANDATORY_LABEL label;
 
-            label.Label.Sid = ULongToPtr( label32->Label.Sid );
+            label.Label.Sid = guest_to_host( label32->Label.Sid );
             label.Label.Attributes = label32->Label.Attributes;
             return NtSetInformationToken( handle, class, &label, sizeof(label) );
         }
@@ -599,7 +599,7 @@ NTSTATUS WINAPI wow64_NtSetInformationToken( UINT *args )
         if (len >= sizeof(TOKEN_DEFAULT_DACL32))
         {
             TOKEN_DEFAULT_DACL32 *dacl32 = ptr;
-            TOKEN_DEFAULT_DACL dacl = { ULongToPtr( dacl32->DefaultDacl ) };
+            TOKEN_DEFAULT_DACL dacl = { guest_to_host( dacl32->DefaultDacl ) };
 
             return NtSetInformationToken( handle, class, &dacl, sizeof(dacl) );
         }

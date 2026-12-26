@@ -3213,11 +3213,25 @@ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
 {
     return (struct _TEB *)__readfsdword( 0x18 );
 }
+#elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__) && defined(__IGAMECX_TEB_VIA_TPIDR)
+static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+{
+    unsigned long tsd;
+    __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(tsd));
+    return *(struct _TEB **)((tsd & ~(unsigned long)7) + 48);
+}
 #elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__)
 register struct _TEB *__wine_current_teb __asm__("x18");
 static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
 {
     return __wine_current_teb;
+}
+#elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(_MSC_VER) && defined(__IGAMECX_TEB_VIA_TPIDR)
+static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+{
+    unsigned __int64 tsd;
+    __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(tsd));
+    return *(struct _TEB **)((tsd & ~(unsigned __int64)7) + 48);
 }
 #elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(_MSC_VER)
 static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)

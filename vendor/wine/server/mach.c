@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef HAVE_SYS_SYSCTL_H
@@ -45,14 +46,36 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/thread_act.h>
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+typedef char name_t[128];
+extern kern_return_t mach_vm_read_overwrite( vm_map_t target_task, mach_vm_address_t address,
+                                             mach_vm_size_t size, mach_vm_address_t data,
+                                             mach_vm_size_t *outsize );
+extern kern_return_t mach_vm_write( vm_map_t target_task, mach_vm_address_t address,
+                                    vm_offset_t data, mach_msg_type_number_t dataCnt );
+extern kern_return_t mach_vm_region( vm_map_t target_task, mach_vm_address_t *address,
+                                     mach_vm_size_t *size, vm_region_flavor_t flavor,
+                                     vm_region_info_t info, mach_msg_type_number_t *infoCnt,
+                                     mach_port_t *object_name );
+extern kern_return_t mach_vm_protect( vm_map_t target_task, mach_vm_address_t address,
+                                      mach_vm_size_t size, boolean_t set_maximum,
+                                      vm_prot_t new_protection );
+#else
 #include <mach/mach_vm.h>
 #include <servers/bootstrap.h>
+#endif
 
 static mach_port_t server_mach_port;
 
 void sigchld_callback(void)
 {
+#if defined(__APPLE__) && (TARGET_OS_SIMULATOR || defined(IGAMECX_MACOS_NATIVE))
+#else
     assert(0);  /* should never be called on MacOS */
+#endif
 }
 
 static void mach_set_error(kern_return_t mach_error)
@@ -89,6 +112,13 @@ static int is_rosetta( void )
 
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
 
+static int igamecx_p6119_mach_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_P6_119_REQ_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
@@ -106,6 +136,9 @@ void init_tracing_mechanism(void)
     if (bootstrap_register2( bp, server_dir, server_mach_port, 0 ) != KERN_SUCCESS)
         fatal_error( "Can't check in server_mach_port\n" );
     mach_port_deallocate( mach_task_self(), bp );
+    if (igamecx_p6119_mach_trace())
+        fprintf( stderr, "[iGameCX P6-119 mach] init_tracing_mechanism: registered \"%s\" port=0x%x\n",
+                 server_dir, server_mach_port );
 }
 
 static struct inflight_port *find_inflight_port( struct thread *thread, mach_port_t client )
@@ -193,7 +226,7 @@ static bool check_mach_sender( struct process *process, mach_port_t port, const 
 }
 
 /* receive a mach port from any client process */
-static int receive_mach_port(void)
+static int receive_mach_port_timeout( int timeout_ms )
 {
     struct
     {
@@ -206,8 +239,9 @@ static int receive_mach_port(void)
     mach_msg_return_t ret;
     mach_port_t port;
 
-    ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
-                    0, sizeof(msg), server_mach_port, 0, 0 );
+    ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT) |
+                    (timeout_ms >= 0 ? MACH_RCV_TIMEOUT : 0),
+                    0, sizeof(msg), server_mach_port, timeout_ms >= 0 ? timeout_ms : 0, 0 );
 
     if (ret != MACH_MSG_SUCCESS)
     {
@@ -238,6 +272,8 @@ static int receive_mach_port(void)
     if (thread) release_object( thread );
     return 0;
 }
+
+static int receive_mach_port(void) { return receive_mach_port_timeout( -1 ); }
 
 static void clear_inflight_port( struct inflight_port *port )
 {
@@ -279,8 +315,28 @@ void thread_clear_mach_ports( struct thread *thread )
 /* initialize the per-process tracing mechanism */
 void init_process_tracing( struct process *process )
 {
-    process->process_port = thread_get_inflight_mach_port( current, 1 );
-    process->message_port = thread_get_inflight_mach_port( current, 2 );
+    if (process->igx_inproc_child)
+    {
+        struct inflight_port *port;
+        int tries;
+
+        if (!mach_port_mod_refs( mach_task_self(), mach_task_self(), MACH_PORT_RIGHT_SEND, 1 ))
+            process->process_port = mach_task_self();
+        for (tries = 0; tries < 16 && !(port = find_inflight_port( current, 2 )); tries++)
+            if (receive_mach_port_timeout( 50 )) break;
+        if (port) process->message_port = thread_get_inflight_mach_port( current, 2 );
+        if (igamecx_p6119_mach_trace())
+            fprintf( stderr, "[iGameCX P6-119 mach] in-process child p%04x: process_port=0x%x message_port=0x%x\n",
+                     get_process_id( process ), process->process_port, process->message_port );
+    }
+    else
+    {
+        process->process_port = thread_get_inflight_mach_port( current, 1 );
+        process->message_port = thread_get_inflight_mach_port( current, 2 );
+        if (igamecx_p6119_mach_trace())
+            fprintf( stderr, "[iGameCX P6-119 mach] p%04x: process_port=0x%x message_port=0x%x\n",
+                     get_process_id( process ), process->process_port, process->message_port );
+    }
 
     /* On Mach thread priorities depend on having the process port available, so
      * reapply all thread priorities here after process tracing is initialized */
@@ -499,6 +555,7 @@ extern int __pthread_kill( mach_port_t, int );
 int send_thread_signal( struct thread *thread, int sig )
 {
     int ret = -1;
+    kern_return_t extract_kret = -1;
     mach_port_t process_port = thread->process->process_port;
 
     if (thread->unix_pid != -1 && process_port)
@@ -506,8 +563,8 @@ int send_thread_signal( struct thread *thread, int sig )
         mach_msg_type_name_t type;
         mach_port_t port;
 
-        if (!mach_port_extract_right( process_port, thread->unix_tid,
-                                      MACH_MSG_TYPE_COPY_SEND, &port, &type ))
+        if (!(extract_kret = mach_port_extract_right( process_port, thread->unix_tid,
+                                                      MACH_MSG_TYPE_COPY_SEND, &port, &type )))
         {
             ret = __pthread_kill( port, sig );
             mach_port_deallocate( mach_task_self(), port );
@@ -520,6 +577,11 @@ int send_thread_signal( struct thread *thread, int sig )
             thread->unix_tid = -1;
         }
     }
+    if (igamecx_p6119_mach_trace())
+        fprintf( stderr, "[iGameCX P6-119 mach] send_thread_signal t%04x sig=%d unix_pid=%d unix_tid=0x%x "
+                 "process_port=0x%x extract_kret=0x%x ret=%d errno=%d\n",
+                 thread->id, sig, thread->unix_pid, thread->unix_tid,
+                 process_port, extract_kret, ret, (ret == -1) ? errno : 0 );
     if (debug_level && ret != -1)
         fprintf( stderr, "%04x: *sent signal* signal=%d\n", thread->id, sig );
     return (ret != -1);
@@ -681,3 +743,126 @@ out:
 }
 
 #endif  /* USE_MACH */
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+
+#include <mach/mach.h>
+#include <errno.h>
+#include <string.h>
+
+void sigchld_callback(void) { }
+void init_tracing_mechanism(void) { }
+void init_process_tracing( struct process *process ) { (void)process; }
+void finish_process_tracing( struct process *process ) { (void)process; }
+void init_thread_context( struct thread *thread ) { (void)thread; }
+void get_thread_context( struct thread *thread, struct context_data *context, unsigned int flags )
+{ (void)thread; (void)context; (void)flags; }
+void set_thread_context( struct thread *thread, const struct context_data *context, unsigned int flags )
+{ (void)thread; (void)context; (void)flags; }
+
+extern int __pthread_kill( mach_port_t, int );
+int send_thread_signal( struct thread *thread, int sig )
+{
+    static int s_disabled = -1;
+    int ret = -1;
+    kern_return_t extract_kret = -1;
+
+    if (s_disabled < 0)
+    {
+        const char *e = getenv( "IGAMECX_NO_DEVICE_SUSPEND_SIGNAL" );
+        s_disabled = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (s_disabled) return 0;
+
+    if (thread->unix_tid != -1)
+    {
+        mach_msg_type_name_t type;
+        mach_port_t port;
+
+        if (!(extract_kret = mach_port_extract_right( mach_task_self(), thread->unix_tid,
+                                                      MACH_MSG_TYPE_COPY_SEND, &port, &type )))
+        {
+            ret = __pthread_kill( port, sig );
+            mach_port_deallocate( mach_task_self(), port );
+        }
+        else errno = ESRCH;
+
+        if (ret == -1 && errno == ESRCH) /* thread got killed */
+        {
+            thread->unix_pid = -1;
+            thread->unix_tid = -1;
+        }
+    }
+    {
+        static int s_trace = -1;
+        if (s_trace < 0) { const char *e = getenv( "IGAMECX_DEVICE_SIGNAL_TRACE" ); s_trace = (e && e[0] == '1') ? 1 : 0; }
+        if (s_trace)
+            fprintf( stderr, "[iGameCX P6-148 devsig] send_thread_signal t%04x sig=%d unix_tid=0x%x "
+                     "extract_kret=0x%x ret=%d errno=%d\n",
+                     thread->id, sig, thread->unix_tid, extract_kret, ret, (ret == -1) ? errno : 0 );
+    }
+    return (ret != -1);
+}
+static void device_mach_error( kern_return_t ret )
+{
+    switch (ret)
+    {
+    case KERN_SUCCESS:              break;
+    case KERN_INVALID_ADDRESS:      set_error( STATUS_ACCESS_VIOLATION ); break;
+    case KERN_PROTECTION_FAILURE:   set_error( STATUS_ACCESS_DENIED ); break;
+    default:                        set_error( STATUS_UNSUCCESSFUL ); break;
+    }
+}
+
+int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest )
+{
+    vm_size_t got = 0;
+    kern_return_t ret;
+
+    (void)process;
+    if ((vm_address_t)ptr != ptr) { set_error( STATUS_ACCESS_DENIED ); return 0; }
+    ret = vm_read_overwrite( mach_task_self(), (vm_address_t)ptr, size, (vm_address_t)dest, &got );
+    device_mach_error( ret );
+    return ret == KERN_SUCCESS && got == size;
+}
+
+int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
+                          data_size_t *written )
+{
+    void *data;
+    kern_return_t ret;
+
+    (void)process;
+    if (written) *written = 0;
+    if ((vm_address_t)ptr != ptr) { set_error( STATUS_ACCESS_DENIED ); return 0; }
+    if (!size) return 1;
+    if (posix_memalign( &data, getpagesize(), size )) { set_error( STATUS_NO_MEMORY ); return 0; }
+    memcpy( data, src, size );
+    ret = vm_write( mach_task_self(), (vm_address_t)ptr, (vm_offset_t)data, (mach_msg_type_number_t)size );
+    free( data );
+    device_mach_error( ret );
+    if (ret != KERN_SUCCESS) return 0;
+    if (written) *written = size;
+    return 1;
+}
+
+
+int send_client_mach_port( struct process *process, mach_port_t port, obj_handle_t handle )
+{
+    set_error( STATUS_NOT_IMPLEMENTED );
+    return -1;
+}
+
+mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t client )
+{
+    return 0;
+}
+
+void thread_clear_mach_ports( struct thread *thread )
+{
+}
+
+#endif

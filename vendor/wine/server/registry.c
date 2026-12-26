@@ -1814,6 +1814,7 @@ static void init_supported_machines(void)
     if (prefix_type == PREFIX_64BIT)
     {
         supported_machines[count++] = IMAGE_FILE_MACHINE_ARM64;
+        supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
         supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
         if (supports_aarch32()) supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
         supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
@@ -2019,6 +2020,10 @@ static int save_branch( struct key *key, const char *filename )
     char tmp[32];
     int fd, count = 0, ret = 0;
     FILE *f;
+    int dirfd = AT_FDCWD;
+#ifdef __APPLE__
+    if (igamecx_in_process_server) dirfd = config_dir_fd;
+#endif
 
     if (!(key->flags & KEY_DIRTY))
     {
@@ -2029,11 +2034,11 @@ static int save_branch( struct key *key, const char *filename )
 
     /* test the file type */
 
-    if ((fd = open( filename, O_WRONLY )) != -1)
+    if ((fd = openat( dirfd, filename, O_WRONLY )) != -1)
     {
         /* if file is not a regular file or has multiple links or is accessed
          * via symbolic links, write directly into it; otherwise use a temp file */
-        if (!lstat( filename, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+        if (!fstatat( dirfd, filename, &st, AT_SYMLINK_NOFOLLOW ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
         {
             ftruncate( fd, 0 );
             goto save;
@@ -2046,7 +2051,7 @@ static int save_branch( struct key *key, const char *filename )
     for (;;)
     {
         snprintf( tmp, sizeof(tmp), "reg%lx%04x.tmp", (long) getpid(), count++ );
-        if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
+        if ((fd = openat( dirfd, tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
         if (errno != EEXIST) goto done;
         close( fd );
     }
@@ -2056,7 +2061,7 @@ static int save_branch( struct key *key, const char *filename )
  save:
     if (!(f = fdopen( fd, "w" )))
     {
-        if (tmp[0]) unlink( tmp );
+        if (tmp[0]) unlinkat( dirfd, tmp, 0 );
         close( fd );
         goto done;
     }
@@ -2073,8 +2078,8 @@ static int save_branch( struct key *key, const char *filename )
     if (tmp[0])
     {
         /* if successfully written, rename to final name */
-        if (ret) ret = !rename( tmp, filename );
-        if (!ret) unlink( tmp );
+        if (ret) ret = !renameat( dirfd, tmp, dirfd, filename );
+        if (!ret) unlinkat( dirfd, tmp, 0 );
     }
 
 done:
@@ -2106,8 +2111,12 @@ static void set_periodic_save_timer(void)
 void flush_registry(void)
 {
     int i;
+    int change_cwd = 1;
+#ifdef __APPLE__
+    change_cwd = !igamecx_in_process_server;
+#endif
 
-    if (fchdir( config_dir_fd ) == -1) return;
+    if (change_cwd && fchdir( config_dir_fd ) == -1) return;
     for (i = 0; i < save_branch_count; i++)
     {
         if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
@@ -2117,7 +2126,7 @@ void flush_registry(void)
             perror( " " );
         }
     }
-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+    if (change_cwd && fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
 }
 
 

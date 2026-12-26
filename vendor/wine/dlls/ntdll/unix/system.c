@@ -62,15 +62,21 @@
 # include <sys/auxv.h>
 #endif
 #ifdef __APPLE__
+# include <TargetConditionals.h>
 # include <CoreFoundation/CoreFoundation.h>
-# include <IOKit/IOKitLib.h>
-# include <IOKit/ps/IOPSKeys.h>
-# include <IOKit/ps/IOPowerSources.h>
 # include <mach/mach.h>
 # include <mach/machine.h>
 # include <mach/mach_init.h>
 # include <mach/mach_host.h>
 # include <mach/vm_map.h>
+# if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#  include <os/proc.h>
+# endif
+# if !TARGET_OS_IPHONE
+#  include <IOKit/IOKitLib.h>
+#  include <IOKit/ps/IOPSKeys.h>
+#  include <IOKit/ps/IOPowerSources.h>
+# endif
 #endif
 
 #if defined(HAVE_LIBHWLOC)
@@ -805,6 +811,11 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
     {
         switch (supported_machines[i])
         {
+        case IMAGE_FILE_MACHINE_ARMNT:
+            features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]   = TRUE;
+            features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]  = TRUE;
+            features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE] = TRUE;
+            break;
         case IMAGE_FILE_MACHINE_I386:
         case IMAGE_FILE_MACHINE_AMD64:
             have_x86 = TRUE;
@@ -815,7 +826,9 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
 
     if (have_x86)
     {
+#ifndef __APPLE__
         XSTATE_CONFIGURATION *xstate_config = &data->XState;
+#endif
 
         features[PF_MMX_INSTRUCTIONS_AVAILABLE]    = TRUE;
         features[PF_XMMI_INSTRUCTIONS_AVAILABLE]   = TRUE;
@@ -823,11 +836,32 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
         features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
         features[PF_COMPARE_EXCHANGE128]           = TRUE;
+#ifndef __APPLE__
         features[PF_XSAVE_ENABLED]                 = TRUE;
+#else
+        {
+            const char *avx = getenv( "IGAMECX_FEX_AVX" );
+            if (!(avx && avx[0] == '0'))
+            {
+                features[PF_XSAVE_ENABLED]              = TRUE;
+                features[PF_AVX_INSTRUCTIONS_AVAILABLE]  = TRUE;
+                features[PF_AVX2_INSTRUCTIONS_AVAILABLE] = TRUE;
+                data->XState.EnabledFeatures = data->XState.EnabledVolatileFeatures = XSTATE_MASK_LEGACY | XSTATE_MASK_AVX;
+                data->XState.Features[XSTATE_LEGACY_FLOATING_POINT].Offset = 0;
+                data->XState.Features[XSTATE_LEGACY_FLOATING_POINT].Size   = 10 * sizeof(M128A);
+                data->XState.Features[XSTATE_LEGACY_SSE].Offset = 10 * sizeof(M128A);
+                data->XState.Features[XSTATE_LEGACY_SSE].Size   = 16 * sizeof(M128A);
+                data->XState.Features[XSTATE_AVX].Offset = sizeof(XSAVE_AREA);
+                data->XState.Features[XSTATE_AVX].Size   = sizeof(YMMCONTEXT);
+                data->XState.Size = data->XState.AllFeatureSize = sizeof(XSAVE_FORMAT) + sizeof(XSTATE);
+            }
+        }
+#endif
         features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
         features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
         features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
         features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
+#ifndef __APPLE__
         features[PF_AVX_INSTRUCTIONS_AVAILABLE]    = TRUE;
         features[PF_AVX2_INSTRUCTIONS_AVAILABLE]   = TRUE;
 
@@ -839,6 +873,7 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         xstate_config->Features[XSTATE_AVX].Offset = sizeof(XSAVE_AREA);
         xstate_config->Features[XSTATE_AVX].Size   = sizeof(YMMCONTEXT);
         xstate_config->Size = xstate_config->AllFeatureSize = sizeof(XSAVE_FORMAT) + sizeof(XSTATE);
+#endif
     }
 }
 
@@ -2354,7 +2389,7 @@ static struct smbios_prologue *create_smbios_data(void)
     return buf.prologue;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
 
 static struct smbios_prologue *get_smbios_from_iokit(void)
 {
@@ -2570,6 +2605,37 @@ static NTSTATUS get_firmware_info( SYSTEM_FIRMWARE_TABLE_INFORMATION *sfti, ULON
     }
 }
 
+#ifdef __APPLE__
+BOOL igamecx_memory_limit( ULONGLONG *limit, ULONGLONG *available )
+{
+    static ULONGLONG total;
+    static int from_env = -1;
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+    if (from_env < 0)
+    {
+        const char *env = getenv( "IGAMECX_MEMORY_LIMIT_MB" );
+        ULONGLONG mb = env ? strtoull( env, NULL, 10 ) : 0;
+        if (mb) total = mb << 20;
+        from_env = mb != 0;
+    }
+    if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count ) != KERN_SUCCESS) return FALSE;
+    if (from_env) *available = total > vm.phys_footprint ? total - vm.phys_footprint : 0;
+    else
+    {
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+        *available = os_proc_available_memory();
+        if (!total) total = vm.phys_footprint + *available;
+#else
+        return FALSE;
+#endif
+    }
+    *limit = total;
+    return TRUE;
+}
+#endif
+
 static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
 {
     unsigned long long totalram = 0, freeram = 0, totalswap = 0, freeswap = 0;
@@ -2702,7 +2768,6 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
             mach_port_deallocate(mach_task_self(), host);
         }
 #endif
-
         if (!totalram)
         {
             mib[1] = HW_PHYSMEM;
@@ -2715,6 +2780,16 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
             size_sys = sizeof(val);
             if (!sysctl(mib, 2, &val, &size_sys, NULL, 0) && size_sys == sizeof(val)) freeram = val;
         }
+#ifdef __APPLE__
+        {
+            ULONGLONG limit, available;
+            if (igamecx_memory_limit( &limit, &available ))
+            {
+                totalram = min( totalram, limit );
+                freeram = available;
+            }
+        }
+#endif
 #ifdef VM_SWAPUSAGE
         {
             struct xsw_usage swap;
@@ -4475,6 +4550,10 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 
 static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 {
+#if TARGET_OS_IPHONE
+    bs->AcOnLine = TRUE;
+    return STATUS_SUCCESS;
+#else
     CFTypeRef blob = IOPSCopyPowerSourcesInfo();
     CFArrayRef sources = IOPSCopyPowerSourcesList( blob );
     CFIndex count, i;
@@ -4576,6 +4655,7 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 
     CFRelease( sources );
     return STATUS_SUCCESS;
+#endif
 }
 
 #elif defined(__FreeBSD__)

@@ -4041,6 +4041,8 @@ static bool is_same_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_ir_expr 
 {
     if (a->op != b->op)
         return false;
+    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
+        return false;
 
     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
     {

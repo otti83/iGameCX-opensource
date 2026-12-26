@@ -98,7 +98,7 @@ static ULONG STDMETHODCALLTYPE d2d_dc_render_target_Release(ID2D1DCRenderTarget 
         IUnknown_Release(render_target->dxgi_inner);
         if (render_target->dxgi_surface)
             IDXGISurface1_Release(render_target->dxgi_surface);
-        ID3D10Device1_Release(render_target->d3d_device);
+        ID3D11Device_Release(render_target->d3d_device);
         free(render_target);
     }
 
@@ -835,7 +835,7 @@ static const struct d2d_device_context_ops d2d_dc_render_target_ops =
 };
 
 HRESULT d2d_dc_render_target_init(struct d2d_dc_render_target *render_target, ID2D1Factory1 *factory,
-        ID3D10Device1 *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc)
+        ID3D11Device *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc)
 {
     IDXGIDevice *dxgi_device;
     ID2D1Device *device;
@@ -862,7 +862,7 @@ HRESULT d2d_dc_render_target_init(struct d2d_dc_render_target *render_target, ID
             return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     }
 
-    if (FAILED(hr = ID3D10Device1_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
+    if (FAILED(hr = ID3D11Device_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {
         WARN("Failed to get DXGI device interface, hr %#lx.\n", hr);
         return hr;
@@ -895,7 +895,7 @@ HRESULT d2d_dc_render_target_init(struct d2d_dc_render_target *render_target, ID
     }
 
     render_target->d3d_device = d3d_device;
-    ID3D10Device1_AddRef(render_target->d3d_device);
+    ID3D11Device_AddRef(render_target->d3d_device);
 
     return S_OK;
 }

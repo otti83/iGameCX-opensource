@@ -1,0 +1,18 @@
+WINE REGISTRY Version 2
+#arch=win64
+
+[System\\CurrentControlSet\\Services\\RpcSs] 0
+"Type"=dword:00000020
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\rpcss.exe"
+"DisplayName"="Remote Procedure Call (RPC)"
+"Description"="RPC service"
+
+[System\\CurrentControlSet\\Services\\PlugPlay] 0
+"Type"=dword:00000020
+"Start"=dword:00000002
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\plugplay.exe"
+"DisplayName"="Plug and Play Service"
+"Description"="Enables automatic configuration of devices"

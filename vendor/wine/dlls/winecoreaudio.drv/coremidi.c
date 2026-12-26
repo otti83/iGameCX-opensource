@@ -86,11 +86,114 @@
 #include "audioclient.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/igx_slot_heap.h"
 
 #include "coreaudio.h"
 #include "unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(midi);
+
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+
+NTSTATUS unix_midi_init(void *args)
+{
+    struct midi_init_params *params = args;
+    *params->err = DRV_FAILURE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_midi_release(void *args)
+{
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_midi_out_message(void *args)
+{
+    struct midi_out_message_params *params = args;
+    params->notify->send_notify = FALSE;
+    *params->err = MMSYSERR_NOTENABLED;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_midi_in_message(void *args)
+{
+    struct midi_in_message_params *params = args;
+    params->notify->send_notify = FALSE;
+    *params->err = MMSYSERR_NOTENABLED;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_midi_notify_wait(void *args)
+{
+    struct midi_notify_wait_params *params = args;
+    *params->quit = TRUE;
+    return STATUS_SUCCESS;
+}
+
+#ifdef _WIN64
+typedef UINT PTR32;
+
+NTSTATUS unix_wow64_midi_init(void *args)
+{
+    struct { PTR32 err; } *params = args;
+    UINT *err = ULongToPtr(params->err);
+    *err = DRV_FAILURE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_wow64_midi_out_message(void *args)
+{
+    struct
+    {
+        UINT dev_id;
+        UINT msg;
+        PTR32 user;
+        PTR32 param_1;
+        PTR32 param_2;
+        PTR32 err;
+        PTR32 notify;
+    } *params = args;
+    struct notify_context *notify = ULongToPtr(params->notify);
+    UINT *err = ULongToPtr(params->err);
+    notify->send_notify = FALSE;
+    *err = MMSYSERR_NOTENABLED;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_wow64_midi_in_message(void *args)
+{
+    struct
+    {
+        UINT dev_id;
+        UINT msg;
+        PTR32 user;
+        PTR32 param_1;
+        PTR32 param_2;
+        PTR32 err;
+        PTR32 notify;
+    } *params = args;
+    struct notify_context *notify = ULongToPtr(params->notify);
+    UINT *err = ULongToPtr(params->err);
+    notify->send_notify = FALSE;
+    *err = MMSYSERR_NOTENABLED;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unix_wow64_midi_notify_wait(void *args)
+{
+    struct
+    {
+        PTR32 quit;
+        PTR32 notify;
+    } *params = args;
+    BOOL *quit = ULongToPtr(params->quit);
+    *quit = TRUE;
+    return STATUS_SUCCESS;
+}
+#endif /* _WIN64 */
+
+#else
 
 struct midi_dest
 {
@@ -120,6 +223,13 @@ struct midi_src
 };
 
 static MIDIClientRef midi_client;
+
+#define OWNED_MIDI ((UINT_PTR)1 << 61)
+
+static void retire_midi_client(void *client)
+{
+    MIDIClientDispose((MIDIClientRef)(UINT_PTR)client);
+}
 static MIDIPortRef midi_out_port, midi_in_port;
 static UINT num_dests, num_srcs;
 static struct midi_dest *dests;
@@ -320,6 +430,7 @@ NTSTATUS unix_midi_init(void *args)
     pthread_mutex_unlock(&notify_mutex);
 
     sc = MIDIClientCreate(name, NULL /* FIXME use notify proc */, NULL, &midi_client);
+    if (!sc) igx_slot_own((void *)(OWNED_MIDI | midi_client), IGX_SLOT_AUDIO, retire_midi_client);
     CFRelease(name);
     if (sc)
     {
@@ -426,7 +537,12 @@ NTSTATUS unix_midi_release(void *args)
     /* stop the notify_wait thread */
     notify_post(NULL);
 
-    if (midi_client) MIDIClientDispose(midi_client); /* MIDIClientDispose will close all ports */
+    if (midi_client)
+    {
+        igx_slot_disown(OWNED_MIDI | midi_client);
+        MIDIClientDispose(midi_client); /* MIDIClientDispose will close all ports */
+        midi_client = 0;
+    }
 
     free(srcs);
     free(dests);
@@ -525,10 +641,17 @@ static BOOL synth_unit_init(AudioUnit synth, AUGraph graph)
     return TRUE;
 }
 
+static void retire_synth_graph(void *graph)
+{
+    AUGraphStop(graph);
+    DisposeAUGraph(graph);
+}
+
 static BOOL synth_unit_close(AUGraph graph)
 {
     OSStatus sc;
 
+    igx_slot_disown((UINT_PTR)graph);
     sc = AUGraphStop(graph);
     if (sc != noErr)
     {
@@ -592,6 +715,7 @@ static UINT midi_out_open(WORD dev_id, MIDIOPENDESC *midi_desc, UINT flags, stru
             ERR("SynthUnit_CreateDefaultSynthUnit dest=%p failed\n", dest);
             return MMSYSERR_ERROR;
         }
+        igx_slot_own(dest->graph, IGX_SLOT_AUDIO, retire_synth_graph);
         if (!synth_unit_init(dest->synth, dest->graph))
         {
             ERR("SynthUnit_Initialise dest=%p failed\n", dest);
@@ -1253,7 +1377,14 @@ NTSTATUS unix_midi_notify_wait(void *args)
     pthread_mutex_lock(&notify_mutex);
 
     while (!notify_quit && notify_buffer_empty())
-        pthread_cond_wait(&notify_cond, &notify_mutex);
+    {
+        extern void igx_unix_quit_poll(void);
+        struct timespec wait = { 0, 100 * 1000 * 1000 };
+        pthread_cond_timedwait_relative_np(&notify_cond, &notify_mutex, &wait);
+        pthread_mutex_unlock(&notify_mutex);
+        igx_unix_quit_poll();
+        pthread_mutex_lock(&notify_mutex);
+    }
 
     *params->quit = notify_quit;
     if (!notify_quit) notify_buffer_remove(params->notify);
@@ -1406,6 +1537,11 @@ NTSTATUS unix_wow64_midi_out_message(void *args)
         params.param_1 = (UINT_PTR)&open_desc;
         break;
 
+    case MODM_GETDEVCAPS:
+    case MODM_GETVOLUME:
+        params.param_1 = (UINT_PTR)ULongToPtr(params32->param_1);
+        break;
+
     case MODM_LONGDATA:
         hdr32 = ULongToPtr(params32->param_1);
 
@@ -1530,6 +1666,10 @@ NTSTATUS unix_wow64_midi_in_message(void *args)
         params.param_1 = (UINT_PTR)&open_desc;
         break;
 
+    case MIDM_GETDEVCAPS:
+        params.param_1 = (UINT_PTR)ULongToPtr(params32->param_1);
+        break;
+
     case MIDM_ADDBUFFER:
         hdr32 = ULongToPtr(params32->param_1);
 
@@ -1629,3 +1769,5 @@ NTSTATUS unix_wow64_midi_notify_wait(void *args)
 }
 
 #endif /* _WIN64 */
+
+#endif

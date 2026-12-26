@@ -1083,6 +1083,57 @@ static void WINAPI socket_apc( void *apc_user, IO_STATUS_BLOCK *io, ULONG reserv
     func( NtStatusToWSAError( io->Status ), io->Information, (OVERLAPPED *)io, 0 );
 }
 
+static unsigned int igamecx_sockdump_limit( void )
+{
+    static int limit = -1;
+
+    if (limit < 0)
+    {
+        char buf[16];
+        DWORD n = GetEnvironmentVariableA( "IGAMECX_TRACE_SOCKDUMP", buf, sizeof(buf) );
+        unsigned int v = 0, i;
+
+        if (!n || n >= sizeof(buf) || !buf[0] || buf[0] == '0') limit = 0;
+        else
+        {
+            for (i = 0; buf[i] >= '0' && buf[i] <= '9'; i++) v = v * 10 + (buf[i] - '0');
+            if (v < 16) v = 64;
+            if (v > 256) v = 256;
+            limit = v;
+        }
+    }
+    return limit;
+}
+
+static void igamecx_sockdump( const char *tag, SOCKET s, const WSABUF *buffers, DWORD count, DWORD total )
+{
+    static const char hexdig[] = "0123456789abcdef";
+    unsigned int limit = igamecx_sockdump_limit(), shown = 0;
+    char hex[3 * 256 + 1], asc[256 + 1];
+    DWORD i;
+
+    if (!limit || !buffers || !total) return;
+
+    for (i = 0; i < count && shown < limit && shown < total; i++)
+    {
+        const unsigned char *p = (const unsigned char *)buffers[i].buf;
+        ULONG len = buffers[i].len, j;
+
+        if (!p) continue;
+        for (j = 0; j < len && shown < limit && shown < total; j++, shown++)
+        {
+            hex[3 * shown]     = hexdig[p[j] >> 4];
+            hex[3 * shown + 1] = hexdig[p[j] & 0xf];
+            hex[3 * shown + 2] = ' ';
+            asc[shown] = (p[j] >= 0x20 && p[j] < 0x7f) ? (char)p[j] : '.';
+        }
+    }
+    hex[3 * shown] = 0;
+    asc[shown] = 0;
+    ERR( "[iGameCX SOCKDUMP] %-4s sock=%#Ix bytes=%lu head=%u [%s] \"%s\"\n",
+         tag, s, total, shown, hex, asc );
+}
+
 static int WS2_recv_base( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *ret_size, DWORD *flags,
                           struct sockaddr *addr, int *addr_len, OVERLAPPED *overlapped,
                           LPWSAOVERLAPPED_COMPLETION_ROUTINE completion, WSABUF *control )
@@ -1134,6 +1185,7 @@ static int WS2_recv_base( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *
         status = piosb->Status;
     }
     if (!status && ret_size) *ret_size = piosb->Information;
+    if (!status) igamecx_sockdump( "recv", s, buffers, buffer_count, piosb->Information );
     SetLastError( NtStatusToWSAError( status ) );
     TRACE( "status %#lx.\n", status );
     return status ? -1 : 0;
@@ -1153,6 +1205,13 @@ static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, WSABUF *co
     TRACE( "socket %#Ix, buffers %p, buffer_count %lu, flags %#lx, addr %p, "
            "addr_len %d, overlapped %p, completion %p\n",
            s, buffers, buffer_count, flags, addr, addr_len, overlapped, completion );
+
+    if (igamecx_sockdump_limit())
+    {
+        DWORD i, total = 0;
+        for (i = 0; buffers && i < buffer_count; i++) total += buffers[i].len;
+        igamecx_sockdump( "send", s, buffers, buffer_count, total );
+    }
 
     if (!is_valid_socket( s ))
     {

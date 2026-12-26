@@ -968,6 +968,46 @@ static struct block *split_block( struct heap *heap, ULONG flags, struct block *
 }
 
 
+static int p6_81_env_is_one( const WCHAR *name_w )
+{
+    UNICODE_STRING nameU, valU;
+    WCHAR buf[8];
+    nameU.Buffer = (WCHAR *)name_w;
+    nameU.Length = (USHORT)(wcslen( name_w ) * sizeof(WCHAR));
+    nameU.MaximumLength = nameU.Length;
+    valU.Buffer = buf;
+    valU.Length = 0;
+    valU.MaximumLength = sizeof(buf);
+    if (RtlQueryEnvironmentVariable_U( NULL, &nameU, &valU )) return 0;
+    return (valU.Length == sizeof(WCHAR) && buf[0] == L'1') ? 1 : 0;
+}
+
+static int p6_81_bucket_enabled(void)
+{
+    static int v = -1;
+    if (v == -1)
+        v = p6_81_env_is_one( L"IGAMECX_P6_81_DARWIN_HEAP_GROW_BUCKET" );
+    return v;
+}
+
+static int p6_81_bucket_trace(void)
+{
+    static int v = -1;
+    if (v == -1)
+        v = p6_81_env_is_one( L"IGAMECX_P6_81_DARWIN_HEAP_GROW_TRACE" );
+    return v;
+}
+
+static SIZE_T p6_81_bucket_round( SIZE_T s )
+{
+    if (s <= 0x100000)        return 0x100000;
+    if (s <= 0x400000)        return 0x400000;
+    if (s <= 0x1000000)       return 0x1000000;
+    if (s <= 0x4000000)       return 0x4000000;
+    if (s <= 0x10000000)      return 0x10000000;
+    return (s + 0x0fffffff) & ~(SIZE_T)0x0fffffff;
+}
+
 static void *allocate_region( struct heap *heap, ULONG flags, SIZE_T *region_size, SIZE_T *commit_size )
 {
     const SIZE_T align = 0x400 * sizeof(void*);  /* minimum alignment for virtual allocations */
@@ -983,18 +1023,46 @@ static void *allocate_region( struct heap *heap, ULONG flags, SIZE_T *region_siz
     *region_size = ROUND_SIZE( *region_size, align - 1 );
     *commit_size = ROUND_SIZE( *commit_size, align - 1 );
 
-    /* allocate the memory block */
-    if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, region_size, MEM_RESERVE,
-                                           get_protection_type( flags ) )))
     {
-        WARN( "Could not allocate %#Ix bytes, status %#lx\n", *region_size, status );
-        return NULL;
-    }
-    if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, commit_size, MEM_COMMIT,
-                                           get_protection_type( flags ) )))
-    {
-        WARN( "Could not commit %#Ix bytes, status %#lx\n", *commit_size, status );
-        return NULL;
+        SIZE_T reserve_size = *region_size;
+        SIZE_T orig_region = *region_size;
+        SIZE_T saved_commit = *commit_size;
+        SIZE_T effective_reserve;
+        SIZE_T effective_commit;
+        int bucketed_active = 0;
+
+        if (p6_81_bucket_enabled())
+        {
+            SIZE_T bucketed = p6_81_bucket_round( reserve_size );
+            if (bucketed > reserve_size)
+            {
+                if (p6_81_bucket_trace())
+                    WARN( "[P6-81SF BUCKET] requested reserve=%#Ix commit=%#Ix -> bucket=%#Ix\n",
+                          reserve_size, saved_commit, bucketed );
+                reserve_size = bucketed;
+                bucketed_active = 1;
+            }
+        }
+
+        effective_reserve = reserve_size;
+        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &effective_reserve,
+                                               MEM_RESERVE, get_protection_type( flags ) )))
+        {
+            WARN( "Could not allocate %#Ix bytes, status %#lx\n", reserve_size, status );
+            return NULL;
+        }
+
+        effective_commit = saved_commit;
+        if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &effective_commit,
+                                               MEM_COMMIT, get_protection_type( flags ) )))
+        {
+            WARN( "Could not commit %#Ix bytes, status %#lx\n", saved_commit, status );
+            return NULL;
+        }
+
+        *region_size = bucketed_active ? orig_region : effective_reserve;
+        *commit_size = effective_commit;
+        (void)bucketed_active;
     }
 
     return addr;

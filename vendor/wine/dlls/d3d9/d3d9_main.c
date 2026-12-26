@@ -23,6 +23,7 @@
 
 #include "initguid.h"
 #include "d3d9_private.h"
+#include "fe9_proxy.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d9);
 
@@ -35,8 +36,12 @@ void WINAPI DebugSetMute(void) {
 IDirect3D9 * WINAPI DECLSPEC_HOTPATCH Direct3DCreate9(UINT sdk_version)
 {
     struct d3d9 *object;
+    IDirect3D9Ex *thin;
 
     TRACE("sdk_version %#x.\n", sdk_version);
+
+    if (igamecx_d9thin_try_create(sdk_version, FALSE, &thin))
+        return (IDirect3D9 *)thin;
 
     if (!(object = calloc(1, sizeof(*object))))
         return NULL;
@@ -59,6 +64,9 @@ HRESULT WINAPI DECLSPEC_HOTPATCH Direct3DCreate9Ex(UINT sdk_version, IDirect3D9E
 
     TRACE("sdk_version %#x, d3d9ex %p.\n", sdk_version, d3d9ex);
 
+    if (igamecx_d9thin_try_create(sdk_version, TRUE, d3d9ex))
+        return *d3d9ex ? D3D_OK : D3DERR_NOTAVAILABLE;
+
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
@@ -80,7 +88,19 @@ IDirect3D9 * WINAPI DECLSPEC_HOTPATCH Direct3DCreate9On12(UINT sdk_version, D3D9
     struct d3d9 *object;
     BOOL d3d9on12 = TRUE;
 
+    if (!d3d9on12_args || !d3d9on12_args->Enable9On12 || !d3d9on12_args_count)
+        return Direct3DCreate9(sdk_version);
+
     TRACE("sdk_version %#x, d3d9on12_args %p, d3d9on12_args_count %#x.\n", sdk_version, d3d9on12_args, d3d9on12_args_count);
+
+    if (igamecx_d9thin_backend_selected())
+    {
+        static LONG said;
+        if (!InterlockedExchange(&said, 1))
+            ERR("iGameCX: Direct3DCreate9On12 runs on wined3d even though the d12mt backend is "
+                "selected -- 9On12 is an app-chosen route, not a backend substitution. Said once "
+                "per process so the choice is visible in the log.\n");
+    }
 
     if (!(object = calloc(1, sizeof(*object))))
         return NULL;

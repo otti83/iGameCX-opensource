@@ -189,7 +189,8 @@ extern atom_t wine_server_add_atom( void *req, UNICODE_STRING *str );
 extern BOOL is_desktop_class( UNICODE_STRING *name );
 extern BOOL is_message_class( UNICODE_STRING *name );
 extern ATOM get_builtin_class_atom( enum ntuser_client_procs proc );
-extern void register_builtin_classes(void);
+extern BOOL register_builtin_classes(void);
+extern BOOL register_builtin_classes_locked(void);
 extern void register_desktop_class(void);
 
 /* imm.c */
@@ -222,6 +223,7 @@ extern void release_opengl_drawables( struct list *drawables );
 extern struct vulkan_instance *vulkan_instance_create( const struct vulkan_instance_extensions *extensions );
 
 /* window.c */
+extern unsigned int igx_popup_wait_begin( DWORD count, DWORD timeout, DWORD mask, DWORD flags );
 HANDLE alloc_user_handle( void *ptr, unsigned short type );
 void *free_user_handle( HANDLE handle, unsigned short type );
 void *get_user_handle_ptr( HANDLE handle, unsigned short type );

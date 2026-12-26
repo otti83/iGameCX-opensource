@@ -4320,6 +4320,7 @@ DECL_HANDLER(socket_get_icmp_id)
     release_object( sock );
 }
 
+#ifndef __APPLE__
 static inline MIB_TCP_STATE tcp_state_to_mib_state( int state )
 {
    switch (state)
@@ -4338,12 +4339,32 @@ static inline MIB_TCP_STATE tcp_state_to_mib_state( int state )
       case TCPS_CLOSED: return MIB_TCP_STATE_CLOSED;
    }
 }
+#endif
+
+#ifdef __APPLE__
+static MIB_TCP_STATE apple_tcp_state_to_mib_state( int darwin_state )
+{
+    switch (darwin_state)
+    {
+        case 0:  return MIB_TCP_STATE_CLOSED;
+        case 1:  return MIB_TCP_STATE_LISTEN;
+        case 2:  return MIB_TCP_STATE_SYN_SENT;
+        case 3:  return MIB_TCP_STATE_SYN_RCVD;
+        case 4:  return MIB_TCP_STATE_ESTAB;
+        case 5:  return MIB_TCP_STATE_CLOSE_WAIT;
+        case 6:  return MIB_TCP_STATE_FIN_WAIT1;
+        case 7:  return MIB_TCP_STATE_CLOSING;
+        case 8:  return MIB_TCP_STATE_LAST_ACK;
+        case 9:  return MIB_TCP_STATE_FIN_WAIT2;
+        case 10: return MIB_TCP_STATE_TIME_WAIT;
+        default: return MIB_TCP_STATE_CLOSED;
+    }
+}
+#endif
 
 static MIB_TCP_STATE get_tcp_socket_state( int fd )
 {
 #ifdef __APPLE__
-    /* The macOS getsockopt name and struct are compatible with those on Linux
-       and FreeBSD, just named differently. */
     #define TCP_INFO TCP_CONNECTION_INFO
     #define tcp_info tcp_connection_info
 #endif
@@ -4351,7 +4372,11 @@ static MIB_TCP_STATE get_tcp_socket_state( int fd )
     struct tcp_info info;
     socklen_t info_len = sizeof(info);
     if (getsockopt( fd, IPPROTO_TCP, TCP_INFO, &info, &info_len ) == 0)
+#ifdef __APPLE__
+        return apple_tcp_state_to_mib_state( info.tcpi_state );
+#else
         return tcp_state_to_mib_state( info.tcpi_state );
+#endif
 
     if (debug_level)
         fprintf( stderr, "getsockopt TCP_INFO failed: %s\n", strerror( errno ) );

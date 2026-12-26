@@ -41,6 +41,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxdiag);
 
+#define IGX_DXTRACE(fmt, ...) TRACE("[IGX-DXDIAG] " fmt "\n", ##__VA_ARGS__)
+
 static HRESULT build_information_tree(IDxDiagContainerImpl_Container **pinfo_root);
 static void free_information_tree(IDxDiagContainerImpl_Container *node);
 
@@ -115,17 +117,24 @@ static HRESULT WINAPI IDxDiagProviderImpl_Initialize(IDxDiagProvider *iface,
     HRESULT hr;
 
     TRACE("(%p,%p)\n", iface, pParams);
+    IGX_DXTRACE("Initialize: entered pParams=%p", pParams);
 
     if (NULL == pParams) {
+      IGX_DXTRACE("Initialize: returning E_POINTER (pParams NULL)");
       return E_POINTER;
     }
+    IGX_DXTRACE("Initialize: dwSize=%lu (want=%lu) dwDxDiagHeaderVersion=%lu (want=%d)",
+                (unsigned long)pParams->dwSize, (unsigned long)sizeof(DXDIAG_INIT_PARAMS),
+                (unsigned long)pParams->dwDxDiagHeaderVersion, DXDIAG_DX9_SDK_VERSION);
     if (pParams->dwSize != sizeof(DXDIAG_INIT_PARAMS) ||
         pParams->dwDxDiagHeaderVersion != DXDIAG_DX9_SDK_VERSION) {
+      IGX_DXTRACE("Initialize: returning E_INVALIDARG (param mismatch)");
       return E_INVALIDARG;
     }
 
     if (!This->info_root)
     {
+        IGX_DXTRACE("Initialize: calling build_information_tree (info_root=NULL)");
         hr = build_information_tree(&This->info_root);
         if (FAILED(hr))
             return hr;
@@ -431,8 +440,12 @@ static BOOL get_process_name_from_pid(DWORD pid, WCHAR *buf, DWORD chars)
 static BOOL is_netmeeting_running(void)
 {
     DWORD list_count;
-    DWORD *pid_list = enumerate_processes(&list_count);
+    DWORD *pid_list;
 
+    IGX_DXTRACE("is_netmeeting_running: iGameCX short-circuit -> FALSE");
+    return FALSE;
+
+    pid_list = enumerate_processes(&list_count);
     if (pid_list)
     {
         DWORD i;
@@ -551,49 +564,49 @@ static HRESULT fill_processor_information(IDxDiagContainerImpl_Container *node)
 
     hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void**)&wbem_locator);
     if(FAILED(hr))
-        return hr;
+        goto igx_fallback;
 
     bstr = SysAllocString(L"\\\\.\\root\\cimv2");
     if(!bstr) {
         IWbemLocator_Release(wbem_locator);
-        return E_OUTOFMEMORY;
+        goto igx_fallback;
     }
     hr = IWbemLocator_ConnectServer(wbem_locator, bstr, NULL, NULL, NULL, 0, NULL, NULL, &wbem_service);
     IWbemLocator_Release(wbem_locator);
     SysFreeString(bstr);
     if(FAILED(hr))
-        return hr;
+        goto igx_fallback;
 
     bstr = SysAllocString(L"Win32_Processor");
     if(!bstr) {
         IWbemServices_Release(wbem_service);
-        return E_OUTOFMEMORY;
+        goto igx_fallback;
     }
     hr = IWbemServices_CreateInstanceEnum(wbem_service, bstr, WBEM_FLAG_SYSTEM_ONLY, NULL, &wbem_enum);
     IWbemServices_Release(wbem_service);
     SysFreeString(bstr);
     if(FAILED(hr))
-        return hr;
+        goto igx_fallback;
 
     hr = IEnumWbemClassObject_Next(wbem_enum, 1000, 1, &wbem_class, &no);
     IEnumWbemClassObject_Release(wbem_enum);
     if(FAILED(hr))
-        return hr;
+        goto igx_fallback;
 
     hr = IWbemClassObject_Get(wbem_class, L"NumberOfLogicalProcessors", 0, &cpu_no, NULL, NULL);
     if(FAILED(hr)) {
         IWbemClassObject_Release(wbem_class);
-        return hr;
+        goto igx_fallback;
     }
     hr = IWbemClassObject_Get(wbem_class, L"MaxClockSpeed", 0, &clock_speed, NULL, NULL);
     if(FAILED(hr)) {
         IWbemClassObject_Release(wbem_class);
-        return hr;
+        goto igx_fallback;
     }
     hr = IWbemClassObject_Get(wbem_class, L"Name", 0, &cpu_name, NULL, NULL);
     IWbemClassObject_Release(wbem_class);
     if(FAILED(hr))
-        return hr;
+        goto igx_fallback;
 
     swprintf(print_buf, ARRAY_SIZE(print_buf), L"%s(%d CPUs), ~%dMHz",
              V_BSTR(&cpu_name), V_I4(&cpu_no), V_I4(&clock_speed));
@@ -601,6 +614,12 @@ static HRESULT fill_processor_information(IDxDiagContainerImpl_Container *node)
     VariantClear(&cpu_no);
     VariantClear(&clock_speed);
 
+    return add_bstr_property(node, L"szProcessorEnglish", print_buf);
+
+igx_fallback:
+    IGX_DXTRACE("fill_processor_information: WMI failed (hr=%08lx) -> best-effort fallback", (unsigned long)hr);
+    swprintf(print_buf, ARRAY_SIZE(print_buf), L"%s(%d CPUs), ~%dMHz",
+             L"x86_64 Compatible Processor", 1, 2400);
     return add_bstr_property(node, L"szProcessorEnglish", print_buf);
 }
 
@@ -646,7 +665,9 @@ static HRESULT build_systeminfo_tree(IDxDiagContainerImpl_Container *node)
         return hr;
 
     msex.dwLength = sizeof(msex);
+    IGX_DXTRACE("systeminfo: before GlobalMemoryStatusEx");
     GlobalMemoryStatusEx(&msex);
+    IGX_DXTRACE("systeminfo: after GlobalMemoryStatusEx");
 
     hr = add_ull_as_bstr_property(node, L"ullPhysicalMemory", msex.ullTotalPhys);
     if (FAILED(hr))
@@ -660,7 +681,9 @@ static HRESULT build_systeminfo_tree(IDxDiagContainerImpl_Container *node)
     if (FAILED(hr))
         return hr;
 
+    IGX_DXTRACE("systeminfo: before is_netmeeting_running");
     hr = add_bool_property(node, L"bNetMeetingRunning", is_netmeeting_running());
+    IGX_DXTRACE("systeminfo: after is_netmeeting_running");
     if (FAILED(hr))
         return hr;
 
@@ -742,7 +765,9 @@ static HRESULT build_systeminfo_tree(IDxDiagContainerImpl_Container *node)
     if (FAILED(hr))
         return hr;
 
+    IGX_DXTRACE("systeminfo: before fill_processor_information (WMI)");
     hr = fill_processor_information(node);
+    IGX_DXTRACE("systeminfo: after fill_processor_information hr=%08lx", (unsigned long)hr);
     if (FAILED(hr))
         return hr;
 
@@ -1890,13 +1915,12 @@ static HRESULT build_information_tree(IDxDiagContainerImpl_Container **pinfo_roo
             return E_OUTOFMEMORY;
         }
 
+        IGX_DXTRACE("subtree begin %s", debugstr_w(root_children[index].name));
         hr = root_children[index].initfunc(node);
+        IGX_DXTRACE("subtree end %s hr=%08lx", debugstr_w(root_children[index].name), (unsigned long)hr);
         if (FAILED(hr))
-        {
-            free_information_tree(node);
-            free_information_tree(info_root);
-            return hr;
-        }
+            IGX_DXTRACE("subtree %s TOLERATED (added empty/partial, hr=%08lx)",
+                        debugstr_w(root_children[index].name), (unsigned long)hr);
 
         add_subcontainer(info_root, node);
     }

@@ -39,6 +39,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+# define IGX_SO_EXT ".dylib"
+#else
+# define IGX_SO_EXT ".so"
+#endif
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
 #ifdef HAVE_PWD_H
 # include <pwd.h>
 #endif
@@ -88,8 +102,61 @@
 #include "unix_private.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/igamecx_role_census.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(module);
+
+static int igx_role_census_enabled(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    const char *value = getenv( "IGAMECX_SIM_STEAM_ROLE_CENSUS" );
+    return value && !strcmp( value, "1" );
+#else
+    return 0;
+#endif
+}
+
+static enum igx_role_image igx_current_role_image = IGX_ROLE_IMAGE_OTHER;
+
+BOOL igx_role_census_is_java(void)
+{
+    return igx_role_census_enabled() && igx_current_role_image == IGX_ROLE_IMAGE_JAVA;
+}
+
+void igx_role_census_child_started(void)
+{
+    RTL_USER_PROCESS_PARAMETERS *params;
+    struct igx_role_metadata metadata;
+    unsigned int wine_pid;
+    FILE *stream;
+    igx_wait_snapshot_init();
+    if (!igx_role_census_enabled() || !peb || !(params = peb->ProcessParameters)) return;
+    if (!(stream = igx_role_census_private_stream())) return;
+    metadata = igx_role_classify( (const uint16_t *)params->ImagePathName.Buffer,
+                                  params->ImagePathName.Length,
+                                  (const uint16_t *)params->CommandLine.Buffer,
+                                  params->CommandLine.Length );
+    igx_current_role_image = metadata.image;
+    wine_pid = (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+    igx_role_write_started( stream, (unsigned int)getpid(), (unsigned int)getppid(), wine_pid,
+                            &metadata );
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    {
+        uint64_t host_tid;
+        if (!pthread_threadid_np( NULL, &host_tid ) && host_tid &&
+            (stream = igx_role_census_private_stream()))
+            fprintf( stream, "[igx-role-v1] phase=main-thread-host host-pid=%u wine-tid=%u host-tid=%llu\n",
+                     (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                     (unsigned long long)host_tid );
+    }
+#endif
+    {
+        const char *waits = getenv( "IGAMECX_SIM_WAIT_CENSUS" );
+        if (waits && !strcmp( waits, "1" ) && (stream = igx_role_census_private_stream()))
+            fprintf( stream, "[igx-role-v1] phase=main-thread host-pid=%u wine-tid=%u\n",
+                     (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
+    }
+}
 
 #if (defined __i386__ || defined __x86_64__) && !defined __APPLE__
 #define SO_DLLS_SUPPORTED
@@ -386,10 +453,23 @@ static void init_paths(void)
 
     if (!dladdr( init_paths, &info ) || !(ntdll_dir = realpath_dirname( info.dli_fname )))
         fatal_error( "cannot get path to ntdll.so\n" );
+#ifdef __APPLE__
+    {
+        const char *fw = getenv( "IGAMECX_FW_DIR" );
+        if (fw && *fw && strstr( ntdll_dir, ".framework" ))
+        {
+            char *app = strdup( fw ), *slash;
+            size_t l = strlen( app );
+            while (l > 1 && app[l - 1] == '/') app[--l] = 0;
+            if ((slash = strrchr( app, '/' ))) { *slash = 0; ntdll_dir = build_path( app, "wine/aarch64-unix" ); }
+            free( app );
+        }
+    }
+#endif
 
     if ((build_dir = remove_tail( ntdll_dir, "/dlls/ntdll" )))
     {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(IGX_UPSTREAM_MACOS_ARM64_LOADER)
         wineloader = build_path( build_dir, "loader/wine.app/Contents/MacOS/wine" );
 #else
         wineloader = build_path( build_dir, "loader/wine" );
@@ -401,7 +481,7 @@ static void init_paths(void)
         if (!(dll_dir = remove_tail( ntdll_dir, get_so_dir(current_machine) ))) dll_dir = ntdll_dir;
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(IGX_UPSTREAM_MACOS_ARM64_LOADER)
         wineloader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
 #else
         wineloader = build_path( ntdll_dir, "wine" );
@@ -423,6 +503,19 @@ char *get_alternate_wineloader( WORD machine )
     const char *arch;
     BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
     char *ret = NULL;
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    {
+        static int no_alt = -1;
+        if (no_alt < 0) { const char *e = getenv( "IGAMECX_ALT_WINELOADER" ); no_alt = (e && *e && *e != '0') ? 0 : 1; }
+        if (no_alt) {
+#if !TARGET_OS_SIMULATOR
+            fprintf( stderr, "[iGameCX P6-148] get_alternate_wineloader: force in-process WoW64 (no start.exe) machine=0x%x\n", machine );
+#endif
+            return NULL;
+        }
+    }
+#endif
 
     if (is_win64)
     {
@@ -459,7 +552,7 @@ static void preloader_exec( char **argv )
 #endif
     execv( argv[0], argv );
     free( argv[0] );
-#elif defined(__APPLE__) && defined(__aarch64__)
+#elif defined(IGX_UPSTREAM_MACOS_ARM64_LOADER)
     posix_spawnattr_t attr;
     posix_spawnattr_init( &attr );
     posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
@@ -485,6 +578,13 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
 }
 
 
+USHORT igamecx_complus_machine(void)
+{
+    const char *e = getenv( "IGAMECX_COMPLUS_MACHINE" );
+    if (e && !strcmp( e, "amd64" )) return IMAGE_FILE_MACHINE_AMD64;
+    return native_machine;
+}
+
 /***********************************************************************
  *           exec_wineloader
  *
@@ -495,8 +595,34 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
     WORD machine = pe_info->machine;
     char preloader_reserve[64], socket_env[64];
 
-    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
-        machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = igamecx_complus_machine();
+
+#if defined(__APPLE__) && (defined(IGAMECX_MACOS_NATIVE) || TARGET_OS_SIMULATOR)
+    if (machine == IMAGE_FILE_MACHINE_I386)
+        setenv( "IGAMECX_GUEST_BASE", "1", 1 );
+    else
+        unsetenv( "IGAMECX_GUEST_BASE" );
+#endif
+
+#if defined(__APPLE__) && defined(IGAMECX_MACOS_NATIVE)
+    {
+        const char *target = getenv( "IGAMECX_IMAGE_BASE_RESERVE_EXE" );
+        const char *pending = getenv( "IGAMECX_IMAGE_BASE_RESERVE_PENDING" );
+        int match = 0;
+        if (target && *target && pending && *pending)
+        {
+            for (unsigned int i = 0; argv[i]; ++i)
+            {
+                const char *base = argv[i];
+                const char *p;
+                for (p = base; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
+                if (!strcasecmp( base, target )) { match = 1; break; }
+            }
+            if (match) setenv( "IGAMECX_IMAGE_BASE_RESERVE", pending, 1 );
+            else unsetenv( "IGAMECX_IMAGE_BASE_RESERVE" );
+        }
+    }
+#endif
 
     signal( SIGPIPE, SIG_DFL );
 
@@ -510,6 +636,91 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
         putenv( preloader_reserve );
     }
 
+#if defined(__APPLE__) && defined(IGAMECX_MACOS_NATIVE)
+    {
+        const char *enabled = getenv( "IGAMECX_MACOS_CHILD_REHOST" );
+        const char *host = getenv( "IGAMECX_MACOS_CHILD_HOST" );
+        const char *root = getenv( "IGAMECX_MACOS_CHILD_ROOT" );
+        if (enabled && !strcmp( enabled, "1" ) && host && *host && root && *root && argv[2])
+        {
+            unsigned int i, count = 0;
+            int add_display = 1;
+            char **host_argv;
+            while (argv[2 + count]) count++;
+
+            {
+                const char *single = getenv( "IGAMECX_STEAM_SINGLE_PRESENTER" );
+                const char *base = argv[2];
+                const char *p;
+                int typed = 0, steam_helper = 0, root_browser = 0, steam_overlay_launcher = 0;
+                for (p = base; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
+                for (unsigned int j = 1; j < count; ++j)
+                    if (!strncmp( argv[2 + j], "--type=", 7 )) typed = 1;
+                root_browser = !strcasecmp( base, "steamwebhelper.exe" ) && !typed;
+                steam_helper = !strcasecmp( base, "steamwebhelper.exe" ) ||
+                               !strcasecmp( base, "steamsysinfo.exe" ) ||
+                               !strcasecmp( base, "gldriverquery.exe" ) ||
+                               !strcasecmp( base, "gldriverquery64.exe" ) ||
+                               !strcasecmp( base, "vulkandriverquery.exe" ) ||
+                               !strcasecmp( base, "vulkandriverquery64.exe" ) ||
+                               !strcasecmp( base, "conhost.exe" );
+                steam_overlay_launcher = !strcasecmp( argv[2], "C:\\SteamW64\\bin\\x86launcher.exe" );
+                if (single && !strcmp( single, "1" ))
+                {
+                    if (steam_helper) add_display = root_browser;
+                    if (steam_overlay_launcher) add_display = 0;
+                    fprintf( stderr, "[iGameCX P6-206 presenter] image=%s typed=%d steam_helper=%d overlay_launcher=%d display=%d\n",
+                             base, typed, steam_helper, steam_overlay_launcher, add_display );
+                }
+            }
+            if (!(host_argv = calloc( count + 8, sizeof(*host_argv) ))) return STATUS_NO_MEMORY;
+            i = 0;
+            host_argv[i++] = (char *)host;
+            host_argv[i++] = "--child-rehost";
+            host_argv[i++] = "--root";
+            host_argv[i++] = (char *)root;
+            host_argv[i++] = "--exe";
+            host_argv[i++] = argv[2];
+            if (add_display) host_argv[i++] = "--display";
+            host_argv[i++] = "--";
+            for (unsigned int j = 1; j < count; ++j) host_argv[i++] = argv[2 + j];
+            host_argv[i] = NULL;
+            execv( host, host_argv );
+            free( host_argv );
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+    }
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    {
+        const char *enabled = getenv( "IGAMECX_SIM_CHILD_SURFACE_PROBE" );
+        const char *base = argv[2];
+        const char *p;
+        int foundation = 0;
+        if (base) for (p = base; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
+        foundation = base && !strcasecmp( base, "test_opengl_x64.exe" );
+        if (enabled && !strcmp( enabled, "1" ) && foundation)
+        {
+            char *host, **host_argv;
+            unsigned int count = 0;
+            while (argv[2 + count]) count++;
+            host = build_path( ntdll_dir, "igx_sim_child_surface_host" );
+            if (!(host_argv = calloc( count + 2, sizeof(*host_argv) ))) return STATUS_NO_MEMORY;
+            host_argv[0] = host;
+            for (unsigned int i = 0; i < count; ++i) host_argv[i + 1] = argv[i + 2];
+            fprintf( stderr, "[iGameCX P6-206 child-surface] exact child=%s host=%s socketfd=%d\n",
+                     base, host, socketfd );
+            execv( host, host_argv );
+            fprintf( stderr, "[iGameCX P6-206 child-surface] host exec FAILED errno=%d (%s)\n",
+                     errno, strerror( errno ) );
+            free( host_argv );
+            free( host );
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+    }
+#endif
+
     return loader_exec( argv, machine );
 }
 
@@ -522,6 +733,11 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
 static int exec_wineserver( pid_t *pid, char **argv )
 {
     char *path;
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    if ((path = getenv( "IGAMECX_SIM_SERVER_PROFILE" )) && !strcmp( path, "standalone-v1" ))
+        return build_path_and_exec( pid, ntdll_dir, "wineserver", argv );
+#endif
 
     if (!is_win64 && alt_build_dir)  /* look for 64-bit server */
         return build_path_and_exec( pid, alt_build_dir, "server/wineserver", argv );
@@ -800,7 +1016,7 @@ static NTSTATUS dlopen_dll( const char *so_name, UNICODE_STRING *nt_name, void *
     void *module, *handle;
     const IMAGE_NT_HEADERS *nt;
 
-    handle = dlopen( so_name, RTLD_NOW );
+    handle = igx_dlopen( so_name, RTLD_NOW );
     if (!handle)
     {
         WARN( "failed to load .so lib %s: %s\n", debugstr_a(so_name), dlerror() );
@@ -920,8 +1136,17 @@ static NTSTATUS open_builtin_so_file( char *name, OBJECT_ATTRIBUTES *attr, void 
     if (load_machine && load_machine != current_machine) return status;
 
     *module = NULL;
-    strcpy( end, ".so" );
+    strcpy( end, IGX_SO_EXT );
+#ifdef __APPLE__
+    {
+        char fwbuf[PATH_MAX];
+        const char *fw = igx_fw_resolve( name, fwbuf, sizeof(fwbuf) );
+        if (fw) fd = open( fw, O_RDONLY ); else fd = open( name, O_RDONLY );
+    }
+    if (fd == -1) goto done;
+#else
     if ((fd = open( name, O_RDONLY )) == -1) goto done;
+#endif
 
     if (check_library_arch( fd ))
     {
@@ -1141,11 +1366,11 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
             pe_build_dir = alt_build_dir;
         maxlen = max( strlen(build_dir), strlen(pe_build_dir) ) + sizeof("/programs/") + len;
     }
-    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-windows") + sizeof(".so");
+    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-windows") + sizeof(IGX_SO_EXT);
 
     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
 
-    pos = maxlen - len - sizeof(".so");
+    pos = maxlen - len - sizeof(IGX_SO_EXT);
     if (!exp_name || !exp_name->Length)
     {
         /* we don't want to depend on the current codepage here */
@@ -1225,7 +1450,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
 done:
     if (NT_SUCCESS(status) && ext)
     {
-        strcpy( ext, ".so" );
+        strcpy( ext, IGX_SO_EXT );
         set_builtin_unixlib_name( *module, ptr );
     }
     free( file );
@@ -1262,13 +1487,8 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
         loadorder = LO_BUILTIN;  /* builtin with no fallback since mapping a fake dll is not useful */
     }
 
-    if (current_machine == IMAGE_FILE_MACHINE_ARM64 && search_machine == IMAGE_FILE_MACHINE_AMD64)
-    {
-        /* force loading the x64 version of the builtin */
-        if (!pe_mapping->image.is_hybrid && !machine) machine = IMAGE_FILE_MACHINE_AMD64;
-        /* but make sure we load from the aarch64 builtin directory */
-        search_machine = IMAGE_FILE_MACHINE_ARM64;
-    }
+    if (is_arm64ec() && pe_mapping->image.is_hybrid && search_machine == IMAGE_FILE_MACHINE_AMD64)
+        search_machine = current_machine;
 
     switch (loadorder)
     {
@@ -1317,11 +1537,11 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     }
 
     if (build_dir) maxlen = strlen(build_dir) + sizeof("/dlls/") + len;
-    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-unix") + sizeof(".so");
+    maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-unix") + sizeof(IGX_SO_EXT);
 
     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
 
-    pos = maxlen - len - 4;
+    pos = maxlen - len - sizeof(IGX_SO_EXT);
     ext = file + pos + len;
     /* we don't want to depend on the current codepage here */
     for (i = 0; i < len; i++)
@@ -1338,18 +1558,18 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     {
         ptr = prepend_build_dir_path( file + pos, ".so", "", "/dlls", build_dir );
         strcpy( ext, ".so" );
-        if ((handle = dlopen( ptr, RTLD_NOW ))) goto done;
+        if ((handle = igx_dlopen( ptr, RTLD_NOW ))) goto done;
     }
 
-    strcpy( ext, ".so" );
+    strcpy( ext, IGX_SO_EXT );
     for (i = 0; dll_paths[i]; i++)
     {
         ptr = prepend( file + pos, so_dir, strlen(so_dir) );
         ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
-        if ((handle = dlopen( ptr, RTLD_NOW ))) goto done;
+        if ((handle = igx_dlopen( ptr, RTLD_NOW ))) goto done;
 
         ptr = prepend( file + pos, dll_paths[i], strlen(dll_paths[i]) );
-        if ((handle = dlopen( ptr, RTLD_NOW ))) goto done;
+        if ((handle = igx_dlopen( ptr, RTLD_NOW ))) goto done;
     }
 
  done:
@@ -1370,6 +1590,7 @@ static const WCHAR *get_machine_wow64_dir( WORD machine )
     static const WCHAR system32[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','t','e','m','3','2','\\',0};
     static const WCHAR syswow64[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','w','o','w','6','4','\\',0};
     static const WCHAR sysarm32[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','a','r','m','3','2','\\',0};
+    static const WCHAR sysx64[]   = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\','s','y','s','x','6','4','\\',0};
 
     if (machine == native_machine) machine = IMAGE_FILE_MACHINE_TARGET_HOST;
 
@@ -1378,6 +1599,7 @@ static const WCHAR *get_machine_wow64_dir( WORD machine )
     case IMAGE_FILE_MACHINE_TARGET_HOST: return system32;
     case IMAGE_FILE_MACHINE_I386:        return syswow64;
     case IMAGE_FILE_MACHINE_ARMNT:       return sysarm32;
+    case IMAGE_FILE_MACHINE_AMD64:       return sysx64;
     default: return NULL;
     }
 }
@@ -1436,7 +1658,7 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
         status = virtual_map_main_module( mapping, load_machine );
         if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH && main_image_info.ComPlusNativeReady)
         {
-            main_image_info.Machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+            main_image_info.Machine = igamecx_complus_machine();
             status = STATUS_SUCCESS;
         }
         NtClose( mapping );
@@ -1584,9 +1806,19 @@ static void load_ntdll_functions( HMODULE module )
 }
 
 
+static int igamecx_ntdll_thunk_trace_on(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv( "IGAMECX_NTDLL_THUNK_TRACE" ) ? 1 : 0;
+    return v;
+}
+
+
 /***********************************************************************
  *           load_ntdll_wow64_functions
  */
+ULONG_PTR igx_amd64_raise_thunk;
+ULONG_PTR igx_amd64_exit_user_thread;
 static void load_ntdll_wow64_functions( HMODULE module )
 {
     const IMAGE_EXPORT_DIRECTORY *exports;
@@ -1595,6 +1827,8 @@ static void load_ntdll_wow64_functions( HMODULE module )
     assert( exports );
 
     pLdrSystemDllInitBlock->ntdll_handle = (ULONG_PTR)module;
+    igx_amd64_raise_thunk = find_named_export( module, exports, "__wine_igamecx_raise_exception" );
+    igx_amd64_exit_user_thread = find_named_export( module, exports, "RtlExitUserThread" );
 
 #define GET_FUNC(name) pLdrSystemDllInitBlock->p##name = find_named_export( module, exports, #name )
     GET_FUNC( KiUserApcDispatcher );
@@ -1613,11 +1847,30 @@ static void load_ntdll_wow64_functions( HMODULE module )
     {
         unixlib_handle_t *p__wine_unixlib_handle = (void *)find_named_export( module, exports,
                                                                               "__wine_unixlib_handle" );
-        *p__wine_unixlib_handle = (UINT_PTR)unix_call_wow64_funcs;
+        const IMAGE_NT_HEADERS *nt = get_rva( module, ((IMAGE_DOS_HEADER *)module)->e_lfanew );
+        USHORT ntdll_machine = nt->FileHeader.Machine;
+        const unixlib_entry_t *table = (ntdll_machine == IMAGE_FILE_MACHINE_AMD64)
+                                       ? unix_call_funcs : unix_call_wow64_funcs;
+        *p__wine_unixlib_handle = (UINT_PTR)table;
+        if (igamecx_ntdll_thunk_trace_on())
+            fprintf( stderr, "[ntdll-thunk-select] non-native ntdll.dll module=%p "
+                     "machine=0x%x (%s) -> table=%s &__wine_unixlib_handle=%p handle=%p "
+                     "(unix_call_funcs=%p unix_call_wow64_funcs=%p)\n",
+                     module, (unsigned)ntdll_machine,
+                     ntdll_machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" :
+                     ntdll_machine == IMAGE_FILE_MACHINE_I386  ? "I386"  : "other",
+                     table == unix_call_funcs ? "native64(unix_call_funcs)"
+                                              : "wow64_32(unix_call_wow64_funcs)",
+                     (void *)p__wine_unixlib_handle, (void *)table,
+                     (void *)unix_call_funcs, (void *)unix_call_wow64_funcs );
     }
 #endif
 
-    /* also set the 32-bit LdrSystemDllInitBlock */
+    if (igamecx_ntdll_thunk_trace_on())
+        fprintf( stderr, "[ntdll-thunk-select] LdrSystemDllInitBlock copy dst=%p src=%p size=%zu "
+                 "(fixed-layout SYSTEM_DLL_INIT_BLOCK, machine-agnostic)\n",
+                 (void *)(ULONG_PTR)pLdrSystemDllInitBlock->pLdrSystemDllInitBlock,
+                 (void *)pLdrSystemDllInitBlock, sizeof(*pLdrSystemDllInitBlock) );
     memcpy( (void *)(ULONG_PTR)pLdrSystemDllInitBlock->pLdrSystemDllInitBlock,
             pLdrSystemDllInitBlock, sizeof(*pLdrSystemDllInitBlock) );
 }
@@ -1698,7 +1951,7 @@ static void load_ntdll(void)
     if (status == STATUS_DLL_NOT_FOUND)
     {
         free( name );
-        asprintf( &name, "%s/ntdll.dll%c.so", ntdll_dir, 0 );
+        asprintf( &name, "%s/ntdll.dll%c" IGX_SO_EXT, ntdll_dir, 0 );
         status = open_builtin_so_file( name, &attr, &module, &info, machine, 0, FALSE );
     }
     if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( module );
@@ -1842,6 +2095,11 @@ static ULONG_PTR get_image_address(void)
  */
 static void start_main_thread(void)
 {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    extern void igamecx_register_host_stack( void );
+    igamecx_register_host_stack();
+#endif
+
     struct thread_data *data = virtual_alloc_first_thread_data();
 
     server_init_process( data );
@@ -1857,6 +2115,16 @@ static void start_main_thread(void)
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
+    {
+        extern void igamecx_steam_client_emu_seed(void);
+        extern void igamecx_crypto_provider_seed(void);
+        extern void igamecx_audio_com_seed(void);
+        extern void igamecx_msxml_com_seed(void);
+        igamecx_crypto_provider_seed();
+        igamecx_audio_com_seed();
+        igamecx_msxml_com_seed();
+        igamecx_steam_client_emu_seed();
+    }
     server_init_process_done();
 }
 
@@ -1864,6 +2132,7 @@ static void start_main_thread(void)
 #ifdef __APPLE__
 static void *apple_wine_thread( void *arg )
 {
+    igx_slot_thread_enter();
     start_main_thread();
     return NULL;
 }
@@ -1896,8 +2165,13 @@ static void apple_create_wine_thread( void *arg )
  * distributed notifications.  Spin off a new thread for the rest of the
  * Wine initialization.
  */
+#include <TargetConditionals.h>
+
 static void apple_main_thread(void)
 {
+#if TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE)
+    return;
+#else
     CFRunLoopSourceContext source_context = { 0 };
     CFRunLoopSourceRef source;
 
@@ -1928,6 +2202,7 @@ static void apple_main_thread(void)
     CFRunLoopSourceSignal( source );
     CFRelease( source );
     CFRunLoopRun(); /* Should never return, except on error. */
+#endif
 }
 #endif  /* __APPLE__ */
 
@@ -2107,6 +2382,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     set_max_limit( RLIMIT_NICE );
 #endif
 
+    igx_wait_census_init();
     virtual_init();
     init_environment();
 

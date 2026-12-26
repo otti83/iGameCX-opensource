@@ -19,6 +19,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 #include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define IPHLPAPI_DLL_LINKAGE
 #include "ntstatus.h"
@@ -1246,6 +1248,13 @@ static DWORD dns_info_alloc( IP_ADAPTER_ADDRESSES *aa, ULONG family, ULONG flags
     return ERROR_SUCCESS;
 }
 
+static int igx_gaa_diag(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_GAA_DIAG" ); v = (e && *e && *e != '0'); }
+    return v;
+}
+
 static DWORD adapters_addresses_alloc( ULONG family, ULONG flags, IP_ADAPTER_ADDRESSES **info, ULONG *count )
 {
     IP_ADAPTER_ADDRESSES *aa = NULL;
@@ -1260,6 +1269,8 @@ static DWORD adapters_addresses_alloc( ULONG family, ULONG flags, IP_ADAPTER_ADD
     err = NsiAllocateAndGetTable( 1, &NPI_MS_NDIS_MODULEID, NSI_NDIS_IFINFO_TABLE, (void **)&luids, sizeof(*luids),
                                   (void **)&rw, sizeof(*rw), (void **)&dyn, sizeof(*dyn),
                                   (void **)&stat, sizeof(*stat), count, 0 );
+    if (igx_gaa_diag()) fprintf( stderr, "[iGameCX GAA-pe] NDIS_IFINFO table -> err=%lu count=%lu family=%lu flags=0x%lx\n",
+                                 err, *count, family, flags );
     if (err) return err;
 
     if (!*count)
@@ -1310,13 +1321,16 @@ static DWORD adapters_addresses_alloc( ULONG family, ULONG flags, IP_ADAPTER_ADD
     if (!(flags & GAA_FLAG_SKIP_UNICAST))
     {
         err = call_families( unicast_addresses_alloc, aa, family, flags );
+        if (igx_gaa_diag()) fprintf( stderr, "[iGameCX GAA-pe] unicast_addresses_alloc -> err=%lu count=%lu\n", err, *count );
         if (err) goto err;
     }
 
     err = call_families( gateway_and_prefix_addresses_alloc, aa, family, flags );
+    if (igx_gaa_diag()) fprintf( stderr, "[iGameCX GAA-pe] gateway_and_prefix_addresses_alloc -> err=%lu\n", err );
     if (err) goto err;
 
     err = dns_info_alloc( aa, family, flags );
+    if (igx_gaa_diag()) fprintf( stderr, "[iGameCX GAA-pe] dns_info_alloc -> err=%lu\n", err );
     if (err) goto err;
 
 err:

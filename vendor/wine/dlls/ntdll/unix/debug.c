@@ -40,6 +40,7 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#include "wine/igamecx_guest_ptr.h"
 
 WINE_DECLARE_DEBUG_CHANNEL(pid);
 WINE_DECLARE_DEBUG_CHANNEL(timestamp);
@@ -279,9 +280,6 @@ NTSTATUS unixcall_wine_dbg_write( void *args )
 }
 
 #ifdef _WIN64
-/***********************************************************************
- *		wow64_wine_dbg_write
- */
 NTSTATUS wow64_wine_dbg_write( void *args )
 {
     struct
@@ -290,7 +288,7 @@ NTSTATUS wow64_wine_dbg_write( void *args )
         unsigned int len;
     } const *params32 = args;
 
-    return write( 2, ULongToPtr(params32->str), params32->len );
+    return write( 2, igamecx_guest_to_host32( params32->str ), params32->len );
 }
 #endif
 

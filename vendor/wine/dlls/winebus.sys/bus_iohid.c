@@ -27,6 +27,10 @@
 #include <sys/types.h>
 
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #define DWORD UInt32
 #define LPDWORD UInt32*
 #define LONG SInt32
@@ -98,7 +102,7 @@
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 
 const char *debugstr_cf(CFTypeRef t)
 {
@@ -500,9 +504,11 @@ NTSTATUS iohid_bus_wait(void *args)
 
     do
     {
+        extern void igx_unix_quit_poll(void);
+        igx_unix_quit_poll();
         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
         pthread_mutex_lock(&iohid_cs);
-        ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, TRUE);
+        ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1, TRUE);
         pthread_mutex_unlock(&iohid_cs);
     } while (ret != kCFRunLoopRunStopped);
 

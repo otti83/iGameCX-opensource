@@ -26,6 +26,9 @@
 
 #include <pthread.h>
 #include <assert.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "ntstatus.h"
 #include "ntgdi_private.h"
@@ -35,6 +38,7 @@
 #include "d3dkmdt.h"
 #include "wine/wingdi16.h"
 #include "wine/server.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(system);
 
@@ -92,6 +96,14 @@ static const WCHAR guid_devclass_monitorW[] =
 static const char guid_devinterface_display_adapterA[] = "{5B45201D-F2F2-4F3B-85BB-30FF1F953599}";
 static const char guid_display_device_arrivalA[] = "{1CA05180-A699-450A-9A0C-DE4FBE3DDD89}";
 static const char guid_devinterface_monitorA[] = "{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}";
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static const char guid_devinterface_hidA[] = "{4D1E55B2-F16F-11CF-88CB-001111000030}";
+static const char guid_devclass_hidA[]     = "{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}";
+#endif
 
 static const UINT32 qdc_retrieve_flags_mask = QDC_ALL_PATHS | QDC_ONLY_ACTIVE_PATHS | QDC_DATABASE_CURRENT;
 
@@ -301,7 +313,6 @@ static HDC display_dc;
 static pthread_mutex_t display_dc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static pthread_mutex_t user_mutex;
-static unsigned int user_lock_thread, user_lock_rec;
 
 static UINT gcd( UINT a, UINT b )
 {
@@ -329,6 +340,30 @@ static struct ratio min_ratio( struct ratio x, struct ratio y )
     return x.num * y.den <= y.num * x.den ? x : y;
 }
 
+#ifdef __APPLE__
+extern int igx_unix_mutex_held( pthread_mutex_t *mutex );
+
+void user_lock(void)
+{
+    pthread_mutex_lock( &user_mutex );
+}
+
+void user_unlock(void)
+{
+    pthread_mutex_unlock( &user_mutex );
+}
+
+void user_check_not_lock(void)
+{
+    if (igx_unix_mutex_held( &user_mutex ))
+    {
+        ERR( "BUG: holding USER lock\n" );
+        assert( 0 );
+    }
+}
+#else
+static unsigned int user_lock_thread, user_lock_rec;
+
 void user_lock(void)
 {
     pthread_mutex_lock( &user_mutex );
@@ -349,6 +384,7 @@ void user_check_not_lock(void)
         assert( 0 );
     }
 }
+#endif
 
 static HANDLE get_display_device_init_mutex( void )
 {
@@ -371,6 +407,7 @@ static HANDLE get_display_device_init_mutex( void )
 
 static void release_display_device_init_mutex( HANDLE mutex )
 {
+    if (!mutex) return;
     NtReleaseMutant( mutex, NULL );
     NtClose( mutex );
 }
@@ -1089,6 +1126,13 @@ static void link_device( const char *instance, const char *class )
         NtClose( subkey );
     }
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static void register_igamecx_hid_mouse(void)
+{
+    return;
+}
+#endif
 
 static BOOL read_gpu_from_registry( struct gpu *gpu )
 {
@@ -2694,8 +2738,8 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
     if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
         last_query_display_time = key.LastWriteTime.QuadPart;
 
-    set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
+    set_winstation_monitors( FALSE );
     return ret;
 }
 
@@ -2883,6 +2927,13 @@ static void commit_display_devices( struct device_manager_ctx *ctx )
         add_gpu( gpu->name, &gpu->pci_id, &gpu->uuid, ctx );
     }
 
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    if (ctx->mutex)
+    {
+        release_display_device_init_mutex( ctx->mutex );
+        ctx->mutex = 0;
+    }
+#endif
     set_winstation_monitors( TRUE );
 }
 
@@ -2945,6 +2996,10 @@ static BOOL lock_display_devices( BOOL force )
         if (!(status = update_display_devices( &ctx ))) commit_display_devices( &ctx );
         else WARN( "Failed to update display devices, status %#x\n", status );
         release_display_manager_ctx( &ctx );
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        register_igamecx_hid_mouse();
+#endif
 
         ret = update_display_cache_from_registry( serial );
     }
@@ -7659,6 +7714,9 @@ ULONG_PTR WINAPI NtUserCallNoParam( ULONG code )
     case NtUserThreadDetach:
         thread_detach();
         return 0;
+
+    case NtUserCallNoParam_RegisterBuiltinClasses:
+        return register_builtin_classes_locked();
 
     default:
         FIXME( "invalid code %u\n", code );

@@ -1,5 +1,7 @@
 ## INTRODUCTION
 
+> This is the version of Wine used in iGameCX, changed by the iGameCX project. See [CHANGES.iGameCX](CHANGES.iGameCX).
+
 Wine is a program which allows running Microsoft Windows programs
 (including Windows 3.x, Win32, and Win64 executables) on Unix.
 It consists of a program loader which loads and executes a Microsoft

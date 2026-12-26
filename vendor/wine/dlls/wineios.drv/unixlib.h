@@ -1,0 +1,10 @@
+#include "ntuser.h"
+#include "wine/unixlib.h"
+
+enum ios_funcs
+{
+    unix_init,
+    unix_funcs_count
+};
+
+#define IOS_CALL(func, params) WINE_UNIX_CALL( unix_ ## func, params )

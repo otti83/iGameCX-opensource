@@ -255,6 +255,164 @@ static const char *debugstr_addr( const void *addr )
 /*******************************************************************
  *		dispatch_exception
  */
+#if defined(__x86_64__) && !defined(__arm64ec__)
+static void igx_cef_fault_frames( const EXCEPTION_RECORD *rec, const CONTEXT *original )
+{
+    static LONG emitted;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"libcef.dll");
+    HMODULE module;
+    IMAGE_NT_HEADERS *headers;
+    CONTEXT context;
+    ULONG_PTR low, high, image, size;
+    unsigned int depth;
+
+    if (!TRACE_ON(seh) || (rec->ExceptionCode != EXCEPTION_BREAKPOINT &&
+                          rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) || emitted) return;
+    if (LdrGetDllHandle( NULL, 0, &name, &module )) return;
+    headers = RtlImageNtHeader( module );
+    if (!headers) return;
+    image = (ULONG_PTR)module;
+    size = headers->OptionalHeader.SizeOfImage;
+    if (original->Rip < image || original->Rip - image >= size) return;
+    if (InterlockedCompareExchange( &emitted, 1, 0 )) return;
+    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+    {
+        MEMORY_BASIC_INFORMATION info = {0};
+        const char *access = "unknown", *target = "unknown";
+        ULONG_PTR address = rec->ExceptionInformation[1];
+        if (rec->ExceptionInformation[0] == EXCEPTION_READ_FAULT) access = "read";
+        else if (rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT) access = "write";
+        else if (rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT) access = "execute";
+        if (address < 0x10000) target = "low";
+        else if (!NtQueryVirtualMemory( NtCurrentProcess(), (void *)address,
+                    MemoryBasicInformation, &info, sizeof(info), NULL ))
+        {
+            if (info.State == MEM_FREE) target = "free";
+            else if (info.State == MEM_RESERVE) target = "reserved";
+            else if (info.Protect & PAGE_GUARD) target = "guard";
+            else if (info.Protect & PAGE_NOACCESS) target = "noaccess";
+            else if (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) target = "executable";
+            else if (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) target = "writable";
+            else if (info.Protect & PAGE_READONLY) target = "readonly";
+        }
+        TRACE( "igx-cef-access access=%s target=%s\n", access, target );
+    }
+    context = *original;
+    low = (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit;
+    high = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
+    for (depth = 0; depth < 8; ++depth)
+    {
+        RUNTIME_FUNCTION *function;
+        PEXCEPTION_ROUTINE handler;
+        ULONG_PTR base, frame, before = context.Rsp;
+        void *data;
+        if (context.Rip < image || context.Rip - image >= size) break;
+        TRACE( "igx-cef-frame depth=%u offset=%08lx\n", depth, (ULONG)(context.Rip - image) );
+        if (context.Rsp < low || context.Rsp >= high || (context.Rsp & 7)) break;
+        function = RtlLookupFunctionEntry( context.Rip, &base, NULL );
+        if (!function || base != image) break;
+        if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
+                              NULL, &data, &frame, NULL, &low, &high, &handler, 0 )) break;
+        if (context.Rsp <= before) break;
+    }
+}
+#endif
+
+#if defined(__WINE_PE_BUILD) && defined(__i386__)
+static void igx_helper_return_sites( const CONTEXT *context )
+{
+    UNICODE_STRING names[] = { RTL_CONSTANT_STRING(L"ntdll.dll"),
+                              RTL_CONSTANT_STRING(L"kernelbase.dll"),
+                              RTL_CONSTANT_STRING(L"kernel32.dll") };
+    const char *labels[] = { "ntdll", "kernelbase", "kernel32" };
+    const char *slots[] = { "sp", "bp" };
+    ULONG_PTR low = (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit;
+    ULONG_PTR high = (ULONG_PTR)NtCurrentTeb()->Tib.StackBase;
+    ULONG_PTR locations[] = { context->Esp, (ULONG_PTR)context->Ebp + sizeof(ULONG) };
+    unsigned int i, j;
+    for (i = 0; i < ARRAY_SIZE(locations); ++i)
+    {
+        ULONG pc;
+        SIZE_T read;
+        LDR_DATA_TABLE_ENTRY *entry;
+        MEMORY_BASIC_INFORMATION info;
+        const char *module = NULL;
+        if (locations[i] < low || locations[i] > high || high - locations[i] < sizeof(pc) ||
+            NtReadVirtualMemory( NtCurrentProcess(), (void *)locations[i], &pc, sizeof(pc), &read ) ||
+            read != sizeof(pc) || LdrFindEntryForAddress( (void *)pc, &entry )) continue;
+        if (pc < (ULONG_PTR)entry->DllBase || pc - (ULONG_PTR)entry->DllBase >= entry->SizeOfImage) continue;
+        if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)pc, MemoryBasicInformation,
+                                  &info, sizeof(info), NULL ) || info.State != MEM_COMMIT ||
+            (info.Protect & PAGE_GUARD) ||
+            !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+        if (entry->DllBase == NtCurrentTeb()->Peb->ImageBaseAddress) module = "main";
+        else for (j = 0; j < ARRAY_SIZE(names); ++j)
+            if (RtlEqualUnicodeString( &entry->BaseDllName, &names[j], TRUE )) { module = labels[j]; break; }
+        if (module) TRACE( "igx-helper-return slot=%s module=%s offset=%08lx\n",
+                           slots[i], module, pc - (ULONG_PTR)entry->DllBase );
+    }
+}
+
+static void igx_helper_fault_site( const EXCEPTION_RECORD *rec, const CONTEXT *context )
+{
+    static LONG emitted;
+    UNICODE_STRING expected = RTL_CONSTANT_STRING(L"x86launcher.exe");
+    UNICODE_STRING name = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    UNICODE_STRING ntdll = RTL_CONSTANT_STRING(L"ntdll.dll");
+    UNICODE_STRING kernelbase = RTL_CONSTANT_STRING(L"kernelbase.dll");
+    UNICODE_STRING kernel32 = RTL_CONSTANT_STRING(L"kernel32.dll");
+    LDR_DATA_TABLE_ENTRY *entry;
+    MEMORY_BASIC_INFORMATION info = {0};
+    const char *module = "unmapped", *access = "unknown", *target = "unknown";
+    ULONG offset = 0, address;
+    unsigned int i, start = 0;
+
+    if (!TRACE_ON(seh) || rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || emitted) return;
+    for (i = 0; i < name.Length / sizeof(WCHAR); ++i)
+        if (name.Buffer[i] == '\\' || name.Buffer[i] == '/') start = i + 1;
+    name.Buffer += start;
+    name.Length -= start * sizeof(WCHAR);
+    if (!RtlEqualUnicodeString( &name, &expected, TRUE ) || InterlockedCompareExchange( &emitted, 1, 0 )) return;
+    if (!LdrFindEntryForAddress( (void *)context->Eip, &entry ))
+    {
+        module = "other";
+        if (entry->DllBase == NtCurrentTeb()->Peb->ImageBaseAddress) module = "main";
+        else if (RtlEqualUnicodeString( &entry->BaseDllName, &ntdll, TRUE )) module = "ntdll";
+        else if (RtlEqualUnicodeString( &entry->BaseDllName, &kernelbase, TRUE )) module = "kernelbase";
+        else if (RtlEqualUnicodeString( &entry->BaseDllName, &kernel32, TRUE )) module = "kernel32";
+        if (strcmp( module, "other" ) && context->Eip >= (ULONG_PTR)entry->DllBase &&
+            context->Eip - (ULONG_PTR)entry->DllBase < entry->SizeOfImage)
+            offset = context->Eip - (ULONG_PTR)entry->DllBase;
+    }
+    if (rec->NumberParameters >= 2)
+    {
+        address = rec->ExceptionInformation[1];
+        if (rec->ExceptionInformation[0] == EXCEPTION_READ_FAULT) access = "read";
+        else if (rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT) access = "write";
+        else if (rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT) access = "execute";
+        if (address < 0x10000) target = "low";
+        else if (!NtQueryVirtualMemory( NtCurrentProcess(), (void *)address,
+                      MemoryBasicInformation, &info, sizeof(info), NULL ))
+        {
+            if (info.State == MEM_FREE) target = "free";
+            else if (info.State == MEM_RESERVE) target = "reserved";
+            else if (info.Protect & PAGE_GUARD) target = "guard";
+            else if (info.Protect & PAGE_NOACCESS) target = "noaccess";
+            else if (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) target = "executable";
+            else if (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) target = "writable";
+            else if (info.Protect & PAGE_READONLY) target = "readonly";
+        }
+    }
+    TRACE( "igx-helper-av module=%s offset=%08lx access=%s target=%s\n", module, offset, access, target );
+    TRACE( "igx-helper-state pc=%08lx stack=%s frame=%s\n", context->Eip,
+           context->Esp >= (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit &&
+           context->Esp < (ULONG_PTR)NtCurrentTeb()->Tib.StackBase ? "inside" : "outside",
+           context->Ebp >= (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit &&
+           context->Ebp < (ULONG_PTR)NtCurrentTeb()->Tib.StackBase ? "inside" : "outside" );
+    igx_helper_return_sites( context );
+}
+#endif
+
 NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     NTSTATUS status;
@@ -308,9 +466,15 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     TRACE( "code=%lx (%s) flags=%lx addr=%s\n",
            rec->ExceptionCode, debugstr_exception_code(rec->ExceptionCode),
            rec->ExceptionFlags, debugstr_addr( rec->ExceptionAddress ));
+#if defined(__WINE_PE_BUILD) && defined(__i386__)
+    igx_helper_fault_site( rec, context );
+#endif
     for (i = 0; i < min( EXCEPTION_MAXIMUM_PARAMETERS, rec->NumberParameters ); i++)
         TRACE( " info[%ld]=%p\n", i, (void *)rec->ExceptionInformation[i] );
     TRACE_CONTEXT( context );
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    igx_cef_fault_frames( rec, context );
+#endif
 
     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
         NtContinue( context, FALSE );
@@ -696,8 +860,10 @@ static const struct context_parameters *context_get_parameters( ULONG context_fl
 
 static XSTATE_CONFIGURATION *get_xstate_config(void)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__IGAMECX_TEB_VIA_TPIDR)
     return &user_shared_data->XStateArm64;
+#elif defined(__aarch64__)
+    return &user_shared_data->XState;
 #elif defined(__arm__)
     static XSTATE_CONFIGURATION empty_config;
     return &empty_config;

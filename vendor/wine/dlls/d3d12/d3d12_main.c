@@ -34,10 +34,59 @@
 #include "wine/winedxgi.h"
 #include "wine/debug.h"
 
+#include "d12mt_proxy.h"
+
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 static HMODULE vulkan_module;
+
+static __typeof__(vkd3d_create_instance) *p_vkd3d_create_instance;
+static __typeof__(vkd3d_instance_decref) *p_vkd3d_instance_decref;
+static __typeof__(vkd3d_instance_get_vk_instance) *p_vkd3d_instance_get_vk_instance;
+static __typeof__(vkd3d_create_device) *p_vkd3d_create_device;
+static __typeof__(vkd3d_serialize_root_signature) *p_vkd3d_serialize_root_signature;
+static __typeof__(vkd3d_serialize_versioned_root_signature) *p_vkd3d_serialize_versioned_root_signature;
+static __typeof__(vkd3d_create_root_signature_deserializer) *p_vkd3d_create_root_signature_deserializer;
+static __typeof__(vkd3d_create_versioned_root_signature_deserializer) *p_vkd3d_create_versioned_root_signature_deserializer;
+
+static BOOL WINAPI load_vkd3d_once(INIT_ONCE *once, void *param, void **context)
+{
+    HMODULE module = LoadLibraryW(L"wined3d.dll");
+
+    if (!module)
+    {
+        ERR_(winediag)("Failed to load wined3d.dll (disabled via WINEDLLOVERRIDES?) — the vkd3d D3D12 backend is unavailable.\n");
+        return TRUE;
+    }
+#define LOAD_FUNC(f) p_##f = (void *)GetProcAddress(module, #f)
+    LOAD_FUNC(vkd3d_create_instance);
+    LOAD_FUNC(vkd3d_instance_decref);
+    LOAD_FUNC(vkd3d_instance_get_vk_instance);
+    LOAD_FUNC(vkd3d_create_device);
+    LOAD_FUNC(vkd3d_serialize_root_signature);
+    LOAD_FUNC(vkd3d_serialize_versioned_root_signature);
+    LOAD_FUNC(vkd3d_create_root_signature_deserializer);
+    LOAD_FUNC(vkd3d_create_versioned_root_signature_deserializer);
+#undef LOAD_FUNC
+    if (!p_vkd3d_create_instance || !p_vkd3d_instance_decref || !p_vkd3d_instance_get_vk_instance
+            || !p_vkd3d_create_device || !p_vkd3d_serialize_root_signature
+            || !p_vkd3d_serialize_versioned_root_signature || !p_vkd3d_create_root_signature_deserializer
+            || !p_vkd3d_create_versioned_root_signature_deserializer)
+    {
+        ERR("wined3d.dll is missing vkd3d entry points.\n");
+        p_vkd3d_create_device = NULL;
+    }
+    return TRUE;
+}
+
+static BOOL vkd3d_funcs_ready(void)
+{
+    static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+
+    InitOnceExecuteOnce(&init_once, load_vkd3d_once, NULL, NULL);
+    return p_vkd3d_create_device != NULL;
+}
 
 /* FIXME: We should unload vulkan-1.dll. */
 static BOOL WINAPI load_vulkan_dll_once(INIT_ONCE *once, void *param, void **context)
@@ -66,21 +115,23 @@ HRESULT WINAPI D3D12GetDebugInterface(REFIID iid, void **debug)
     return DXGI_ERROR_SDK_COMPONENT_MISSING;
 }
 
+HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID iid, void **object)
+{
+    ERR_(winediag)("iGameCX: D3D12GetInterface(clsid %s, iid %s) -- not provided, returning E_NOINTERFACE. "
+            "The export exists so this refusal is distinguishable from GetProcAddress returning NULL.\n",
+            debugstr_guid(clsid), debugstr_guid(iid));
+
+    if (object)
+        *object = NULL;
+    return E_NOINTERFACE;
+}
+
 HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT feature_count,
         const IID *iids, void *configurations, UINT *configurations_sizes)
 {
     FIXME("feature_count %u, iids %p, configurations %p, configurations_sizes %p stub!\n",
             feature_count, iids, configurations, configurations_sizes);
 
-    return E_NOINTERFACE;
-}
-
-HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID iid, void **out)
-{
-    FIXME("clsid %s, iid %s, out %p stub!\n", debugstr_guid(clsid), debugstr_guid(iid), out);
-
-    if (out)
-        *out = NULL;
     return E_NOINTERFACE;
 }
 
@@ -216,7 +267,7 @@ static VkPhysicalDevice d3d12_get_vk_physical_device(struct vkd3d_instance *inst
     uint32_t count;
     VkResult vr;
 
-    vk_instance = vkd3d_instance_get_vk_instance(instance);
+    vk_instance = p_vkd3d_instance_get_vk_instance(instance);
 
     pfn_vkEnumeratePhysicalDevices = (void *)pfn_vkGetInstanceProcAddr(vk_instance, "vkEnumeratePhysicalDevices");
 
@@ -301,6 +352,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     struct vkd3d_instance *instance;
     IWineDXGIAdapter *wine_adapter;
     HRESULT hr;
+    HRESULT d12mt_hr;
 
     static const char * const instance_extensions[] =
     {
@@ -324,6 +376,21 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
 
     TRACE("adapter %p, minimum_feature_level %#x, iid %s, device %p.\n",
             adapter, minimum_feature_level, debugstr_guid(iid), device);
+
+#ifndef _WIN64
+    ERR_(winediag)("iGameCX: D3D12CreateDevice from a 32-bit program: not supported by this build, returning DXGI_ERROR_UNSUPPORTED.\n");
+    if (device) *device = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+#endif
+
+    if (igamecx_d12mt_try_create_device(adapter, minimum_feature_level, iid, device, &d12mt_hr))
+        return d12mt_hr;
+
+    if (!vkd3d_funcs_ready())
+    {
+        ERR_(winediag)("vkd3d entry points unavailable (wined3d disabled/missing) — cannot create a D3D12 device.\n");
+        return E_FAIL;
+    }
 
     if (!(pfn_vkGetInstanceProcAddr = load_vulkan()))
     {
@@ -355,7 +422,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     instance_create_info.instance_extensions = instance_extensions;
     instance_create_info.instance_extension_count = ARRAY_SIZE(instance_extensions);
 
-    if (FAILED(hr = vkd3d_create_instance(&instance_create_info, &instance)))
+    if (FAILED(hr = p_vkd3d_create_instance(&instance_create_info, &instance)))
     {
         WARN("Failed to create vkd3d instance, hr %#lx.\n", hr);
         goto done;
@@ -372,9 +439,9 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     device_create_info.parent = (IUnknown *)wine_adapter;
     device_create_info.adapter_luid = adapter_info.luid;
 
-    hr = vkd3d_create_device(&device_create_info, iid, device);
+    hr = p_vkd3d_create_device(&device_create_info, iid, device);
 
-    vkd3d_instance_decref(instance);
+    p_vkd3d_instance_decref(instance);
 
 done:
     IWineDXGIAdapter_Release(wine_adapter);
@@ -387,7 +454,8 @@ HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T dat
     TRACE("data %p, data_size %Iu, iid %s, deserializer %p.\n",
             data, data_size, debugstr_guid(iid), deserializer);
 
-    return vkd3d_create_root_signature_deserializer(data, data_size, iid, deserializer);
+    if (!vkd3d_funcs_ready()) return E_FAIL;
+    return p_vkd3d_create_root_signature_deserializer(data, data_size, iid, deserializer);
 }
 
 HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *data, SIZE_T data_size,
@@ -396,7 +464,8 @@ HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *data, S
     TRACE("data %p, data_size %Iu, iid %s, deserializer %p.\n",
             data, data_size, debugstr_guid(iid), deserializer);
 
-    return vkd3d_create_versioned_root_signature_deserializer(data, data_size, iid, deserializer);
+    if (!vkd3d_funcs_ready()) return E_FAIL;
+    return p_vkd3d_create_versioned_root_signature_deserializer(data, data_size, iid, deserializer);
 }
 
 HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *root_signature_desc,
@@ -405,7 +474,13 @@ HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *root
     TRACE("root_signature_desc %p, version %#x, blob %p, error_blob %p.\n",
             root_signature_desc, version, blob, error_blob);
 
-    return vkd3d_serialize_root_signature(root_signature_desc, version, blob, error_blob);
+    {
+        HRESULT d12mt_hr;
+        if (igamecx_d12mt_serialize_root_signature(root_signature_desc, version, blob, error_blob, &d12mt_hr))
+            return d12mt_hr;
+    }
+    if (!vkd3d_funcs_ready()) return E_FAIL;
+    return p_vkd3d_serialize_root_signature(root_signature_desc, version, blob, error_blob);
 }
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
@@ -413,5 +488,6 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_S
 {
     TRACE("desc %p, blob %p, error_blob %p.\n", desc, blob, error_blob);
 
-    return vkd3d_serialize_versioned_root_signature(desc, blob, error_blob);
+    if (!vkd3d_funcs_ready()) return E_FAIL;
+    return p_vkd3d_serialize_versioned_root_signature(desc, blob, error_blob);
 }

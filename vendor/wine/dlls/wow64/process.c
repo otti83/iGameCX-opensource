@@ -71,7 +71,7 @@ static RTL_USER_PROCESS_PARAMETERS *process_params_32to64( RTL_USER_PROCESS_PARA
                                       unicode_str_32to64( &dllpath, &params32->DllPath ),
                                       unicode_str_32to64( &curdir, &params32->CurrentDirectory.DosPath ),
                                       unicode_str_32to64( &cmdline, &params32->CommandLine ),
-                                      ULongToPtr( params32->Environment ),
+                                      guest_to_host( params32->Environment ),
                                       unicode_str_32to64( &title, &params32->WindowTitle ),
                                       unicode_str_32to64( &desktop, &params32->Desktop ),
                                       unicode_str_32to64( &shell, &params32->ShellInfo ),
@@ -95,7 +95,7 @@ static RTL_USER_PROCESS_PARAMETERS *process_params_32to64( RTL_USER_PROCESS_PARA
     ret->dwFlags               = params32->dwFlags;
     ret->wShowWindow           = params32->wShowWindow;
     ret->EnvironmentVersion    = params32->EnvironmentVersion;
-    ret->PackageDependencyData = ULongToPtr( params32->PackageDependencyData );
+    ret->PackageDependencyData = guest_to_host( params32->PackageDependencyData );
     ret->ProcessGroupId        = params32->ProcessGroupId;
     ret->LoaderThreads         = params32->LoaderThreads;
     *params = ret;
@@ -161,6 +161,7 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
                 OBJECT_ATTRIBUTES attr;
                 UNICODE_STRING path;
 
+                ret->Attributes[i].ValuePtr = guest_to_host( attr32->Attributes[i].Value );
                 path.Length = ret->Attributes[i].Size;
                 path.Buffer = ret->Attributes[i].ValuePtr;
                 InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
@@ -180,7 +181,7 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
                 ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );
                 for (j = 0; j < handles_count; j++)
                     ((HANDLE *)ret->Attributes[i].ValuePtr)[j] =
-                        LongToHandle( ((LONG *)ULongToPtr(attr32->Attributes[i].Value))[j] );
+                        LongToHandle( ((LONG *)guest_to_host(attr32->Attributes[i].Value))[j] );
             }
             break;
         case PS_ATTRIBUTE_PARENT_PROCESS:
@@ -236,9 +237,9 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
             CLIENT_ID32 id32;
             ULONG size = min( attr32->Attributes[i].Size, sizeof(id32) );
             put_client_id( &id32, attr->Attributes[i].ValuePtr );
-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &id32, size );
+            memcpy( guest_to_host( attr32->Attributes[i].Value ), &id32, size );
             if (attr32->Attributes[i].ReturnLength)
-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
+                *(ULONG *)guest_to_host(attr32->Attributes[i].ReturnLength) = size;
             break;
         }
         case PS_ATTRIBUTE_IMAGE_INFO:
@@ -246,9 +247,9 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
             SECTION_IMAGE_INFORMATION32 info32;
             ULONG size = min( attr32->Attributes[i].Size, sizeof(info32) );
             put_section_image_info( &info32, attr->Attributes[i].ValuePtr );
-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &info32, size );
+            memcpy( guest_to_host( attr32->Attributes[i].Value ), &info32, size );
             if (attr32->Attributes[i].ReturnLength)
-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
+                *(ULONG *)guest_to_host(attr32->Attributes[i].ReturnLength) = size;
             break;
         }
         case PS_ATTRIBUTE_TEB_ADDRESS:
@@ -256,9 +257,9 @@ static void put_ps_attributes( PS_ATTRIBUTE_LIST32 *attr32, const PS_ATTRIBUTE_L
             TEB **teb = attr->Attributes[i].ValuePtr;
             ULONG teb32 = PtrToUlong( *teb ) + 0x2000;
             ULONG size = min( attr->Attributes[i].Size, sizeof(teb32) );
-            memcpy( ULongToPtr( attr32->Attributes[i].Value ), &teb32, size );
+            memcpy( guest_to_host( attr32->Attributes[i].Value ), &teb32, size );
             if (attr32->Attributes[i].ReturnLength)
-                *(ULONG *)ULongToPtr(attr32->Attributes[i].ReturnLength) = size;
+                *(ULONG *)guest_to_host(attr32->Attributes[i].ReturnLength) = size;
             break;
         }
         }

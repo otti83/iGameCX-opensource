@@ -44,6 +44,8 @@
 #include "process.h"
 #include "request.h"
 #include "user.h"
+#include <dlfcn.h>
+#include "wine/igx_presentation.h"
 
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
@@ -645,6 +647,30 @@ void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect, 
         queue_cursor_message( desktop, 0, WM_WINE_CLIPCURSOR, flags, reset );
 }
 
+const igx_host_presentation_v1 *igx_present_service( void )
+{
+    static const igx_host_presentation_v1 *svc;
+    static int resolved;
+    if (!resolved)
+    {
+        igx_host_presentation_get_v1_fn get = (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
+        const igx_host_presentation_v1 *t = get ? get() : NULL;
+        if (t && t->version >= 1 && t->struct_size >= sizeof(*t)) svc = t;
+        resolved = 1;
+    }
+    return svc;
+}
+
+static void igx_notify_foreground( struct desktop *desktop )
+{
+    const igx_host_presentation_v1 *svc = igx_present_service();
+    static unsigned long long seq;
+    user_handle_t active = 0;
+    if (!svc || !desktop) return;
+    if (desktop->foreground_input && desktop->foreground_input->shared) active = desktop->foreground_input->shared->active;
+    svc->set_foreground( desktop->foreground_input ? desktop->foreground_pid : 0, active, ++seq );
+}
+
 /* change the foreground input and reset the cursor clip rect */
 static void set_foreground_input( struct desktop *desktop, struct process *process, struct thread_input *input )
 {
@@ -672,6 +698,7 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
         SHARED_WRITE_END;
     }
     SHARED_WRITE_END;
+    igx_notify_foreground( desktop );
 }
 
 /* get the hook table for a given thread */
@@ -1381,6 +1408,7 @@ static void thread_input_destroy( struct object *obj )
         {
             desktop->foreground_input = NULL;
             desktop->foreground_pid = 0;
+            igx_notify_foreground( desktop );
         }
         release_object( desktop );
     }
@@ -1889,6 +1917,28 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (thread) input = thread->queue->input;
     if (input && (get_hardware_msg_bit( msg->msg ) & (QS_KEY | QS_MOUSEBUTTON)))
         input->user_time = monotonic_time;
+
+    {
+        static int trace = -1, n;
+        static unsigned long moves, movedrop;
+        int dropped;
+        if (trace < 0) { const char *e = getenv( "IGAMECX_INPUT_TRACE" ); trace = (e && *e == '1'); }
+        if (!trace) goto no_input_trace;
+        dropped = (!win || !thread || (flags & RIDEV_NOLEGACY));
+        if (msg->msg == WM_MOUSEMOVE) { moves++; if (dropped) movedrop++; }
+        if (n < 64 && msg->msg != WM_MOUSEMOVE)
+        {
+            n++;
+            fprintf( stderr, "[iGameCX INPUT] msg=%04x wparam=%08lx -> win=%08x thread=%04x "
+                             "rawflags=%08x at %d,%d%s moves=%lu movedrop=%lu time=%u now=%u\n",
+                     msg->msg, (unsigned long)msg->wparam, win,
+                     thread ? (unsigned int)get_thread_id( thread ) : 0, flags,
+                     msg->x, msg->y, dropped ? "  DROPPED" : "", moves, movedrop,
+                     msg->time, (unsigned int)get_tick_count() );
+            fflush( stderr );
+        }
+        no_input_trace: ;
+    }
 
     if (!win || !thread || (flags & RIDEV_NOLEGACY))
     {
@@ -3198,10 +3248,26 @@ DECL_HANDLER(send_message)
         case MSG_NOTIFY:
             list_add_tail( &recv_queue->msg_list[SEND_MESSAGE], &msg->entry );
             set_queue_bits( recv_queue, QS_SENDMESSAGE );
+            {
+                static int igx_qts = -1;
+                if (igx_qts < 0) igx_qts = getenv("IGAMECX_QUEUE_TRACE") ? 1 : 0;
+                if (igx_qts) fprintf( stderr,
+                    "[iGameCX QTRACE sent] recv_tid=%04x msg=%04x win=%08x type=%d wake_bits=%08x\n",
+                    thread->id, msg->msg, (unsigned int)msg->win, (int)msg->type,
+                    recv_queue->shared->wake_bits );
+            }
             break;
         case MSG_POSTED:
             list_add_tail( &recv_queue->msg_list[POST_MESSAGE], &msg->entry );
             set_queue_bits( recv_queue, QS_POSTMESSAGE|QS_ALLPOSTMESSAGE );
+            {
+                static int igx_qt = -1;
+                if (igx_qt < 0) igx_qt = getenv("IGAMECX_QUEUE_TRACE") ? 1 : 0;
+                if (igx_qt) fprintf( stderr,
+                    "[iGameCX QTRACE post] recv_tid=%04x msg=%04x win=%08x wake_bits=%08x wake_mask=%08x\n",
+                    thread->id, msg->msg, (unsigned int)msg->win,
+                    recv_queue->shared->wake_bits, recv_queue->shared->wake_mask );
+            }
             if (msg->msg == WM_HOTKEY)
             {
                 set_queue_bits( recv_queue, QS_HOTKEY );
@@ -3396,6 +3462,16 @@ DECL_HANDLER(get_message)
 
     if (!get_queue_status( queue )) reset_sync( queue->sync );
     else signal_sync( queue->sync );
+    {
+        static int igx_qt = -1;
+        if (igx_qt < 0) igx_qt = getenv("IGAMECX_QUEUE_TRACE") ? 1 : 0;
+        if (igx_qt && !list_empty( &queue->msg_list[POST_MESSAGE] ))
+            fprintf( stderr,
+                "[iGameCX QTRACE pending-with-posts] tid=%04x filter=%08x get_win=%08x first=%04x last=%04x "
+                "wake_bits=%08x wake_mask=%08x changed_bits=%08x changed_mask=%08x\n",
+                current->id, filter, (unsigned int)get_win, req->get_first, req->get_last,
+                queue_shm->wake_bits, queue_shm->wake_mask, queue_shm->changed_bits, queue_shm->changed_mask );
+    }
     set_error( STATUS_PENDING );  /* FIXME */
 }
 
@@ -3869,6 +3945,8 @@ DECL_HANDLER(set_active_window)
                 shared->active = get_user_full_handle( req->handle );
             }
             SHARED_WRITE_END;
+            if (queue->input->desktop && queue->input->desktop->foreground_input == queue->input)
+                igx_notify_foreground( queue->input->desktop );
         }
         else set_error( STATUS_INVALID_HANDLE );
     }

@@ -39,6 +39,7 @@
 #include "file.h"
 #include "thread.h"
 #include "request.h"
+#include "shared_surface.h"
 #include "unicode.h"
 
 /* command-line options */
@@ -46,6 +47,9 @@ int debug_level = 0;
 int foreground = 0;
 timeout_t master_socket_timeout = 3 * -TICKS_PER_SEC;  /* master socket timeout, default is 3 seconds */
 const char *server_argv0;
+#ifdef __APPLE__
+int igamecx_in_process_server;
+#endif
 
 /* parse-line args */
 
@@ -266,6 +270,51 @@ int main( int argc, char *argv[] )
     init_directories( load_intl_file() );
     init_threading();
     init_registry();
+    init_shared_surface_broker();
+    main_loop();
+    return 0;
+}
+
+static void (*igamecx_server_ready_cb)(void) = NULL;
+
+__attribute__((visibility("default")))
+void igamecx_set_server_ready_callback(void (*cb)(void))
+{
+    igamecx_server_ready_cb = cb;
+}
+
+__attribute__((visibility("default")))
+int wine_server_main_ios(void)
+{
+#ifdef __APPLE__
+    igamecx_in_process_server = 1;
+#endif
+    setvbuf( stderr, NULL, _IOLBF, 0 );
+    server_argv0 = (char *)"iGameCX-wineserver";
+    foreground = 1;
+    debug_level = 0;
+
+    signal( SIGPIPE, SIG_IGN );
+    signal( SIGHUP, sigterm_handler );
+    signal( SIGINT, sigterm_handler );
+    signal( SIGQUIT, sigterm_handler );
+    signal( SIGTERM, sigterm_handler );
+    signal( SIGABRT, sigterm_handler );
+    init_limits();
+
+    sock_init();
+    open_master_socket();
+
+    set_current_time();
+    init_signals();
+    init_memory();
+    init_directories( load_intl_file() );
+    init_threading();
+    init_registry();
+    init_shared_surface_broker();
+
+    if (igamecx_server_ready_cb) igamecx_server_ready_cb();
+
     main_loop();
     return 0;
 }

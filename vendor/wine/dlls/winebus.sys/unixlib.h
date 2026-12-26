@@ -117,6 +117,14 @@ struct device_remove_params
     UINT64 device;
 };
 
+struct gamepad_poll_params
+{
+    UINT64 device;
+    UINT32 changed;
+    UINT32 report_len;
+    BYTE   report[64];
+};
+
 struct device_start_params
 {
     UINT64 device;
@@ -150,6 +158,8 @@ enum unix_funcs
     iohid_stop,
     mouse_create,
     keyboard_create,
+    gamepad_create,
+    gamepad_poll,
     device_remove,
     device_start,
     device_get_report_descriptor,

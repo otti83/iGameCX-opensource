@@ -39,10 +39,205 @@
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
+static inline WCHAR igx_ascii_up( WCHAR c ) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
+static NTSTATUS igx_query_env_nolock( const UNICODE_STRING *name, UNICODE_STRING *value )
+{
+    const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters ? NtCurrentTeb()->Peb->ProcessParameters->Environment : NULL;
+    unsigned int n = name->Length / sizeof(WCHAR), i;
+    if (!env) return STATUS_VARIABLE_NOT_FOUND;
+    for (; *env; env += wcslen( env ) + 1)
+    {
+        for (i = 0; i < n && env[i] && igx_ascii_up( env[i] ) == igx_ascii_up( name->Buffer[i] ); i++) ;
+        if (i != n || env[n] != '=') continue;
+        for (i = 0, env += n + 1; env[i] && (i + 1) * sizeof(WCHAR) < value->MaximumLength; i++) value->Buffer[i] = env[i];
+        value->Length = i * sizeof(WCHAR);
+        if (i * sizeof(WCHAR) < value->MaximumLength) value->Buffer[i] = 0;
+        return env[i] ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+    }
+    return STATUS_VARIABLE_NOT_FOUND;
+}
+
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
     if (!timeout) return "(infinite)";
     return wine_dbgstr_longlong( timeout->QuadPart );
+}
+
+static int igx_addr_wait_trace(void)
+{
+    static LONG v = -1;
+    LONG cur = v;
+    if (cur >= 0) return cur;
+    if (InterlockedCompareExchange( &v, -2, -1 ) == -1)
+    {
+        UNICODE_STRING nameU, valU;
+        WCHAR buf[8];
+        LONG computed;
+        RtlInitUnicodeString( &nameU, L"IGAMECX_ADDR_WAIT_TRACE" );
+        valU.Buffer = buf; valU.Length = 0; valU.MaximumLength = sizeof(buf);
+        computed = (!igx_query_env_nolock( &nameU, &valU ) &&
+                    valU.Length == sizeof(WCHAR) && buf[0] == L'1') ? 1 : 0;
+        InterlockedExchange( &v, computed );
+        return computed;
+    }
+    return 0;
+}
+
+extern DWORD igx_loader_lock_owner( void );
+extern int igx_loader_phase_for_tid( DWORD tid, void **module, UINT *reason );
+extern void *igx_loader_section_addr( void );
+
+LONG g_igx_cs_audit_on = -1;
+
+static void igx_cs_audit_arm(void)
+{
+    UNICODE_STRING nameU, valU;
+    WCHAR buf[8];
+    int enabled;
+    if (InterlockedCompareExchange( &g_igx_cs_audit_on, -2, -1 ) != -1) return;
+    RtlInitUnicodeString( &nameU, L"IGAMECX_CS_AUDIT" );
+    valU.Buffer = buf; valU.Length = 0; valU.MaximumLength = sizeof(buf);
+    enabled = (!igx_query_env_nolock( &nameU, &valU ) &&
+               valU.Length == sizeof(WCHAR) && buf[0] == L'1') ? 1 : 0;
+    InterlockedExchange( &g_igx_cs_audit_on, enabled );
+}
+
+static int igx_cs_audit(void)
+{
+    return g_igx_cs_audit_on == 1;
+}
+
+#define IGX_CS_AUDIT_SLOTS 8192
+#define IGX_CS_RING 16
+struct igx_cs_evt
+{
+    void *ra;
+    LONG seq;
+    DWORD tid;
+    short op;
+    short rec;
+};
+struct igx_cs_rec
+{
+    void *crit;
+    void *enter_ra;
+    void *leave_ra;
+    DWORD enter_tid;
+    DWORD leave_tid;
+    unsigned enters;
+    unsigned leaves;
+    unsigned ring_idx;
+    unsigned freeze_cnt;
+    struct igx_cs_evt ring[IGX_CS_RING];
+};
+static struct igx_cs_rec g_igx_cs_recs[IGX_CS_AUDIT_SLOTS];
+static LONG g_igx_cs_seq;
+
+static struct igx_cs_rec *igx_cs_slot( void *crit )
+{
+    UINT_PTR h = ((UINT_PTR)crit >> 4) * 2654435761u;
+    UINT idx = (UINT)(h & (IGX_CS_AUDIT_SLOTS - 1));
+    UINT i;
+    for (i = 0; i < 64; i++)
+    {
+        struct igx_cs_rec *r = &g_igx_cs_recs[(idx + i) & (IGX_CS_AUDIT_SLOTS - 1)];
+        if (r->crit == crit) return r;
+        if (!r->crit) { r->crit = crit; return r; }
+    }
+    return NULL;
+}
+
+static void igx_cs_note( void *crit, void *ra, int op )
+{
+    struct igx_cs_rec *r;
+    RTL_CRITICAL_SECTION *cs = crit;
+    DWORD tid = GetCurrentThreadId();
+    if (!igx_cs_audit()) return;
+    if (!(r = igx_cs_slot( crit ))) return;
+    if (op == 1) { r->enter_ra = ra; r->enter_tid = tid; r->enters++; }
+    else         { r->leave_ra = ra; r->leave_tid = tid; r->leaves++; }
+    if (r->freeze_cnt)
+    {
+        if (r->freeze_cnt >= IGX_CS_RING / 2) return;
+        r->freeze_cnt++;
+    }
+    else if (op == 1 && cs->RecursionCount >= 2) r->freeze_cnt = 1;
+    {
+        struct igx_cs_evt *e = &r->ring[r->ring_idx++ & (IGX_CS_RING - 1)];
+        e->ra = ra; e->tid = tid; e->op = (short)op;
+        e->rec = (short)cs->RecursionCount;
+        e->seq = InterlockedIncrement( &g_igx_cs_seq );
+    }
+}
+
+static void igx_cs_note_enter( void *crit, void *ra ) { igx_cs_note( crit, ra, 1 ); }
+static void igx_cs_note_leave( void *crit, void *ra ) { igx_cs_note( crit, ra, 2 ); }
+
+static ULONG_PTR igx_logged_addrs[64];
+static void igx_addr_wait_enter( DWORD tid, const void *addr, ULONG_PTR *sp )
+{
+    {
+        RTL_CRITICAL_SECTION *pl = NtCurrentTeb()->Peb->FastPebLock;
+        if (pl && HandleToULong(pl->OwningThread) == tid)
+        {
+            ULONG_PTR ls = (ULONG_PTR)igx_loader_section_addr();
+            ULONG_PTR a = (ULONG_PTR)addr;
+            int is_loader = ((a - 0x18) == ls);
+            static DWORD pebowner_logged = 0;
+            if (pebowner_logged != tid || is_loader)
+            {
+                pebowner_logged = tid;
+                MESSAGE( "[iGameCX ADDR-WAIT] PEB-OWNER-BLOCKS tid=%04lx blocks_on=%p is_loader_section=%d (off loader%+ld)\n",
+                         tid, addr, is_loader, (long)((a - 0x18) - ls) );
+            }
+        }
+    }
+    if (igx_loader_lock_owner() == tid)
+    {
+        static DWORD owner_logged = 0;
+        if (owner_logged != tid)
+        {
+            void *mod = 0; UINT reason = 0; int k, found = 0;
+            ULONG_PTR ls = (ULONG_PTR)igx_loader_section_addr();
+            ULONG_PTR a = (ULONG_PTR)addr;
+            RTL_CRITICAL_SECTION *bcrit = (RTL_CRITICAL_SECTION *)(a - 0x18);
+            owner_logged = tid;
+            igx_loader_phase_for_tid( tid, &mod, &reason );
+            MESSAGE( "[iGameCX ADDR-WAIT] LOADER-OWNER-BLOCKS tid=%04lx blocks_on=%p (loader_section%+ld) blocked_lock_owner=%04lx phase_module=%p reason=%u app_stack:",
+                     tid, addr, (long)(a - 0x18 - ls), HandleToULong(bcrit->OwningThread), mod, reason );
+            for (k = 0; k < 16384 && found < 20; k++)
+            {
+                ULONG_PTR v = sp[k];
+                if ((v >= 0x140000000ull && v < 0x140600000ull) ||
+                    (v >= 0x6fffe0000000ull && v < 0x6ffffe000000ull))
+                { MESSAGE( " 0x%Ix", v ); found++; }
+            }
+            MESSAGE( "\n" );
+        }
+    }
+    {
+    int k, wb = 0, found = 0;
+    ULONG_PTR a = (ULONG_PTR)addr;
+    for (k = 0; k < 64; k++) if (igx_logged_addrs[k] == a) return;
+    for (k = 0; k < 16384; k++)
+        if (sp[k] >= 0x140125000ull && sp[k] < 0x140131000ull) { wb = 1; break; }
+    if (!wb) return;
+    igx_logged_addrs[((ULONG_PTR)addr >> 4) & 63] = a;
+    {
+        RTL_CRITICAL_SECTION *crit = (RTL_CRITICAL_SECTION *)(a - 0x18);
+        MESSAGE( "[iGameCX ADDR-WAIT] CS-OWNER crit=%p OwningThread=%04lx LockCount=%d RecursionCount=%d\n",
+                 crit, HandleToULong(crit->OwningThread), (int)crit->LockCount, (int)crit->RecursionCount );
+    }
+    MESSAGE( "[iGameCX ADDR-WAIT] WB-WAIT-ENTER tid=%04lx addr=%p app_stack:", tid, addr );
+    for (k = 0; k < 16384 && found < 20; k++)
+    {
+        ULONG_PTR v = sp[k];
+        if ((v >= 0x140000000ull && v < 0x140600000ull) ||
+            (v >= 0x6fffe0000000ull && v < 0x6ffffe000000ull))
+        { MESSAGE( " 0x%Ix", v ); found++; }
+    }
+    MESSAGE( "\n" );
+    }
 }
 
 /******************************************************************
@@ -167,6 +362,45 @@ static inline HANDLE get_semaphore( RTL_CRITICAL_SECTION *crit )
     return NULL;
 }
 
+static int igx_cs_spin_count( void )
+{
+    static LONG v = -1;
+    LONG cur = v;
+    if (cur >= 0) return cur;
+    if (InterlockedCompareExchange( &v, -2, -1 ) == -1)
+    {
+        UNICODE_STRING n, val; WCHAR buf[8];
+        LONG computed;
+        RtlInitUnicodeString( &n, L"IGAMECX_CS_SPIN" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        computed = (!igx_query_env_nolock( &n, &val ) && val.Length == sizeof(WCHAR) && buf[0] >= L'1' && buf[0] <= L'9')
+            ? (buf[0] - L'0') * 4000 : 0;
+        InterlockedExchange( &v, computed );
+        return computed;
+    }
+    return 0;
+}
+
+void igx_cs_make_fair( RTL_CRITICAL_SECTION *crit )
+{
+    static int enabled = -1;
+    HANDLE sem;
+    if (enabled == -1)
+    {
+        UNICODE_STRING n, val; WCHAR buf[8];
+        RtlInitUnicodeString( &n, L"IGAMECX_CS_FAIR" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        enabled = (!igx_query_env_nolock( &n, &val ) && val.Length == sizeof(WCHAR) && buf[0] == L'1') ? 1 : 0;
+    }
+    if (!enabled || !crit) return;
+    if ((ULONG_PTR)crit->LockSemaphore > 1) return;
+    if (!NtCreateSemaphore( &sem, SEMAPHORE_ALL_ACCESS, NULL, 0, 0x7fffffff ))
+    {
+        crit->LockSemaphore = sem;
+        MESSAGE( "[iGameCX CS-FAIR] crit=%p now uses fair kernel-semaphore path sem=%p\n", crit, sem );
+    }
+}
+
 static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
 {
     LARGE_INTEGER time = {.QuadPart = timeout * (LONGLONG)-10000000};
@@ -176,9 +410,16 @@ static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
     else
     {
         LONG *lock = (LONG *)&crit->LockSemaphore;
+        int spin = igx_cs_spin_count();
         while (!InterlockedCompareExchange( lock, 0, 1 ))
         {
             static const LONG zero;
+            int s = spin;
+            while (s-- > 0)
+            {
+                YieldProcessor();
+                if (InterlockedCompareExchange( lock, 0, 1 )) return STATUS_WAIT_0;
+            }
             /* this may wait longer than specified in case of multiple wake-ups */
             if (RtlWaitOnAddress( lock, &zero, sizeof(LONG), &time ) == STATUS_TIMEOUT)
                 return STATUS_TIMEOUT;
@@ -299,6 +540,8 @@ NTSTATUS WINAPI RtlpWaitForCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
     unsigned int timeout = 5;
 
+    if (g_igx_cs_audit_on == -1) igx_cs_audit_arm();
+
     /* Don't allow blocking on a critical section during process termination */
     if (RtlDllShutdownInProgress())
     {
@@ -318,6 +561,36 @@ NTSTATUS WINAPI RtlpWaitForCriticalSection( RTL_CRITICAL_SECTION *crit )
 
         ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
              crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
+
+        if (igx_addr_wait_trace())
+        {
+            RTL_CRITICAL_SECTION *pl = NtCurrentTeb()->Peb->FastPebLock;
+            DWORD ow = HandleToULong(crit->OwningThread);
+            void *omod = 0; UINT oreason = 0;
+            igx_loader_phase_for_tid( ow, &omod, &oreason );
+            MESSAGE( "[iGameCX ADDR-WAIT] CS-STUCK-RETRY crit=%p is_peb=%d is_loader=%d owner=%04lx owner_phase_module=%p owner_reason=%u LockCount=%d Recursion=%d LockSemaphore=%p\n",
+                     crit, (crit == pl), (crit == (RTL_CRITICAL_SECTION *)igx_loader_section_addr()),
+                     ow, omod, oreason, (int)crit->LockCount,
+                     (int)crit->RecursionCount, crit->LockSemaphore );
+        }
+        if (igx_cs_audit())
+        {
+            struct igx_cs_rec *r = igx_cs_slot( crit );
+            if (r)
+            {
+                unsigned i;
+                MESSAGE( "[iGameCX CS-AUDIT] stuck crit=%p owner=%04lx last_enter_ra=%p (tid %04lx) last_leave_ra=%p (tid %04lx) enters=%u leaves=%u\n",
+                         crit, HandleToULong(crit->OwningThread), r->enter_ra, r->enter_tid, r->leave_ra, r->leave_tid, r->enters, r->leaves );
+                MESSAGE( "[iGameCX CS-AUDIT] ring crit=%p idx=%u freeze=%u:\n", crit, r->ring_idx, r->freeze_cnt );
+                for (i = 0; i < IGX_CS_RING; i++)
+                {
+                    struct igx_cs_evt *e = &r->ring[(r->ring_idx + i) & (IGX_CS_RING - 1)];
+                    if (!e->ra && !e->seq) continue;
+                    MESSAGE( "[iGameCX CS-AUDIT]   seq=%ld tid=%04lx %s ra=%p rec=%d\n",
+                             (long)e->seq, (ULONG)e->tid, e->op == 1 ? "ENTER" : "LEAVE", e->ra, (int)e->rec );
+                }
+            }
+        }
     }
     if (crit_section_has_debuginfo( crit )) crit->DebugInfo->ContentionCount++;
     return STATUS_SUCCESS;
@@ -342,10 +615,119 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
 }
 
 
+
+#if defined(__i386__)
+# define IGX_CS_ASM_FAST 1
+NTSTATUS WINAPI igx_RtlEnterCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+BOOL     WINAPI igx_RtlTryEnterCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+NTSTATUS WINAPI igx_RtlLeaveCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+__ASM_STDCALL_FUNC( RtlEnterCriticalSection, 4,
+                    ".byte 0x8b,0xff\n\t"
+                    "movl 4(%esp),%ecx\n\t"
+                    "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "\n\t"
+                    "je 1f\n\t"
+                    "movl $-1,%eax\n\t"
+                    "xorl %edx,%edx\n\t"
+                    "lock cmpxchgl %edx,4(%ecx)\n\t"
+                    "jne 1f\n\t"
+                    "movl %fs:0x24,%eax\n\t"
+                    "movl %eax,12(%ecx)\n\t"
+                    "movl $1,8(%ecx)\n\t"
+                    "xorl %eax,%eax\n\t"
+                    "ret $4\n"
+                    "1:\tjmp " __ASM_STDCALL("igx_RtlEnterCriticalSection_slow",4) )
+__ASM_STDCALL_FUNC( RtlTryEnterCriticalSection, 4,
+                    ".byte 0x8b,0xff\n\t"
+                    "movl 4(%esp),%ecx\n\t"
+                    "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "\n\t"
+                    "je 1f\n\t"
+                    "movl $-1,%eax\n\t"
+                    "xorl %edx,%edx\n\t"
+                    "lock cmpxchgl %edx,4(%ecx)\n\t"
+                    "jne 1f\n\t"
+                    "movl %fs:0x24,%eax\n\t"
+                    "movl %eax,12(%ecx)\n\t"
+                    "movl $1,8(%ecx)\n\t"
+                    "movl $1,%eax\n\t"
+                    "ret $4\n"
+                    "1:\tjmp " __ASM_STDCALL("igx_RtlTryEnterCriticalSection_slow",4) )
+__ASM_STDCALL_FUNC( RtlLeaveCriticalSection, 4,
+                    ".byte 0x8b,0xff\n\t"
+                    "movl 4(%esp),%ecx\n\t"
+                    "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "\n\t"
+                    "je 1f\n\t"
+                    "cmpl $1,8(%ecx)\n\t"
+                    "jne 1f\n\t"
+                    "movl $0,8(%ecx)\n\t"
+                    "movl $0,12(%ecx)\n\t"
+                    "lock decl 4(%ecx)\n\t"
+                    "jns 2f\n\t"
+                    "xorl %eax,%eax\n\t"
+                    "ret $4\n"
+                    "2:\tjmp " __ASM_STDCALL("RtlpUnWaitCriticalSection",4) "\n"
+                    "1:\tjmp " __ASM_STDCALL("igx_RtlLeaveCriticalSection_slow",4) )
+#elif defined(__x86_64__) && !defined(__arm64ec__)
+# define IGX_CS_ASM_FAST 1
+NTSTATUS WINAPI igx_RtlEnterCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+BOOL     WINAPI igx_RtlTryEnterCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+NTSTATUS WINAPI igx_RtlLeaveCriticalSection_slow( RTL_CRITICAL_SECTION *crit );
+__ASM_GLOBAL_FUNC( RtlEnterCriticalSection,
+                   ".seh_endprologue\n\t"
+                   "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "(%rip)\n\t"
+                   "je 1f\n\t"
+                   "movl $-1,%eax\n\t"
+                   "xorl %edx,%edx\n\t"
+                   "lock cmpxchgl %edx,8(%rcx)\n\t"
+                   "jne 1f\n\t"
+                   "movl %gs:0x48,%eax\n\t"
+                   "movq %rax,0x10(%rcx)\n\t"
+                   "movl $1,0xc(%rcx)\n\t"
+                   "xorl %eax,%eax\n\t"
+                   "ret\n"
+                   "1:\tjmp " __ASM_NAME("igx_RtlEnterCriticalSection_slow") )
+__ASM_GLOBAL_FUNC( RtlTryEnterCriticalSection,
+                   ".seh_endprologue\n\t"
+                   "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "(%rip)\n\t"
+                   "je 1f\n\t"
+                   "movl $-1,%eax\n\t"
+                   "xorl %edx,%edx\n\t"
+                   "lock cmpxchgl %edx,8(%rcx)\n\t"
+                   "jne 1f\n\t"
+                   "movl %gs:0x48,%eax\n\t"
+                   "movq %rax,0x10(%rcx)\n\t"
+                   "movl $1,0xc(%rcx)\n\t"
+                   "movl $1,%eax\n\t"
+                   "ret\n"
+                   "1:\tjmp " __ASM_NAME("igx_RtlTryEnterCriticalSection_slow") )
+__ASM_GLOBAL_FUNC( RtlLeaveCriticalSection,
+                   ".seh_endprologue\n\t"
+                   "cmpl $1," __ASM_NAME("g_igx_cs_audit_on") "(%rip)\n\t"
+                   "je 1f\n\t"
+                   "cmpl $1,0xc(%rcx)\n\t"
+                   "jne 1f\n\t"
+                   "movl $0,0xc(%rcx)\n\t"
+                   "movq $0,0x10(%rcx)\n\t"
+                   "lock decl 8(%rcx)\n\t"
+                   "jns 2f\n\t"
+                   "xorl %eax,%eax\n\t"
+                   "ret\n"
+                   "2:\tjmp " __ASM_NAME("RtlpUnWaitCriticalSection") "\n"
+                   "1:\tjmp " __ASM_NAME("igx_RtlLeaveCriticalSection_slow") )
+#endif
+#ifdef IGX_CS_ASM_FAST
+# define RtlEnterCriticalSection_impl    igx_RtlEnterCriticalSection_slow
+# define RtlTryEnterCriticalSection_impl igx_RtlTryEnterCriticalSection_slow
+# define RtlLeaveCriticalSection_impl    igx_RtlLeaveCriticalSection_slow
+#else
+# define RtlEnterCriticalSection_impl    RtlEnterCriticalSection
+# define RtlTryEnterCriticalSection_impl RtlTryEnterCriticalSection
+# define RtlLeaveCriticalSection_impl    RtlLeaveCriticalSection
+#endif
+
 /******************************************************************************
  *      RtlEnterCriticalSection   (NTDLL.@)
  */
-NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+NTSTATUS WINAPI RtlEnterCriticalSection_impl( RTL_CRITICAL_SECTION *crit )
 {
     if (crit->SpinCount)
     {
@@ -370,6 +752,7 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
         if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
         {
             crit->RecursionCount++;
+            igx_cs_note_enter( crit, __builtin_return_address(0) );
             return STATUS_SUCCESS;
         }
 
@@ -379,6 +762,7 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
 done:
     crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
     crit->RecursionCount = 1;
+    igx_cs_note_enter( crit, __builtin_return_address(0) );
     return STATUS_SUCCESS;
 }
 
@@ -386,7 +770,7 @@ done:
 /******************************************************************************
  *      RtlTryEnterCriticalSection   (NTDLL.@)
  */
-BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+BOOL WINAPI RtlTryEnterCriticalSection_impl( RTL_CRITICAL_SECTION *crit )
 {
     BOOL ret = FALSE;
     if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
@@ -401,6 +785,7 @@ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
         crit->RecursionCount++;
         ret = TRUE;
     }
+    if (ret) igx_cs_note_enter( crit, __builtin_return_address(0) );
     return ret;
 }
 
@@ -427,8 +812,9 @@ BOOL WINAPI RtlIsCriticalSectionLockedByThread( RTL_CRITICAL_SECTION *crit )
 /******************************************************************************
  *      RtlLeaveCriticalSection   (NTDLL.@)
  */
-NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
+NTSTATUS WINAPI RtlLeaveCriticalSection_impl( RTL_CRITICAL_SECTION *crit )
 {
+    igx_cs_note_leave( crit, __builtin_return_address(0) );
     if (--crit->RecursionCount)
     {
         if (crit->RecursionCount > 0) InterlockedDecrement( &crit->LockCount );
@@ -902,6 +1288,12 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     list_add_tail( &queue->queue, &entry.entry );
 
     spin_unlock( &queue->lock );
+
+    if (igx_addr_wait_trace())
+    {
+        ULONG_PTR igx_anchor;
+        igx_addr_wait_enter( entry.tid, addr, &igx_anchor );
+    }
 
     ret = NtWaitForAlertByThreadId( NULL, timeout );
 

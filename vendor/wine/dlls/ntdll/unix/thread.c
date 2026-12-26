@@ -23,12 +23,15 @@
 #endif
 
 #include "config.h"
+#include "wine/igamecx_role_census.h"
 
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1113,20 +1116,32 @@ static void contexts_to_server( struct context_data server_contexts[2], CONTEXT 
 /***********************************************************************
  *           contexts_from_server
  */
+static int igx_ctx_trace_tc(void);
 static void contexts_from_server( CONTEXT *context, struct context_data server_contexts[2] )
 {
     void *native_context = get_native_context( context );
     void *wow_context = get_wow_context( context );
+    NTSTATUS igx_r0 = 0, igx_r1 = 0;
 
     if (native_context)
     {
-        context_from_server( native_context, &server_contexts[0], native_machine );
+        igx_r0 = context_from_server( native_context, &server_contexts[0], native_machine );
         if (wow_context)
-            context_from_server( wow_context, &server_contexts[1], main_image_info.Machine );
+            igx_r1 = context_from_server( wow_context, &server_contexts[1], main_image_info.Machine );
         else
-            context_from_server( native_context, &server_contexts[1], native_machine );
+            igx_r1 = context_from_server( native_context, &server_contexts[1], native_machine );
     }
-    else context_from_server( wow_context, &server_contexts[0], main_image_info.Machine );
+    else igx_r0 = context_from_server( wow_context, &server_contexts[0], main_image_info.Machine );
+
+    if ((igx_r0 || igx_r1) && igx_ctx_trace_tc())
+    {
+        char b[160];
+        int n = snprintf( b, sizeof(b), "[iGameCX CTX-FROMSRV] tid=%04x r0=%x r1=%x m0=%04x f0=0x%x m1=%04x f1=0x%x\n",
+                          (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (unsigned)igx_r0, (unsigned)igx_r1,
+                          server_contexts[0].machine, server_contexts[0].flags,
+                          server_contexts[1].machine, server_contexts[1].flags );
+        if (n > 0) { if (n > (int)sizeof(b)) n = sizeof(b); write( 2, b, n ); }
+    }
 }
 
 
@@ -1136,12 +1151,199 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     struct thread_data *data = get_thread_data();
+    igx_quit_unregister();
+    igx_fex_thread_exiting( data->igx_fex_th );
     close( data->alert_fd );
     close( data->wait_fd[0] );
     close( data->wait_fd[1] );
     close( data->reply_fd );
     close( data->request_fd );
     pthread_exit( UIntToPtr(status) );
+}
+
+
+extern SECTION_IMAGE_INFORMATION main_image_info;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+extern int igamecx_fex_spawn_pe_thread( uint64_t entry_rip, uint64_t guest_rsp,
+                                        uint64_t rcx_arg, uint64_t rdx_arg,
+                                        void *teb_for_gs, unsigned int *exit_code );
+#endif
+
+void igamecx_start_thread( struct thread_data *data )
+{
+    TEB *teb = data->teb;
+
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    extern void igamecx_register_host_stack( void );
+    igamecx_register_host_stack();
+    if (getenv( "IGAMECX_STACK_PROBE" ))
+    {
+        void *actual_top = pthread_get_stackaddr_np( pthread_self() );
+        size_t actual_size = pthread_get_stacksize_np( pthread_self() );
+        char *actual_base = (char *)actual_top - actual_size;
+        char *req_base = (char *)get_kernel_stack( data );
+        char onstack;
+        void *cursp = &onstack;
+        int sp_in_actual = (cursp >= (void *)actual_base && cursp < actual_top);
+        int match = (req_base == actual_base);
+        fprintf( stderr,
+                 "[iGameCX STACK-PROBE] tid=%p requested_kernel_stack=%p actual_pthread=[%p..%p) size=%zu sp=%p sp_in_actual=%d MATCH=%d%s\n",
+                 (void *)pthread_self(), (void *)req_base, (void *)actual_base, actual_top,
+                 actual_size, cursp, sp_in_actual, match, match ? "" : "  <<< MISMATCH" );
+    }
+#endif
+
+    get_teb_data( data )->syscall_table = KeServiceDescriptorTable;
+    data->pthread_id = pthread_self();
+#if defined(__aarch64__) && defined(__APPLE__)
+    igx_quit_warm_tls();
+#endif
+
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        __asm__ volatile (
+            "mrs x9, TPIDRRO_EL0\n\t"
+            "and x9, x9, #~7\n\t"
+            "str %0, [x9, #48]\n\t"
+            : : "r"(teb) : "x9", "memory");
+
+        {
+            static const size_t sigalt_size   = 0x100000;
+            static const size_t frame_reg_size = 0x20000;
+            const size_t syscall_frame_size = 0x330;
+            void *alt_region   = mmap( NULL, sigalt_size,   PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, 0 );
+            void *frame_region = mmap( NULL, frame_reg_size, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, 0 );
+            if (alt_region != MAP_FAILED && frame_region != MAP_FAILED)
+            {
+                void *frame_top  = (char *)frame_region + frame_reg_size;
+                void *frame_slot = (char *)frame_top - syscall_frame_size;
+                memset( frame_slot, 0, syscall_frame_size );
+                *(void **)((char *)frame_slot + 0x110) = NULL;
+                *(void **)((char *)frame_slot + 0x118) = frame_top;
+                get_teb_data( data )->syscall_frame = frame_slot;
+                stack_t ss = { .ss_sp = alt_region, .ss_flags = 0, .ss_size = sigalt_size };
+                sigaltstack( &ss, NULL );
+                data->igx_alt_region = alt_region;
+                data->igx_frame_region = frame_region;
+            }
+            else
+            {
+                if (alt_region   != MAP_FAILED) munmap( alt_region,   sigalt_size );
+                if (frame_region != MAP_FAILED) munmap( frame_region, frame_reg_size );
+                ERR( "iGameCX: thread %04x could not reserve its signal stack / syscall frame (errno %d): STATUS_NO_MEMORY\n",
+                     (unsigned int)data->tid, errno );
+                NtTerminateThread( GetCurrentThread(), STATUS_NO_MEMORY );
+                return;
+            }
+        }
+        uintptr_t guest_rsp = (uintptr_t)teb->Tib.StackBase - 0x28;
+        guest_rsp &= ~(uintptr_t)0xf;
+
+        uintptr_t bypass_entry = (uintptr_t)data->start;
+        void *bypass_arg = data->param;
+        if (bypass_entry >= 0x6fffff000000ULL
+            && bypass_entry < 0x700000000000ULL
+            && bypass_arg)
+        {
+            uint64_t *tt = (uint64_t *)bypass_arg;
+            uintptr_t maybe_user_fn = (uintptr_t)tt[1];
+            void *maybe_user_arg = (void *)tt[2];
+            fprintf( stderr,
+                     "[iGameCX P5-2b L1-probe] entry=0x%llx arg=%p tt[0]=0x%llx tt[1]=0x%llx tt[2]=0x%llx tt[3]=0x%llx\n",
+                     (unsigned long long)bypass_entry, bypass_arg,
+                     (unsigned long long)tt[0], (unsigned long long)tt[1],
+                     (unsigned long long)tt[2], (unsigned long long)tt[3] );
+            uintptr_t l1_hmodule = (uintptr_t)tt[3];
+            int l1_is_msvcrt_trampoline = (l1_hmodule >= 0x6fffff000000ULL
+                                           && l1_hmodule < 0x700000000000ULL);
+            if (!l1_is_msvcrt_trampoline) {
+                fprintf( stderr,
+                         "[iGameCX P5-2b L1-skip] tt[3]=0x%llx not in sysx64 PE range — not mingw _beginthreadex_trampoline, use default BaseThreadInitThunk path\n",
+                         (unsigned long long)l1_hmodule );
+            }
+            if (l1_is_msvcrt_trampoline
+                && maybe_user_fn >= 0x140000000ULL
+                && maybe_user_fn < 0x180000000ULL)
+            {
+                fprintf( stderr,
+                         "[iGameCX P5-2b] trampoline bypass L1: orig entry=0x%llx arg=%p -> user fn=0x%llx arg=%p\n",
+                         (unsigned long long)bypass_entry, bypass_arg,
+                         (unsigned long long)maybe_user_fn, maybe_user_arg );
+                bypass_entry = maybe_user_fn;
+                bypass_arg = maybe_user_arg;
+
+                if (maybe_user_arg)
+                {
+                    uint64_t *threadex = (uint64_t *)maybe_user_arg;
+                    fprintf( stderr,
+                             "[iGameCX P5-2b L2-probe] threadex=%p w0=0x%llx w1=0x%llx w2=0x%llx w3=0x%llx\n",
+                             maybe_user_arg,
+                             (unsigned long long)threadex[0],
+                             (unsigned long long)threadex[1],
+                             (unsigned long long)threadex[2],
+                             (unsigned long long)threadex[3] );
+                    for (int wi = 1; wi <= 3; ++wi) {
+                        uintptr_t cand = (uintptr_t)threadex[wi];
+                        if (cand < 0x100000000ULL || cand >= 0x200000000ULL) continue;
+                        uint64_t *state = (uint64_t *)cand;
+                        uintptr_t vptr = (uintptr_t)state[0];
+                        if (vptr < 0x140000000ULL || vptr >= 0x180000000ULL) continue;
+                        uint64_t *vtable_funcs = (uint64_t *)vptr;
+                        uintptr_t f0 = (uintptr_t)vtable_funcs[0];
+                        uintptr_t f1 = (uintptr_t)vtable_funcs[1];
+                        uintptr_t f2 = (uintptr_t)vtable_funcs[2];
+                        fprintf( stderr,
+                                 "[iGameCX P5-2b L2-probe] word%d=0x%lx state[0]=vtable=0x%lx vt[0..2]=0x%lx,0x%lx,0x%lx\n",
+                                 wi, (unsigned long)cand, (unsigned long)vptr,
+                                 (unsigned long)f0, (unsigned long)f1, (unsigned long)f2 );
+                        if (f2 >= 0x140000000ULL && f2 < 0x180000000ULL) {
+                            fprintf( stderr,
+                                     "[iGameCX P5-2b] trampoline bypass L2: state_ptr=0x%lx _M_run=0x%lx\n",
+                                     (unsigned long)cand, (unsigned long)f2 );
+                            bypass_entry = f2;
+                            data->igx_l2_bypass = 1;
+                            bypass_arg = (void *)cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fprintf( stderr,
+                 "[iGameCX FEX] start_thread: AMD64 PE worker entry=0x%llx arg=%p rsp=0x%llx teb=%p (direct, HLT-exit route)\n",
+                 (unsigned long long)bypass_entry, bypass_arg,
+                 (unsigned long long)guest_rsp, teb );
+        {
+            unsigned int igx_exit_code = 0;
+            int igx_spawn_ret = igamecx_fex_spawn_pe_thread( (uint64_t)bypass_entry,
+                                         (uint64_t)guest_rsp,
+                                         (uint64_t)(uintptr_t)bypass_arg,
+                                         0,
+                                         teb, data->igx_l2_bypass ? NULL : &igx_exit_code );
+            if (igx_spawn_ret)
+            {
+                ERR( "iGameCX: guest thread could not run (r=%d)\n", igx_spawn_ret );
+                igx_exit_code = (igx_spawn_ret == -ENOMEM) ? STATUS_NO_MEMORY : STATUS_UNSUCCESSFUL;
+            }
+            fprintf( stderr, "[iGameCX FEX] start_thread: worker returned via HLT, host NtTerminateThread\n" );
+            NtTerminateThread( GetCurrentThread(), igx_exit_code );
+        }
+        return;
+    }
+#endif
+
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    __asm__ volatile (
+        "mrs x9, TPIDRRO_EL0\n\t"
+        "and x9, x9, #~7\n\t"
+        "str %0, [x9, #48]\n\t"
+        : : "r"(teb) : "x9", "memory");
+#endif
+    signal_start_thread( data->start, data->param, teb );
 }
 
 
@@ -1220,7 +1422,8 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 
         /* 32-bit stack */
         if (!limit || limit > user_space_wow_limit) limit = user_space_wow_limit;
-        if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
+        if (igx_virtual_alloc_wow_stack_hole( &stack, limit, reserve_size, commit_size ) &&
+            (status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
             return status;
         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
@@ -1357,7 +1560,11 @@ static NTSTATUS spawn_thread( struct thread_data *data )
     pthread_attr_setguardsize( &attr, 0 );
     pthread_attr_setscope( &attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
     InterlockedIncrement( &nb_threads );
+#ifdef __APPLE__
+    if (igx_slot_pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
+#else
     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
+#endif
     {
         InterlockedDecrement( &nb_threads );
         status = STATUS_NO_MEMORY;
@@ -1481,6 +1688,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     if ((status = init_thread_stack( teb, get_zero_bits_limit( zero_bits ), stack_reserve, stack_commit )))
         goto done;
+    data->igx_stack_low = teb->DeallocationStack;
+    data->igx_stack_high = teb->Tib.StackBase;
 
     teb->SkipThreadAttach = !!(flags & THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH);
     teb->SkipLoaderInit = !!(flags & THREAD_CREATE_FLAGS_SKIP_LOADER_INIT);
@@ -1488,6 +1697,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
     {
         wow_teb->SkipThreadAttach = teb->SkipThreadAttach;
         wow_teb->SkipLoaderInit = teb->SkipLoaderInit;
+        data->igx_wow_stack_low = wow_teb->DeallocationStack;
+        data->igx_wow_stack_high = wow_teb->Tib.StackBase;
     }
 
     status = spawn_thread( data );
@@ -1533,10 +1744,47 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 /***********************************************************************
  *           abort_thread
  */
-void abort_thread( int status )
+static void *igx_prev_thread_data;
+
+static int igx_thread_reclaim(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "IGAMECX_THREAD_RECLAIM" ); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+static void igx_retire_thread_data(void)
+{
+    struct thread_data *data;
+
+    if ((data = InterlockedExchangePointer( &igx_prev_thread_data, get_thread_data() )))
+    {
+        if (data->pthread_id)
+        {
+            pthread_join( data->pthread_id, NULL );
+            if (data->igx_killed) igx_virtual_free_killed_thread_data( data );
+            else virtual_free_thread_data( data );
+        }
+    }
+}
+
+void DECLSPEC_NORETURN igx_slot_exit_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_hook_zone = NULL;
+    igx_release_held_sections();
+    igx_retire_thread_data();
+    pthread_exit_wrapper( status );
+}
+
+void abort_thread( int status )
+{
+    IGX_EXITDBG( "abort_thread", status, 0 );
+    pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_hook_zone = NULL;
+    igx_release_held_sections();
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    if (igx_thread_reclaim()) { get_thread_data()->igx_killed = 1; igx_retire_thread_data(); }
     pthread_exit_wrapper( status );
 }
 
@@ -1546,6 +1794,8 @@ void abort_thread( int status )
  */
 void abort_process( int status )
 {
+    { struct thread_data *zd = get_thread_data(); if (zd) zd->igx_hook_zone = NULL; }
+    { extern void igx_host_guest_exit( int status ); igx_host_guest_exit( get_unix_exit_code( status )); }
     _exit( get_unix_exit_code( status ));
 }
 
@@ -1555,21 +1805,13 @@ void abort_process( int status )
  */
 static DECLSPEC_NORETURN void exit_thread( int status )
 {
-    static void *prev_data;
-    struct thread_data *data;
-
+    IGX_EXITDBG( "exit_thread", status, 0 );
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_hook_zone = NULL;
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
 
-    if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
-    {
-        if (data->pthread_id)
-        {
-            pthread_join( data->pthread_id, NULL );
-            virtual_free_thread_data( data );
-        }
-    }
+    igx_retire_thread_data();
     pthread_exit_wrapper( status );
 }
 
@@ -1579,6 +1821,7 @@ static DECLSPEC_NORETURN void exit_thread( int status )
  */
 void exit_process( int status )
 {
+    { struct thread_data *zd = get_thread_data(); if (zd) zd->igx_hook_zone = NULL; }
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     process_exit_wrapper( get_unix_exit_code( status ));
 }
@@ -1589,14 +1832,275 @@ void exit_process( int status )
  *
  * Wait until the thread is no longer suspended.
  */
+static int igx_ctx_trace_tc(void)
+{
+    static int t = -1;
+    if (t < 0) { const char *e = getenv( "IGAMECX_CTX_TRACE" ); t = (e && *e == '1'); }
+    return t;
+}
+static void igx_srvslot_log( const char *tag, const struct context_data *slot )
+{
+    char b[224];
+    int n;
+    if (slot->machine == IMAGE_FILE_MACHINE_ARM64)
+    {
+        unsigned int m = 0;
+        int i;
+        for (i = 0; i < 10; i++) if (!slot->integer.arm64_regs.x19[i]) m |= 1u << i;
+        if (!slot->integer.arm64_regs.x19[10]) m |= 1u << 10;
+        if (!slot->integer.arm64_regs.x19[11]) m |= 1u << 11;
+        n = snprintf( b, sizeof(b), "[iGameCX CTX-SRV] %s tid=%04x m=arm64 f=0x%x zmask=0x%03x pc=%llx sp=%llx\n",
+                      tag, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, slot->flags, m,
+                      (unsigned long long)slot->ctl.arm64_regs.pc,
+                      (unsigned long long)slot->ctl.arm64_regs.sp );
+    }
+    else
+        n = snprintf( b, sizeof(b), "[iGameCX CTX-SRV] %s tid=%04x m=%04x f=0x%x rip=%llx rsp=%llx\n",
+                      tag, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, slot->machine, slot->flags,
+                      (unsigned long long)slot->ctl.x86_64_regs.rip,
+                      (unsigned long long)slot->ctl.x86_64_regs.rsp );
+    if (n > 0) { if (n > (int)sizeof(b)) n = sizeof(b); write( 2, b, n ); }
+}
+
+static BOOL igx_susp_slot_changed( const struct context_data *a, const struct context_data *b )
+{
+    switch (a->machine)
+    {
+    case IMAGE_FILE_MACHINE_AMD64:
+        return a->ctl.x86_64_regs.rip != b->ctl.x86_64_regs.rip || a->ctl.x86_64_regs.rsp != b->ctl.x86_64_regs.rsp ||
+               a->ctl.x86_64_regs.flags != b->ctl.x86_64_regs.flags ||
+               memcmp( &a->integer.x86_64_regs, &b->integer.x86_64_regs, sizeof(a->integer.x86_64_regs) ) ||
+               memcmp( &a->fp.x86_64_regs, &b->fp.x86_64_regs, sizeof(a->fp.x86_64_regs) ) ||
+               memcmp( &a->vector.ymm_regs, &b->vector.ymm_regs, sizeof(a->vector.ymm_regs) );
+    case IMAGE_FILE_MACHINE_I386:
+        return a->ctl.i386_regs.eip != b->ctl.i386_regs.eip || a->ctl.i386_regs.esp != b->ctl.i386_regs.esp ||
+               a->ctl.i386_regs.ebp != b->ctl.i386_regs.ebp || a->ctl.i386_regs.eflags != b->ctl.i386_regs.eflags ||
+               memcmp( &a->integer.i386_regs, &b->integer.i386_regs, sizeof(a->integer.i386_regs) ) ||
+               memcmp( &a->fp.i386_regs, &b->fp.i386_regs, sizeof(a->fp.i386_regs) ) ||
+               memcmp( &a->ext.i386_regs, &b->ext.i386_regs, sizeof(a->ext.i386_regs) ) ||
+               memcmp( &a->vector.ymm_regs, &b->vector.ymm_regs, sizeof(a->vector.ymm_regs) );
+    }
+    return FALSE;
+}
+
+static void igx_susp_apply_slot( const struct context_data *slot, const struct context_data *deposited )
+{
+    extern int igx_susp_apply_amd64( const void *context, const UINT64 *ymm );
+    extern int igx_susp_apply_state32( const void *st, const UINT64 *ymm );
+    extern BOOL igx_amd64_xstate_offered(void);
+    UINT64 ymm[32];
+
+    memcpy( ymm, &slot->vector.ymm_regs, sizeof(ymm) );
+    if (slot->machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        AMD64_CONTEXT c;
+
+        memset( &c, 0, sizeof(c) );
+        c.ContextFlags = CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER | CONTEXT_AMD64_FLOATING_POINT;
+        if (context_from_server( &c, slot, IMAGE_FILE_MACHINE_AMD64 )) return;
+        igx_susp_apply_amd64( &c, igx_amd64_xstate_offered() ? ymm : NULL );
+    }
+    else if (slot->machine == IMAGE_FILE_MACHINE_I386)
+    {
+        struct { UINT32 eax, ecx, edx, ebx, esp, ebp, esi, edi, eip, eflags, cs, ss, ds, es, fs, gs;
+                 UINT64 mm[16], xmm[16]; UINT16 fcw, fsw; } st;
+        extern int igx_wow64_capture_state32( void *st, UINT64 *ymm, BOOL *have_ymm );
+        UINT64 cur_ymm[32];
+        BOOL have_ymm;
+        I386_CONTEXT c;
+        unsigned int i;
+
+        if (!igx_wow64_capture_state32( &st, cur_ymm, &have_ymm )) return;
+        memset( &c, 0, sizeof(c) );
+        c.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_I386_INTEGER | CONTEXT_I386_FLOATING_POINT | CONTEXT_I386_EXTENDED_REGISTERS;
+        if (context_from_server( &c, slot, IMAGE_FILE_MACHINE_I386 )) return;
+        st.eax = c.Eax; st.ecx = c.Ecx; st.edx = c.Edx; st.ebx = c.Ebx; st.esi = c.Esi; st.edi = c.Edi;
+        st.esp = c.Esp; st.ebp = c.Ebp; st.eip = c.Eip; st.eflags = c.EFlags;
+        if (memcmp( &slot->fp.i386_regs, &deposited->fp.i386_regs, sizeof(slot->fp.i386_regs) ))
+        {
+            st.fcw = c.FloatSave.ControlWord; st.fsw = c.FloatSave.StatusWord;
+            for (i = 0; i < 8; i++) memcpy( &st.mm[2 * i], c.FloatSave.RegisterArea + 10 * i, 10 );
+        }
+        else
+        {
+            const XSAVE_FORMAT *fx = (const XSAVE_FORMAT *)c.ExtendedRegisters;
+
+            st.fcw = fx->ControlWord; st.fsw = fx->StatusWord;
+            for (i = 0; i < 8; i++) memcpy( &st.mm[2 * i], &fx->FloatRegisters[i], 10 );
+        }
+        memcpy( st.xmm, ((const XSAVE_FORMAT *)c.ExtendedRegisters)->XmmRegisters, sizeof(st.xmm) );
+        igx_susp_apply_state32( &st, have_ymm ? ymm : NULL );
+    }
+}
+
+struct igx_pend_ctx { volatile int valid; struct context_data ctx; UINT64 dep_rip; };
+C_ASSERT( sizeof(struct igx_pend_ctx) <= IGX_PEND_CTX_SIZE );
+
+void igx_susp_apply_pending( void *pend )
+{
+    extern int igx_susp_apply_amd64_sysexit( const void *context, const UINT64 *ymm, int rip_changed );
+    extern BOOL igx_amd64_xstate_offered(void);
+    struct igx_pend_ctx *p = pend;
+    AMD64_CONTEXT c;
+    UINT64 ymm[32];
+
+    p->valid = 0;
+    memcpy( ymm, &p->ctx.vector.ymm_regs, sizeof(ymm) );
+    memset( &c, 0, sizeof(c) );
+    c.ContextFlags = CONTEXT_AMD64_CONTROL | CONTEXT_AMD64_INTEGER | CONTEXT_AMD64_FLOATING_POINT;
+    if (context_from_server( &c, &p->ctx, IMAGE_FILE_MACHINE_AMD64 )) return;
+    igx_susp_apply_amd64_sysexit( &c, igx_amd64_xstate_offered() ? ymm : NULL, p->ctx.ctl.x86_64_regs.rip != p->dep_rip );
+}
+
 void wait_suspend( CONTEXT *context )
 {
     int saved_errno = errno;
     struct context_data server_contexts[2];
+    struct context_data deposited;
+    const int exact = get_thread_data()->igx_susp_exact;
+    BOOL have_deposit = FALSE;
+    extern int igx_susp_sysexit_available(void);
+    struct igx_pend_ctx *pend = exact != 1 && igx_susp_sysexit_available() ? get_thread_data()->igx_pend : NULL;
+    BOOL have_cap64 = FALSE;
 
     contexts_to_server( server_contexts, context );
+    if (igx_ctx_trace_tc())
+    {
+        igx_srvslot_log( "pre0", &server_contexts[0] );
+        igx_srvslot_log( "pre1", &server_contexts[1] );
+    }
+
+    if (g_igx_fex_capture_ctx_fn && server_contexts[1].machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        AMD64_CONTEXT fex_ctx;
+        int cap;
+        memset( &fex_ctx, 0, sizeof(fex_ctx) );
+#ifdef __aarch64__
+        if (g_igx_fex_capture_host_ctx_fn && !exact)
+        {
+            uint64_t host_gprs[31];
+            memcpy( host_gprs, context->X, sizeof(host_gprs) );
+            cap = g_igx_fex_capture_host_ctx_fn( &fex_ctx, context->Pc, context->Cpsr,
+                                               host_gprs, context->V );
+        }
+        else
+#endif
+            cap = g_igx_fex_capture_ctx_fn( &fex_ctx );
+        if (cap)
+        {
+            fex_ctx.FltSave.MxCsr = fex_ctx.MxCsr;
+            fex_ctx.FltSave.MxCsr_Mask = 0xffff;
+            have_deposit = exact == 1;
+            have_cap64 = TRUE;
+            struct { AMD64_CONTEXT c; CONTEXT_EX ex; XSAVE_AREA_HEADER hdr; UINT64 ymm[32]; } x;
+            extern int igx_amd64_get_ymm_high_current( UINT64 *ymm );
+            const void *src = &fex_ctx;
+
+            memset( &x, 0, sizeof(x) );
+            if (igx_amd64_get_ymm_high_current( x.ymm ))
+            {
+                x.c = fex_ctx;
+                x.c.ContextFlags |= CONTEXT_AMD64_XSTATE;
+                x.ex.All.Offset = x.ex.Legacy.Offset = -(LONG)sizeof(x.c);
+                x.ex.Legacy.Length = sizeof(x.c);
+                x.ex.All.Length = sizeof(x);
+                x.ex.XState.Offset = (BYTE *)&x.hdr - (BYTE *)&x.ex;
+                x.ex.XState.Length = sizeof(x.hdr) + sizeof(x.ymm);
+                x.hdr.Mask = 4;
+                src = &x.c;
+            }
+            memset( &server_contexts[1], 0, sizeof(server_contexts[1]) );
+            context_to_server( &server_contexts[1], IMAGE_FILE_MACHINE_AMD64,
+                               src, IMAGE_FILE_MACHINE_AMD64 );
+        }
+        { static int t = -1; if (t < 0) { const char *e = getenv("IGAMECX_P6_119_REQ_TRACE"); t = (e && *e=='1'); }
+          if (t) fprintf( stderr, "[iGameCX P6-119 cap] wait_suspend cap=%d fex_rip=0x%llx fex_rsp=0x%llx ctxflags=0x%x\n",
+                          cap, (unsigned long long)fex_ctx.Rip, (unsigned long long)fex_ctx.Rsp,
+                          (unsigned)fex_ctx.ContextFlags ); }
+    }
+    else if (server_contexts[1].machine == IMAGE_FILE_MACHINE_I386 && get_wow_context( context ))
+    {
+        struct { UINT32 eax, ecx, edx, ebx, esp, ebp, esi, edi, eip, eflags, cs, ss, ds, es, fs, gs;
+                 UINT64 mm[16], xmm[16]; UINT16 fcw, fsw; } st;
+#pragma pack(push,4)
+        struct { I386_CONTEXT c; struct { LONG off, len; } all, legacy, xstate; XSAVE_AREA_HEADER hdr; UINT64 ymm[32]; } x;
+#pragma pack(pop)
+        extern int igx_wow64_capture_state32( void *st, UINT64 *ymm, BOOL *have_ymm );
+        BOOL have_ymm;
+        unsigned int i;
+
+        memset( &x, 0, sizeof(x) );
+        if (igx_wow64_capture_state32( &st, x.ymm, &have_ymm ))
+        {
+            XSAVE_FORMAT *fx = (XSAVE_FORMAT *)x.c.ExtendedRegisters;
+
+            x.c = *(const I386_CONTEXT *)get_wow_context( context );
+            fx = (XSAVE_FORMAT *)x.c.ExtendedRegisters;
+            x.c.ContextFlags = CONTEXT_I386_ALL;
+            x.c.Eax = st.eax; x.c.Ecx = st.ecx; x.c.Edx = st.edx; x.c.Ebx = st.ebx; x.c.Esi = st.esi; x.c.Edi = st.edi;
+            x.c.Esp = st.esp; x.c.Ebp = st.ebp; x.c.Eip = st.eip; x.c.EFlags = st.eflags;
+            x.c.FloatSave.ControlWord = fx->ControlWord = st.fcw;
+            x.c.FloatSave.StatusWord = fx->StatusWord = st.fsw;
+            for (i = 0; i < 8; i++)
+            {
+                memcpy( x.c.FloatSave.RegisterArea + 10 * i, &st.mm[2 * i], 10 );
+                memset( &fx->FloatRegisters[i], 0, sizeof(fx->FloatRegisters[i]) );
+                memcpy( &fx->FloatRegisters[i], &st.mm[2 * i], 10 );
+            }
+            memcpy( fx->XmmRegisters, st.xmm, sizeof(st.xmm) );
+            if (have_ymm)
+            {
+                C_ASSERT( offsetof( typeof(x), all ) == sizeof(I386_CONTEXT) );
+                x.c.ContextFlags |= CONTEXT_I386_XSTATE;
+                x.all.off = x.legacy.off = -(LONG)sizeof(x.c);
+                x.legacy.len = sizeof(x.c);
+                x.all.len = sizeof(x);
+                x.xstate.off = (BYTE *)&x.hdr - (BYTE *)&x.all;
+                x.xstate.len = sizeof(x.hdr) + sizeof(x.ymm);
+                x.hdr.Mask = 4;
+            }
+            memset( &server_contexts[1], 0, sizeof(server_contexts[1]) );
+            context_to_server( &server_contexts[1], IMAGE_FILE_MACHINE_I386, &x.c, IMAGE_FILE_MACHINE_I386 );
+            {
+                extern int igx_wow64_thread_outside_run(void);
+                have_deposit = exact == 1 || igx_wow64_thread_outside_run();
+            }
+        }
+    }
+    if (have_cap64 && pend && pend->valid)
+    {
+        server_contexts[1].ctl = pend->ctx.ctl;
+        server_contexts[1].integer = pend->ctx.integer;
+        server_contexts[1].fp = pend->ctx.fp;
+        if (server_contexts[1].flags & SERVER_CTX_VECTOR_REGISTERS) server_contexts[1].vector = pend->ctx.vector;
+    }
+    if (have_deposit || (have_cap64 && pend)) deposited = server_contexts[1];
     /* wait with 0 timeout, will only return once the thread is no longer suspended */
     server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL );
+    if ((have_deposit || (have_cap64 && pend)) && server_contexts[1].machine == deposited.machine)
+    {
+        struct context_data merged = deposited;
+        const struct context_data *got = &server_contexts[1];
+
+        if (got->flags & SERVER_CTX_CONTROL) merged.ctl = got->ctl;
+        if (got->flags & SERVER_CTX_INTEGER) merged.integer = got->integer;
+        if (got->flags & SERVER_CTX_FLOATING_POINT) merged.fp = got->fp;
+        if (got->flags & SERVER_CTX_EXTENDED_REGISTERS) merged.ext = got->ext;
+        if (got->flags & SERVER_CTX_VECTOR_REGISTERS) merged.vector = got->vector;
+        if (!igx_susp_slot_changed( &deposited, &merged )) ;
+        else if (have_deposit) igx_susp_apply_slot( &merged, &deposited );
+        else
+        {
+            if (!pend->valid) pend->dep_rip = deposited.ctl.x86_64_regs.rip;
+            pend->ctx = merged;
+            pend->valid = 1;
+        }
+    }
+    if (igx_ctx_trace_tc())
+    {
+        igx_srvslot_log( "post0", &server_contexts[0] );
+        igx_srvslot_log( "post1", &server_contexts[1] );
+    }
     contexts_from_server( context, server_contexts );
     errno = saved_errno;
 }
@@ -1635,8 +2139,9 @@ NTSTATUS apple_spawn_main_thread( void )
  *
  * Send an EXCEPTION_DEBUG_EVENT event to the debugger.
  */
-NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
-                           CONTEXT *context, BOOL first_chance )
+static NTSTATUS send_debug_event_context( struct thread_data *data, EXCEPTION_RECORD *rec,
+                                         CONTEXT *context, AMD64_CONTEXT *guest_context,
+                                         BOOL first_chance, BOOL exception, UINT64 *guest_ymm )
 {
     unsigned int ret;
     DWORD i;
@@ -1674,15 +2179,28 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
     if (handle)
     {
         struct context_data server_contexts[2];
+        unsigned int select_status, required_flags = 0;
 
         select_op.wait.op = SELECT_WAIT;
         select_op.wait.handles[0] = handle;
 
-        contexts_to_server( server_contexts, context );
+        if (guest_context)
+        {
+            memset( server_contexts, 0, sizeof(server_contexts) );
+            context_to_server( &server_contexts[0], IMAGE_FILE_MACHINE_AMD64,
+                               guest_context, IMAGE_FILE_MACHINE_AMD64 );
+            if (guest_ymm)
+            {
+                server_contexts[0].flags |= SERVER_CTX_VECTOR_REGISTERS;
+                memcpy( &server_contexts[0].vector.ymm_regs, guest_ymm, sizeof(server_contexts[0].vector.ymm_regs) );
+            }
+            required_flags = server_contexts[0].flags & ~SERVER_CTX_EXEC_SPACE;
+        }
+        else contexts_to_server( server_contexts, context );
         server_contexts[0].flags |= SERVER_CTX_EXEC_SPACE;
-        server_contexts[0].exec_space.space.space = EXEC_SPACE_EXCEPTION;
-        server_select( &select_op, offsetof( union select_op, wait.handles[1] ), SELECT_INTERRUPTIBLE,
-                       TIMEOUT_INFINITE, server_contexts, NULL );
+        server_contexts[0].exec_space.space.space = exception ? EXEC_SPACE_EXCEPTION : EXEC_SPACE_SYSCALL;
+        select_status = server_select( &select_op, offsetof( union select_op, wait.handles[1] ),
+                                       SELECT_INTERRUPTIBLE, TIMEOUT_INFINITE, server_contexts, NULL );
 
         SERVER_START_REQ( get_exception_status )
         {
@@ -1690,11 +2208,64 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
             ret = wine_server_call( req );
         }
         SERVER_END_REQ;
-        if (NT_SUCCESS(ret)) contexts_from_server( context, server_contexts );
+        if (guest_context && select_status != STATUS_WAIT_0) ret = select_status;
+        if ((!guest_context && NT_SUCCESS(ret)) ||
+            (guest_context && select_status == STATUS_WAIT_0 &&
+             (ret == DBG_CONTINUE || ret == DBG_EXCEPTION_HANDLED || ret == DBG_EXCEPTION_NOT_HANDLED)))
+        {
+            if (guest_context)
+            {
+                const struct context_data *guest = NULL;
+                for (i = 0; i < 2; ++i)
+                    if (server_contexts[i].machine == IMAGE_FILE_MACHINE_AMD64)
+                        guest = &server_contexts[i];
+                struct context_data reply_ctx;
+                unsigned int extra = guest ? guest->flags & ~(required_flags | SERVER_CTX_EXEC_SPACE) : 0;
+
+                if (guest && extra && !(extra & ~(SERVER_CTX_DEBUG_REGISTERS | SERVER_CTX_SEGMENTS)))
+                {
+                    static const char zero[sizeof(guest->debug) > sizeof(guest->seg) ? sizeof(guest->debug) : sizeof(guest->seg)];
+                    if ((!(extra & SERVER_CTX_DEBUG_REGISTERS) || !memcmp( &guest->debug, zero, sizeof(guest->debug) )) &&
+                        (!(extra & SERVER_CTX_SEGMENTS) || !memcmp( &guest->seg, zero, sizeof(guest->seg) )))
+                    {
+                        reply_ctx = *guest;
+                        reply_ctx.flags &= ~extra;
+                        guest = &reply_ctx;
+                    }
+                }
+                if (!guest || (guest->flags & ~(required_flags | SERVER_CTX_EXEC_SPACE)))
+                {
+                    ERR_(seh)( "iGameCX: context returned by the debugger refused: groups %#x, sent %#x\n",
+                               guest ? guest->flags : ~0u, required_flags );
+                    ret = STATUS_INVALID_PARAMETER;
+                }
+                else
+                {
+                    NTSTATUS converted = context_from_server( guest_context, guest,
+                                                              IMAGE_FILE_MACHINE_AMD64 );
+                    if (converted) ret = converted;
+                    else if (guest_ymm && (guest->flags & SERVER_CTX_VECTOR_REGISTERS))
+                        memcpy( guest_ymm, &guest->vector.ymm_regs, sizeof(guest->vector.ymm_regs) );
+                }
+            }
+            else contexts_from_server( context, server_contexts );
+        }
     }
 
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return ret;
+}
+
+NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
+                           CONTEXT *context, BOOL first_chance )
+{
+    return send_debug_event_context( data, rec, context, NULL, first_chance, TRUE, NULL );
+}
+
+NTSTATUS igx_send_debug_event_amd64( EXCEPTION_RECORD *rec, AMD64_CONTEXT *context,
+                                   BOOL first_chance, UINT64 *ymm )
+{
+    return send_debug_event_context( get_thread_data(), rec, NULL, context, first_chance, TRUE, ymm );
 }
 
 
@@ -1704,6 +2275,297 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
 NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
 {
     struct thread_data *data = get_thread_data();
+    if (!first_chance)
+    {
+        FILE *stream = igx_role_census_private_stream();
+        if (stream)
+        {
+            AMD64_CONTEXT guest = {0};
+            MEMORY_IMAGE_INFORMATION guest_image = {0};
+            if (g_igx_fex_capture_ctx_fn) g_igx_fex_capture_ctx_fn( &guest );
+            if (guest.Rip && NtQueryVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)guest.Rip,
+                    MemoryImageInformation, &guest_image, sizeof(guest_image), NULL ))
+                memset( &guest_image, 0, sizeof(guest_image) );
+            fprintf( stream, "[igx-role-v1] phase=exception-unhandled host-pid=%u wine-pid=%u code=%08x flags=%08x pc=%016llx address=%016llx guest-state-pc=%016llx image-base=%016llx image-size=%016llx\n",
+                     (unsigned int)getpid(),
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                     (unsigned int)rec->ExceptionCode, (unsigned int)rec->ExceptionFlags,
+                     (unsigned long long)context->Pc,
+                     (unsigned long long)(ULONG_PTR)rec->ExceptionAddress,
+                     (unsigned long long)guest.Rip,
+                     (unsigned long long)(ULONG_PTR)guest_image.ImageBase,
+                     (unsigned long long)guest_image.SizeOfImage );
+#ifdef __APPLE__
+            if (rec->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION && guest.Rip &&
+                guest_image.ImageBase && guest_image.SizeOfImage >= 8 &&
+                guest.Rip >= (ULONG_PTR)guest_image.ImageBase &&
+                guest.Rip - (ULONG_PTR)guest_image.ImageBase <= guest_image.SizeOfImage - 8)
+            {
+                unsigned char bytes[8] = {0};
+                vm_size_t copied = 0;
+                if (vm_read_overwrite( mach_task_self(), (vm_address_t)guest.Rip, sizeof(bytes),
+                                        (vm_address_t)bytes, &copied ) == KERN_SUCCESS &&
+                    copied == sizeof(bytes) && (stream = igx_role_census_private_stream()))
+                    fprintf( stream, "[igx-role-v1] phase=exception-guest-bytes host-pid=%u wine-pid=%u bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                             (unsigned int)getpid(),
+                             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                             bytes[0], bytes[1], bytes[2], bytes[3],
+                             bytes[4], bytes[5], bytes[6], bytes[7] );
+            }
+            if ((stream = igx_role_census_private_stream()))
+            {
+                const char *access = "unknown", *capture = "unavailable";
+                AMD64_CONTEXT interrupted = {0};
+                int captured = 0;
+                if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+                {
+                    if (rec->ExceptionInformation[0] == EXCEPTION_READ_FAULT) access = "read";
+                    else if (rec->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT) access = "write";
+                    else if (rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT) access = "execute";
+                }
+#ifdef __aarch64__
+                if (g_igx_fex_capture_host_ctx_fn)
+                {
+                    uint64_t host_gprs[31];
+                    memcpy( host_gprs, context->X, sizeof(host_gprs) );
+                    captured = g_igx_fex_capture_host_ctx_fn( &interrupted, context->Pc,
+                                                           context->Cpsr, host_gprs, context->V );
+                }
+#endif
+                if (captured == 2) capture = "jit";
+                else if (captured == 1) capture = "saved";
+                fprintf( stream, "[igx-role-v1] phase=exception-access host-pid=%u wine-pid=%u access=%s capture=%s\n",
+                         (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                         access, capture );
+            }
+            if ((stream = igx_role_census_private_stream()))
+            {
+                Dl_info native = {0};
+                const char *module = "unknown";
+                unsigned long long offset = 0;
+                if (dladdr( (void *)(ULONG_PTR)context->Pc, &native ) && native.dli_fbase &&
+                    context->Pc >= (ULONG_PTR)native.dli_fbase &&
+                    context->Pc - (ULONG_PTR)native.dli_fbase < UINT32_MAX)
+                {
+                    module = igx_role_native_module( native.dli_fname );
+                    if (strcmp( module, "unknown" )) offset = context->Pc - (ULONG_PTR)native.dli_fbase;
+                }
+                fprintf( stream, "[igx-role-v1] phase=exception-native host-pid=%u wine-pid=%u module=%s offset=%016llx\n",
+                         (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                         module, offset );
+            }
+#ifdef __aarch64__
+            if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && !context->Pc &&
+                (stream = igx_role_census_private_stream()))
+            {
+                Dl_info caller = {0};
+                const char *module = "unknown";
+                unsigned long long offset = 0;
+                ULONG_PTR lr = context->X[30];
+                AMD64_CONTEXT callsite = {0};
+                MEMORY_IMAGE_INFORMATION callsite_image = {0};
+                const char *capture = "unavailable";
+                int captured = 0;
+                if (lr >= 4 && g_igx_fex_capture_host_ctx_fn)
+                {
+                    uint64_t host_gprs[31];
+                    memcpy( host_gprs, context->X, sizeof(host_gprs) );
+                    captured = g_igx_fex_capture_host_ctx_fn( &callsite, lr - 4,
+                                                             context->Cpsr, host_gprs, context->V );
+                    if (captured == 2) capture = "jit";
+                    else if (captured == 1) capture = "saved";
+                }
+                if (callsite.Rip && NtQueryVirtualMemory( GetCurrentProcess(),
+                        (void *)(ULONG_PTR)callsite.Rip, MemoryImageInformation,
+                        &callsite_image, sizeof(callsite_image), NULL ))
+                    memset( &callsite_image, 0, sizeof(callsite_image) );
+                if (dladdr( (void *)lr, &caller ) && caller.dli_fbase &&
+                    lr >= (ULONG_PTR)caller.dli_fbase &&
+                    lr - (ULONG_PTR)caller.dli_fbase < UINT32_MAX)
+                {
+                    module = igx_role_native_module( caller.dli_fname );
+                    if (strcmp( module, "unknown" )) offset = lr - (ULONG_PTR)caller.dli_fbase;
+                }
+                fprintf( stream, "[igx-role-v1] phase=exception-host-lr host-pid=%u wine-pid=%u lr=%016llx module=%s offset=%016llx capture=%s guest-pc=%016llx image-base=%016llx image-size=%016llx\n",
+                         (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                         (unsigned long long)lr, module, offset, capture,
+                         (unsigned long long)callsite.Rip,
+                         (unsigned long long)(ULONG_PTR)callsite_image.ImageBase,
+                         (unsigned long long)callsite_image.SizeOfImage );
+                if (captured == 2 && callsite_image.ImageBase &&
+                    callsite_image.SizeOfImage >= 16 &&
+                    callsite.Rip >= (ULONG_PTR)callsite_image.ImageBase &&
+                    callsite.Rip - (ULONG_PTR)callsite_image.ImageBase <= callsite_image.SizeOfImage - 16)
+                {
+                    unsigned char bytes[16] = {0};
+                    vm_size_t copied = 0;
+                    if (vm_read_overwrite( mach_task_self(), (vm_address_t)callsite.Rip,
+                                            sizeof(bytes), (vm_address_t)bytes, &copied ) == KERN_SUCCESS &&
+                        copied == sizeof(bytes) && (stream = igx_role_census_private_stream()))
+                    {
+                        unsigned int i;
+                        fprintf( stream, "[igx-role-v1] phase=exception-callsite-bytes host-pid=%u wine-pid=%u bytes=",
+                                 (unsigned int)getpid(),
+                                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess );
+                        for (i = 0; i < sizeof(bytes); ++i) fprintf( stream, "%02x", bytes[i] );
+                        fputc( '\n', stream );
+                    }
+                    if (callsite_image.SizeOfImage >= 128 &&
+                        callsite.Rip - (ULONG_PTR)callsite_image.ImageBase >= 48 &&
+                        callsite.Rip - (ULONG_PTR)callsite_image.ImageBase <= callsite_image.SizeOfImage - 80 &&
+                        bytes[0] == 0xff && bytes[1] == 0x15)
+                    {
+                        unsigned char code[128] = {0}, slots[64] = {0};
+                        int32_t displacement;
+                        ULONG_PTR target;
+                        vm_size_t code_copied = 0, slots_copied = 0;
+                        memcpy( &displacement, bytes + 2, sizeof(displacement) );
+                        target = callsite.Rip + 6 + displacement;
+                        if (target >= (ULONG_PTR)callsite_image.ImageBase + 32 &&
+                            target - (ULONG_PTR)callsite_image.ImageBase <= callsite_image.SizeOfImage - 32 &&
+                            vm_read_overwrite( mach_task_self(), (vm_address_t)(callsite.Rip - 48),
+                                               sizeof(code), (vm_address_t)code, &code_copied ) == KERN_SUCCESS &&
+                            code_copied == sizeof(code) &&
+                            vm_read_overwrite( mach_task_self(), (vm_address_t)(target - 32),
+                                               sizeof(slots), (vm_address_t)slots, &slots_copied ) == KERN_SUCCESS &&
+                            slots_copied == sizeof(slots))
+                        {
+                            unsigned int i;
+                            if ((stream = igx_role_census_private_stream()))
+                            {
+                                fprintf( stream, "[igx-role-v1] phase=exception-indirect-code host-pid=%u wine-pid=%u bytes=",
+                                         (unsigned int)getpid(),
+                                         (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess );
+                                for (i = 0; i < sizeof(code); ++i) fprintf( stream, "%02x", code[i] );
+                                fputc( '\n', stream );
+                            }
+                            if ((stream = igx_role_census_private_stream()))
+                            {
+                                fprintf( stream, "[igx-role-v1] phase=exception-indirect-slots host-pid=%u wine-pid=%u target-rva=%08llx bytes=",
+                                         (unsigned int)getpid(),
+                                         (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                                         (unsigned long long)(target - (ULONG_PTR)callsite_image.ImageBase) );
+                                for (i = 0; i < sizeof(slots); ++i) fprintf( stream, "%02x", slots[i] );
+                                fputc( '\n', stream );
+                            }
+                            {
+                                ULONG_PTR neighbor = 0;
+                                MEMORY_IMAGE_INFORMATION neighbor_image = {0};
+                                const char *kind = "other";
+                                unsigned long long image_size = 0, image_rva = 0;
+                                memcpy( &neighbor, slots + 24, sizeof(neighbor) );
+                                if (neighbor && !NtQueryVirtualMemory( GetCurrentProcess(), (void *)neighbor,
+                                        MemoryImageInformation, &neighbor_image,
+                                        sizeof(neighbor_image), NULL ) &&
+                                    neighbor_image.ImageBase &&
+                                    neighbor >= (ULONG_PTR)neighbor_image.ImageBase &&
+                                    neighbor - (ULONG_PTR)neighbor_image.ImageBase < neighbor_image.SizeOfImage)
+                                {
+                                    kind = "image";
+                                    image_size = neighbor_image.SizeOfImage;
+                                    image_rva = neighbor - (ULONG_PTR)neighbor_image.ImageBase;
+                                }
+                                if ((stream = igx_role_census_private_stream()))
+                                    fprintf( stream, "[igx-role-v1] phase=exception-indirect-neighbor host-pid=%u wine-pid=%u slot-offset=-8 kind=%s image-size=%016llx image-rva=%016llx\n",
+                                             (unsigned int)getpid(),
+                                             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                                             kind, image_size, image_rva );
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+#endif
+        }
+    }
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (!first_chance &&
+        main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+        (rec->ExceptionFlags & EXCEPTION_STACK_INVALID))
+    {
+        unsigned ec = (unsigned)rec->ExceptionCode;
+        int rpc_recoverable =
+            ec == 0x6BAu || ec == 0x6BEu || ec == 0x6BFu || ec == 0x6C0u ||
+            ec == 0x6C5u || ec == 0x6E2u ||
+            ec == 0xC002001Au || ec == 0xC002001Bu ||
+            ec == 0xC0020017u ;
+        if (rpc_recoverable && getenv( "IGAMECX_RPC_LET_PROPAGATE" ))
+        {
+            fprintf( stderr,
+                     "[iGameCX P6-7 H1] AMD64 main image RPC-recoverable exception "
+                     "code=0x%x — NOT safe-terminating; letting NtRaiseException "
+                     "default path run so the exception can propagate normally.\n",
+                     ec );
+
+            if (getenv( "IGAMECX_RPC_RING_DUMP" ))
+            {
+                extern void igamecx_dump_syscall_ring( const char * );
+                char tag[64];
+                snprintf( tag, sizeof(tag), "rpc-recoverable code=0x%x", ec );
+                igamecx_dump_syscall_ring( tag );
+            }
+
+        }
+        else
+        {
+        fprintf( stderr,
+                 "[iGameCX P4-6.3] AMD64 main image second-chance with STACK_INVALID "
+                 "— safe terminate (host SEH cannot unwind FEX JIT frames; underlying "
+                 "heap-corruption race documented in P4-6.3 report). "
+                 "code=0x%x addr=%p\n",
+                 (unsigned)rec->ExceptionCode, rec->ExceptionAddress );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        {
+            uintptr_t host_pc = (uintptr_t)rec->ExceptionAddress;
+            const char *bucket = "unknown";
+            if (host_pc >= 0x180000000ULL && host_pc < 0x1e5934000ULL)
+                bucket = "dyld-shared-cache-TEXT (libsystem_malloc)";
+            else if (host_pc >= 0x100000000ULL && host_pc < 0x130000000ULL)
+                bucket = "FEX/Wine reserved (0x100M-0x130M)";
+            else if (host_pc >= 0x6ffff0000000ULL && host_pc < 0x700000000000ULL)
+                bucket = "guest PE mapping (top of VA)";
+            fprintf( stderr,
+                     "[iGameCX P4-6.3 PROBE] host_pc=0x%llx -> %s\n",
+                     (unsigned long long)host_pc, bucket );
+            if (host_pc >= 16)
+            {
+                unsigned char buf[32];
+                uintptr_t start = (host_pc & ~3ULL) - 16;
+                memcpy( buf, (const void *)start, sizeof(buf) );
+                fprintf( stderr, "[iGameCX P4-6.3 PROBE] host_pc_bytes @0x%llx (pc=0x%llx):",
+                         (unsigned long long)start, (unsigned long long)host_pc );
+                for (size_t i = 0; i < sizeof(buf); i++)
+                {
+                    if ((unsigned long long)(start + i) == host_pc) fprintf( stderr, " >>" );
+                    fprintf( stderr, " %02x", buf[i] );
+                }
+                fprintf( stderr, "\n" );
+                fprintf( stderr, "[iGameCX P4-6.3 PROBE] host_pc_words:" );
+                for (size_t i = 0; i + 4 <= sizeof(buf); i += 4)
+                {
+                    uint32_t w = buf[i] | (buf[i+1]<<8) | (buf[i+2]<<16) | (buf[i+3]<<24);
+                    if ((unsigned long long)(start + i) == host_pc) fprintf( stderr, " >>" );
+                    fprintf( stderr, " 0x%08x", w );
+                }
+                fprintf( stderr, "\n" );
+            }
+            extern void (*g_fex_dump_guest_state_fn)(const char *);
+            if (g_fex_dump_guest_state_fn)
+                g_fex_dump_guest_state_fn( "p4-6-3-safe-term" );
+            extern void igamecx_dump_syscall_ring( const char * );
+            igamecx_dump_syscall_ring( "nt-raise-safe-term" );
+            extern void igamecx_dump_malloc_ring( const char * );
+            igamecx_dump_malloc_ring( "nt-raise-safe-term" );
+            extern void igamecx_dump_vm_map_ext( const char * );
+            igamecx_dump_vm_map_ext( "nt-raise-safe-term" );
+        }
+#endif
+        _exit( (int)rec->ExceptionCode );
+        }
+    }
+#endif
+
     NTSTATUS status = send_debug_event( data, rec, context, first_chance );
 
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
@@ -1712,7 +2574,30 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
     if (first_chance) return call_user_exception_dispatcher( data, rec, context );
 
     if (rec->ExceptionFlags & EXCEPTION_STACK_INVALID)
-        ERR_(seh)("Exception frame is not in stack limits => unable to dispatch exception.\n");
+    {
+        void (*dump)( const char * ) = dlsym( RTLD_DEFAULT, "igamecx_fex_dump_current_guest_state" );
+        {
+            static int once = -1;
+            if (once < 0) once = getenv( "IGAMECX_HOST_FAULT_TRACE" ) ? 0 : 1;
+            if (!once++)
+            {
+                void *bt[24];
+                int n = backtrace( bt, 24 );
+                fprintf( stderr, "[iGameCX P6-155] undispatchable exception: raiser Pc=%p Sp=%p Lr=%p x0=%p x1=%p flags=%#x\n",
+                         (void *)context->Pc, (void *)context->Sp, (void *)context->X[30],
+                         (void *)context->X[0], (void *)context->X[1],
+                         (unsigned)rec->ExceptionFlags );
+                fprintf( stderr, "[iGameCX P6-155] undispatchable exception raised from:\n" );
+                backtrace_symbols_fd( bt, n, 2 );
+            }
+        }
+        ERR_(seh)("Exception frame is not in stack limits => unable to dispatch exception. "
+                  "code=%x addr=%p info0=%p info1=%p\n",
+                  (unsigned)rec->ExceptionCode, rec->ExceptionAddress,
+                  (void *)(rec->NumberParameters >= 1 ? rec->ExceptionInformation[0] : 0),
+                  (void *)(rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0) );
+        if (dump) dump( "P6-155 undispatchable exception" );
+    }
     else if (rec->ExceptionCode == STATUS_NONCONTINUABLE_EXCEPTION)
         ERR_(seh)("Process attempted to continue execution after noncontinuable exception.\n");
     else
@@ -1763,6 +2648,12 @@ NTSTATUS WINAPI NtOpenThread( HANDLE *handle, ACCESS_MASK access,
 NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *count )
 {
     unsigned int ret;
+
+    {
+        static int dis = -1;
+        if (dis < 0) { const char *e = getenv( "IGAMECX_DISABLE_THREAD_SUSPEND" ); dis = (e && e[0] == '1') ? 1 : 0; }
+        if (dis) { if (count) *count = 0; return STATUS_ACCESS_DENIED; }
+    }
 
     SERVER_START_REQ( suspend_thread )
     {

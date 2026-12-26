@@ -30,6 +30,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wow);
 
+#if defined(__x86_64__)
+
 #pragma pack(push,1)
 struct thunk_32to64
 {
@@ -446,3 +448,423 @@ NTSTATUS WINAPI BTCpuTurboThunkControl( ULONG enable )
     /* we don't have turbo thunks yet */
     return STATUS_SUCCESS;
 }
+
+#elif defined(__aarch64__) || defined(__arm64__)
+
+#include "wine/unixlib.h"
+#include "unixlib.h"
+
+#define WOW64CPU_CALL(func,args) WINE_UNIX_CALL( unix_##func, (args) )
+
+NTSTATUS WINAPI IGXExceptionCopyV2( ULONG phase, struct igx_exception_copy_token *token )
+{
+    static const char marker[] = IGX_EXCEPTION_COPY_MARKER;
+    struct igx_exception_copy_call call = {phase, IGX_EXCEPTION_COPY_VERSION,
+                                          sizeof(call), 0, (ULONG_PTR)token};
+    if (phase > 1 || !token) return STATUS_INVALID_PARAMETER;
+    if (!phase && (token->version != IGX_EXCEPTION_COPY_VERSION || token->size != sizeof(*token)))
+    {
+        ERR( "%s: invalid token ABI\n", marker );
+        return STATUS_INVALID_PARAMETER;
+    }
+    return WOW64CPU_CALL( exception_copy_v2, &call );
+}
+
+static BYTE *bop_page;
+
+#define BOP_SYSCALL_OFF   0
+#define BOP_UNIXCALL_OFF  16
+
+static WOW64INFO *wow64info;
+static ULONG64 igx_guest_base;
+static BOOL igx_trace_syscalls;
+
+BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+{
+    if (reason == DLL_PROCESS_ATTACH) LdrDisableThreadCalloutsForDll( inst );
+    return TRUE;
+}
+
+/**********************************************************************
+ *           BTCpuProcessInit  (wow64cpu.@)
+ */
+NTSTATUS WINAPI BTCpuProcessInit(void)
+{
+    struct igx_wow64_process_init params;
+    SIZE_T size = 0x1000;
+    void *addr = NULL;
+    NTSTATUS status;
+
+    if ((status = __wine_init_unix_call()))
+    {
+        ERR( "iGameCX: wow64cpu.so not available: %#x\n", (int)status );
+        return status;
+    }
+
+    if ((status = NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0x7fffffff, &size,
+                                           MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE )))
+    {
+        ERR( "iGameCX: could not allocate the BOP page in guest space: %#x\n", (int)status );
+        return status;
+    }
+    bop_page = addr;
+
+    memset( bop_page, 0xf4, 0x1000 );
+
+    wow64info = NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO];
+    if (wow64info) wow64info->CpuFlags |= WOW64_CPUFLAGS_SOFTWARE;
+
+    params.bop_syscall  = PtrToUlong( bop_page + BOP_SYSCALL_OFF );
+    params.bop_unixcall = PtrToUlong( bop_page + BOP_UNIXCALL_OFF );
+    params.guest_base   = 0;
+    if ((status = WOW64CPU_CALL( process_init, &params )))
+    {
+        ERR( "iGameCX: wow64cpu unix process_init failed: %#x\n", (int)status );
+        return status;
+    }
+    igx_guest_base = params.guest_base;
+    {
+        static const UNICODE_STRING n = RTL_CONSTANT_STRING( L"IGAMECX_WOW64_SYSCALL_TRACE" );
+        UNICODE_STRING v;
+        WCHAR buf[8];
+        v.Buffer = buf; v.MaximumLength = sizeof(buf); v.Length = 0;
+        igx_trace_syscalls = !RtlQueryEnvironmentVariable_U( NULL, (UNICODE_STRING *)&n, &v );
+    }
+    TRACE( "iGameCX: i386 backend ready (BOP page guest %#lx, host %p, window %#llx)\n",
+           (unsigned long)PtrToUlong( bop_page ), bop_page, (unsigned long long)igx_guest_base );
+    return STATUS_SUCCESS;
+}
+
+/**********************************************************************
+ *           BTCpuGetBopCode  (wow64cpu.@)
+ */
+void * WINAPI BTCpuGetBopCode(void)
+{
+    return bop_page + BOP_SYSCALL_OFF;
+}
+
+/**********************************************************************
+ *           __wine_get_unix_opcode  (wow64cpu.@)
+ */
+void * WINAPI __wine_get_unix_opcode(void)
+{
+    return bop_page + BOP_UNIXCALL_OFF;
+}
+
+ULONG64 WINAPI BTCpuGetGuestBase(void)
+{
+    return igx_guest_base;
+}
+
+NTSTATUS WINAPI BTCpuSetContext( HANDLE thread, HANDLE process, void *unknown, I386_CONTEXT *ctx );
+
+NTSTATUS WINAPI BTCpuThreadInit(void)
+{
+    struct igx_wow64_thread_init params;
+    I386_CONTEXT ctx = { CONTEXT_I386_FULL };
+    NTSTATUS status;
+
+    if ((status = RtlWow64GetThreadContext( GetCurrentThread(), &ctx ))) return status;
+
+    params.eip = ctx.Eip;
+    params.esp = ctx.Esp;
+    params.teb = PtrToUlong( (char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset );
+    TRACE( "iGameCX: teb64=%p wowoff=%d teb32_host=%p -> guest %#lx (window %#llx, %s)\n",
+         NtCurrentTeb(), (int)NtCurrentTeb()->WowTebOffset,
+         (char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset, (unsigned long)params.teb,
+         (unsigned long long)igx_guest_base,
+         ((ULONG_PTR)((char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset) - igx_guest_base) < 0x100000000ull
+             ? "IN WINDOW" : "OUTSIDE WINDOW" );
+    if ((status = WOW64CPU_CALL( thread_init, &params ))) return status;
+
+    return BTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
+}
+
+void WINAPI BTCpuThreadTerm( HANDLE thread, LONG exit_code )
+{
+    if (thread != GetCurrentThread())
+    {
+        THREAD_BASIC_INFORMATION info;
+
+        if (!thread || NtQueryInformationThread( thread, ThreadBasicInformation, &info, sizeof(info), NULL ) ||
+            info.ClientId.UniqueThread != NtCurrentTeb()->ClientId.UniqueThread) return;
+    }
+    WOW64CPU_CALL( thread_term, NULL );
+}
+
+/**********************************************************************
+ *           BTCpuGetContext  (wow64cpu.@)
+ */
+NTSTATUS WINAPI BTCpuGetContext( HANDLE thread, HANDLE process, void *unknown, I386_CONTEXT *ctx )
+{
+    struct igx_wow64_context params;
+
+    if (thread != GetCurrentThread()) return RtlWow64GetThreadContext( thread, ctx );
+    {
+        const BOOL xstate = (ctx->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE;
+        const ULONG flags = ctx->ContextFlags;
+        NTSTATUS status;
+
+        if (xstate) ctx->ContextFlags &= ~(CONTEXT_I386_XSTATE & ~CONTEXT_i386);
+        RtlWow64GetThreadContext( thread, ctx );
+        ctx->ContextFlags = flags;
+        params.ctx = (ULONG64)(ULONG_PTR)ctx;
+        params.xstate = xstate;
+        status = WOW64CPU_CALL( get_context, &params );
+        if (xstate)
+        {
+            CONTEXT_EX *ex = (CONTEXT_EX *)(ctx + 1);
+            XSTATE *xs;
+
+            if (status || !params.xstate || ex->XState.Offset < 0x18 || ex->XState.Offset > 0x10000 ||
+                ex->XState.Length < offsetof(XSTATE, YmmContext)) return status;
+            xs = (XSTATE *)((char *)ex + ex->XState.Offset);
+            xs->CompactionMask = 0;
+            xs->Mask &= XSTATE_MASK_AVX;
+            if (ex->XState.Length < sizeof(XSTATE)) xs->Mask = 0;
+            if (xs->Mask) memcpy( &xs->YmmContext, params.ymm_high, sizeof(xs->YmmContext) );
+        }
+        return status;
+    }
+}
+
+/**********************************************************************
+ *           BTCpuSetContext  (wow64cpu.@)
+ */
+NTSTATUS WINAPI BTCpuSetContext( HANDLE thread, HANDLE process, void *unknown, I386_CONTEXT *ctx )
+{
+    struct igx_wow64_context params;
+
+    if (thread != GetCurrentThread()) return RtlWow64SetThreadContext( thread, ctx );
+    params.ctx = (ULONG64)(ULONG_PTR)ctx;
+    params.xstate = 0;
+    if ((ctx->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE && (RtlGetEnabledExtendedFeatures( ~(ULONG64)0 ) & XSTATE_MASK_AVX))
+    {
+        const CONTEXT_EX *ex = (const CONTEXT_EX *)(ctx + 1);
+        const XSTATE *xs;
+
+        if (ex->XState.Offset < 0x18 || ex->XState.Offset > 0x10000 ||
+            ex->XState.Length < offsetof(XSTATE, YmmContext) || ex->XState.Length > 0x10000)
+        {
+            ERR( "iGameCX: 32-bit context %p refused: XState offset %ld length %lu\n", ctx, (long)ex->XState.Offset, (unsigned long)ex->XState.Length );
+            return STATUS_INVALID_PARAMETER;
+        }
+        xs = (const XSTATE *)((const char *)ex + ex->XState.Offset);
+        if (xs->CompactionMask || (xs->Mask & ~(ULONG64)7) || ((xs->Mask & XSTATE_MASK_AVX) && ex->XState.Length < sizeof(XSTATE)))
+        {
+            ERR( "iGameCX: 32-bit context %p refused: XState mask %s compaction %s length %lu\n", ctx, wine_dbgstr_longlong(xs->Mask),
+                 wine_dbgstr_longlong(xs->CompactionMask), (unsigned long)ex->XState.Length );
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (xs->Mask & XSTATE_MASK_AVX)
+        {
+            memcpy( params.ymm_high, &xs->YmmContext, sizeof(xs->YmmContext) );
+        }
+        else memset( params.ymm_high, 0, sizeof(params.ymm_high) );
+        params.xstate = 1;
+    }
+    return WOW64CPU_CALL( set_context, &params );
+}
+
+void WINAPI BTCpuSimulate(void)
+{
+    struct igx_wow64_run run;
+
+    memset( &run, 0, sizeof(run) );
+    for (;;)
+    {
+        NTSTATUS status = WOW64CPU_CALL( run, &run );
+
+        if (status)
+        {
+            ERR( "iGameCX: guest run failed: %#x — ending this thread. "
+                 "(last event=%u eip=%#lx esp=%#lx; %s)\n",
+                 (int)status, (unsigned)run.event,
+                 (unsigned long)run.eip, (unsigned long)run.esp,
+                 status == STATUS_INVALID_DEVICE_STATE
+                     ? "no FEX thread on this host thread — it either finished or was never created"
+                     : "the emulator refused the run" );
+            RtlExitUserThread( status );
+        }
+        switch (run.event)
+        {
+        case IGX_EVENT_SYSCALL:
+            if (igx_trace_syscalls)
+            {
+                static ULONG n;
+                ULONG caller = 0;
+                if (igx_guest_base && run.esp)
+                {
+                    const ULONG *stk = (const ULONG *)(ULONG_PTR)(igx_guest_base + run.esp);
+                    unsigned i;
+                    for (i = 0; i < 32; i++)
+                        if (stk[i] >= 0x400000 && stk[i] < 0x800000) { caller = stk[i]; break; }
+                }
+                ERR( "iGameCX syscall #%lu nr=%#lx eip=%#lx esp=%#lx caller=%#lx\n",
+                     (unsigned long)++n, (unsigned long)run.syscall_nr,
+                     (unsigned long)run.eip, (unsigned long)run.esp,
+                     (unsigned long)caller );
+            }
+            run.result = Wow64SystemServiceEx( run.syscall_nr, (UINT *)(ULONG_PTR)run.args );
+            if (igx_trace_syscalls && run.result)
+                ERR( "iGameCX syscall nr=%#lx -> %#lx\n",
+                     (unsigned long)run.syscall_nr, (unsigned long)run.result );
+            if (run.result == STATUS_ACCESS_VIOLATION)
+            {
+                static ULONG av_count;
+                if (++av_count <= 24)
+                    ERR( "iGameCX P6-155 SYSCALL-AV #%lu: nr=%#lx returned c0000005 "
+                         "(guest eip=%#lx esp=%#lx) — the guest will most likely use the "
+                         "buffer it never received\n",
+                         (unsigned long)av_count, (unsigned long)run.syscall_nr,
+                         (unsigned long)run.eip, (unsigned long)run.esp );
+            }
+            break;
+        case IGX_EVENT_UNIXCALL:
+            run.result = __wine_unix_call( run.unix_handle, run.unix_id, (void *)(ULONG_PTR)run.unix_args );
+            break;
+        case IGX_EVENT_FAULT:
+        {
+            EXCEPTION_RECORD rec;
+            EXCEPTION_POINTERS ptrs;
+            CONTEXT native;
+
+            memset( &rec, 0, sizeof(rec) );
+            rec.ExceptionCode = run.fault_code ? run.fault_code : STATUS_ACCESS_VIOLATION;
+            rec.ExceptionFlags = 0;
+            rec.ExceptionAddress = (void *)(ULONG_PTR)run.eip;
+            rec.NumberParameters = run.fault_nparams;
+            if (run.fault_nparams >= 1) rec.ExceptionInformation[0] = run.fault_access;
+            if (run.fault_nparams >= 2) rec.ExceptionInformation[1] = run.fault_addr;
+
+            RtlCaptureContext( &native );
+            ptrs.ExceptionRecord = &rec;
+            ptrs.ContextRecord = &native;
+            {
+                static ULONG faults;
+                if (faults < 4)
+                {
+                    faults++;
+                    ERR( "iGameCX guest fault #%lu eip=%#lx code=%#lx addr=%#lx access=%lu esp=%#lx\n",
+                         (unsigned long)faults, (unsigned long)run.eip,
+                         (unsigned long)rec.ExceptionCode, (unsigned long)run.fault_addr,
+                         (unsigned long)run.fault_access, (unsigned long)run.esp );
+                    ERR( "iGameCX guest fault #%lu regs eax=%08lx ecx=%08lx edx=%08lx ebx=%08lx "
+                         "esi=%08lx edi=%08lx ebp=%08lx\n",
+                         (unsigned long)faults, (unsigned long)run.fault_eax,
+                         (unsigned long)run.fault_ecx, (unsigned long)run.fault_edx,
+                         (unsigned long)run.fault_ebx, (unsigned long)run.fault_esi,
+                         (unsigned long)run.fault_edi, (unsigned long)run.fault_ebp );
+                    if (igx_guest_base && run.esp)
+                    {
+                        static const char hex[] = "0123456789abcdef";
+                        const ULONG *stk = (const ULONG *)(ULONG_PTR)(igx_guest_base + run.esp);
+                        char line[256];
+                        unsigned i, n = 0, pos = 0;
+                        for (i = 0; i < 256 && n < 12 && pos + 20 < sizeof(line); i++)
+                        {
+                            int s;
+                            if (stk[i] < 0x10000 || stk[i] >= 0x80000000) continue;
+                            line[pos++] = ' ';
+                            line[pos++] = '+';
+                            line[pos++] = hex[(i * 4 >> 4) & 0xf];
+                            line[pos++] = hex[(i * 4) & 0xf];
+                            line[pos++] = '=';
+                            for (s = 28; s >= 0; s -= 4) line[pos++] = hex[(stk[i] >> s) & 0xf];
+                            n++;
+                        }
+                        line[pos] = 0;
+                        ERR( "iGameCX guest fault #%lu stack scan:%s\n",
+                             (unsigned long)faults, n ? line : " (nothing plausible)" );
+                    }
+                }
+            }
+            if (igx_trace_syscalls)
+                ERR( "iGameCX guest fault eip=%#lx code=%#lx addr=%#lx -> guest dispatcher\n",
+                     (unsigned long)run.eip, (unsigned long)rec.ExceptionCode,
+                     (unsigned long)run.fault_addr );
+            Wow64PassExceptionToGuest( &ptrs );
+            run.event = IGX_EVENT_NONE;
+            break;
+        }
+        case IGX_EVENT_EXIT:
+        default:
+            ERR( "iGameCX: guest thread finished at eip=%#lx (event=%u) — ending this thread\n",
+                 (unsigned long)run.eip, (unsigned)run.event );
+            RtlExitUserThread( 0 );
+        }
+    }
+}
+
+/**********************************************************************
+ *           BTCpuResetToConsistentState  (wow64cpu.@)
+ */
+NTSTATUS WINAPI BTCpuResetToConsistentState( EXCEPTION_POINTERS *ptrs )
+{
+    return STATUS_SUCCESS;
+}
+
+void WINAPI BTCpuFlushInstructionCache2( const void *addr, SIZE_T size )
+{
+    struct igx_wow64_invalidate params;
+
+    params.addr = PtrToUlong( addr );
+    params.size = (ULONG)size;
+    WOW64CPU_CALL( invalidate, &params );
+}
+
+void WINAPI BTCpuNotifyMemoryDirty( void *addr, SIZE_T size )
+{
+    BTCpuFlushInstructionCache2( addr, size );
+}
+
+/**********************************************************************
+ *           BTCpuTurboThunkControl  (wow64cpu.@)
+ */
+NTSTATUS WINAPI BTCpuTurboThunkControl( ULONG enable )
+{
+    if (enable) return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+/**********************************************************************
+ *           BTCpuIsProcessorFeaturePresent  (wow64cpu.@)
+ */
+BOOLEAN WINAPI BTCpuIsProcessorFeaturePresent( UINT feature )
+{
+    switch (feature)
+    {
+    case PF_COMPARE_EXCHANGE_DOUBLE:
+    case PF_MMX_INSTRUCTIONS_AVAILABLE:
+    case PF_XMMI_INSTRUCTIONS_AVAILABLE:
+    case PF_XMMI64_INSTRUCTIONS_AVAILABLE:
+    case PF_SSE3_INSTRUCTIONS_AVAILABLE:
+    case PF_SSSE3_INSTRUCTIONS_AVAILABLE:
+    case PF_COMPARE_EXCHANGE128:
+    case PF_NX_ENABLED:
+    case PF_FASTFAIL_AVAILABLE:
+    case PF_RDTSC_INSTRUCTION_AVAILABLE:
+    case PF_SSE4_1_INSTRUCTIONS_AVAILABLE:
+    case PF_SSE4_2_INSTRUCTIONS_AVAILABLE:
+        return TRUE;
+    case PF_XSAVE_ENABLED:
+    case PF_AVX_INSTRUCTIONS_AVAILABLE:
+    case PF_AVX2_INSTRUCTIONS_AVAILABLE:
+    {
+        static const WCHAR nameW[] = L"IGAMECX_FEX_AVX";
+        WCHAR buf[4];
+        UNICODE_STRING name, val;
+
+        RtlInitUnicodeString( &name, nameW );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &val ) && val.Length >= sizeof(WCHAR) && buf[0] == '0') return FALSE;
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+#else
+#error "wow64cpu: unsupported host architecture"
+#endif

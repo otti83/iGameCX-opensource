@@ -401,6 +401,34 @@ sub get_func_ret($)
     return $ret;
 }
 
+sub wow64_pointer_arg($$$)
+{
+    my ($name, $arg_type, $pname) = @_;
+    my $arg = "params->$pname";
+    my $base = $name;
+
+    return "igamecx_guest_to_host32($arg)" if $arg_type =~ /^(HGLRC|HPBUFFERARB|GLsync)$/;
+    return "ULongToPtr($arg)" if $arg_type !~ /\*/ || $pname eq "userParam" || $arg_type =~ /struct _cl_/;
+
+    $base =~ s/(ARB|EXT|NV|OES|APPLE|ATI|INTEL|SGIS)$//;
+    if ($arg_type =~ /^const (void|GLboolean) ?\*$/ && $base !~ /^glGet/)
+    {
+        return "wow64_buffer_pointer( teb, GL_ARRAY_BUFFER_BINDING, $arg )"
+            if ($base =~ /Pointer$/ && $base ne "glElementPointer") || $base eq "glInterleavedArrays";
+        return "wow64_buffer_pointer( teb, GL_ELEMENT_ARRAY_BUFFER_BINDING, $arg )" if $pname eq "indices" && $base =~ /Draw/;
+        return "wow64_buffer_pointer( teb, GL_DRAW_INDIRECT_BUFFER_BINDING, $arg )" if $pname eq "indirect";
+    }
+    return "wow64_buffer_pointer( teb, GL_PIXEL_UNPACK_BUFFER_BINDING, $arg )"
+        if ($base =~ /^gl(Compressed)?(Multi)?Tex(ture)?(Sub)?Image\dD$/ && $pname =~ /^(pixels|data|bits)$/) ||
+           ($base =~ /^gl(Color(Sub)?Table|ConvolutionFilter\dD|SeparableFilter2D|DrawPixels|Bitmap|PolygonStipple|PixelMap(f|ui|us)v)$/ &&
+            $pname =~ /^(table|data|image|row|column|pixels|bitmap|mask|values)$/);
+    return "wow64_buffer_pointer( teb, GL_PIXEL_PACK_BUFFER_BINDING, $arg )"
+        if ($base =~ /^gl(Read(n)?Pixels|Getn?(Compressed)?(Multi)?Tex(ture)?(Sub)?Image)$/ && $pname =~ /^(pixels|data|img|bits)$/) ||
+           ($base =~ /^glGetn?(ColorTable|ConvolutionFilter|SeparableFilter|Histogram|Minmax|PolygonStipple|PixelMap(f|ui|us)v)$/ &&
+            $pname =~ /^(table|data|image|row|column|values|mask)$/);
+    return "igamecx_guest_to_host32($arg)";
+}
+
 sub generate_unix_thunk($$$$)
 {
     my ($name, $func, $is_wow64, $prefix) = @_;
@@ -467,7 +495,8 @@ sub generate_unix_thunk($$$$)
                     $arg_type =~ s/^const //;
                 }
                 $vars .= "    $arg_type$pname;\n";
-                $input_conv .= "    $pname = copy_wow64_ptr32s( params->$pname, params->$pointer_array_count{$_} );\n";
+                my $kind = $arg_type =~ /(sizei|int)ptr/ ? "WOW64_VALUES" : $pname eq "indices" ? "GL_ELEMENT_ARRAY_BUFFER_BINDING" : "WOW64_POINTERS";
+                $input_conv .= "    $pname = copy_wow64_ptr32s( teb, $kind, params->$pname, params->$pointer_array_count{$_} );\n";
                 $output_conv .= "    free( $pname );\n";
                 $call_args .= " $pname,";
             }
@@ -475,24 +504,25 @@ sub generate_unix_thunk($$$$)
             {
                 $arg_type =~ s/\*$//;
                 $vars .= "    $arg_type$pname\_arg;\n";
-                $output_conv .= "    *(PTR32 *)UlongToPtr(params->$pname) = PtrToUlong( $pname\_arg );\n";
+                $output_conv .= "    *(PTR32 *)igamecx_guest_to_host32(params->$pname) = PtrToUlong( $pname\_arg );\n";
                 $call_args .= " &$pname\_arg,";
             }
             elsif ($arg_type =~ /(sizei|int)ptr/)
             {
-                $call_args .= " (" . $arg_type . ")ULongToPtr(params->$pname),";
+                my $cast = $arg_type =~ /\*/ ? "igamecx_guest_to_host32" : "ULongToPtr";
+                $call_args .= " (" . $arg_type . ")$cast(params->$pname),";
             }
             elsif ($arg_type =~ /GLsync/)
             {
-                $call_args .= " get_unix_sync( ULongToPtr(params->$pname) ),";
+                $call_args .= " get_unix_sync( igamecx_guest_to_host32(params->$pname) ),";
             }
             else
             {
-                $call_args .= " ULongToPtr(params->$pname),";
+                $call_args .= " " . wow64_pointer_arg( $name, $arg_type, $pname ) . ",";
                 $need_manual_thunk = 1 if $arg_type =~ /(\*.*\*|(sizei|int)ptr.*\*)/;
             }
         }
-        $call_args .= " UlongToHandle( params->ret )," if $func_ret =~ /HPBUFFERARB|HGLRC|GLsync/;
+        $call_args .= " igamecx_guest_to_host32(params->ret)," if $func_ret =~ /HPBUFFERARB|HGLRC|GLsync/;
         if (!is_void_func($func))
         {
             my $ret_type = get_arg_type( $func->[0] );
@@ -559,7 +589,7 @@ sub generate_unix_thunk($$$$)
     if ($use_dc || $use_pbuffer || $use_context)
     {
         my $param = "params->" . get_arg_name( ${$func->[1]}[0] );
-        $param = "ULongToPtr($param)" if $is_wow64;
+        $param = ($use_dc ? "ULongToPtr($param)" : "igamecx_guest_to_host32($param)") if $is_wow64;
         if (!$wrapper)
         {
             $ret .= "    const struct opengl_funcs *funcs = ";
@@ -1875,7 +1905,6 @@ print OUT "#define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, para
 print OUT "#endif /* __WINE_OPENGL32_UNIXLIB_H */\n";
 close OUT;
 
-
 #
 # Generate the thunks.h file
 #
@@ -1892,7 +1921,6 @@ foreach (sort keys %ext_functions)
 }
 
 close OUT;
-
 
 #
 # Generate the thunks.c file

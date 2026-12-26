@@ -60,13 +60,21 @@ static const char *trust_status_to_str(DWORD status)
         { CERT_TRUST_IS_PARTIAL_CHAIN, "partial chain" },
     };
     static char buf[1024];
+    DWORD unnamed = status;
     int i, pos = 0;
 
     for (i = 0; i < ARRAY_SIZE(messages); i++)
     {
         if (status & messages[i].flag)
+        {
             pos += sprintf(buf + pos, "\n\t%s", messages[i].text);
+            unnamed &= ~messages[i].flag;
+        }
     }
+
+    if (unnamed || !pos)
+        pos += sprintf(buf + pos, "\n\tunnamed error bits %#lx (full status %#lx)", unnamed, status);
+    buf[pos] = 0;
 
     return buf;
 }

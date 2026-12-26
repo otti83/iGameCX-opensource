@@ -417,6 +417,32 @@ DWORD win32u_wctomb( CPTABLEINFO *info, char *dst, DWORD dstlen, const WCHAR *sr
 DWORD win32u_wctomb_size( CPTABLEINFO *info, const WCHAR *src, DWORD srclen );
 DWORD win32u_mbtowc_size( CPTABLEINFO *info, const char *src, DWORD srclen );
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <malloc/malloc.h>
+static inline malloc_zone_t *igamecx_win32u_zone(void)
+{
+    static malloc_zone_t *zone;
+#ifdef __WINE_IGX_SLOT_HEAP_H
+    if (!zone) zone = igx_slot_zone();
+#endif
+    if (!zone)
+    {
+        malloc_zone_t *z = malloc_create_zone( 0, 0 );
+        if (z) {
+            malloc_set_zone_name( z, "iGameCX-win32u" );
+            zone = z;
+        }
+    }
+    return zone;
+}
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define malloc(sz)         malloc_zone_malloc( igamecx_win32u_zone(), (sz) )
+#define calloc(n, sz)      malloc_zone_calloc( igamecx_win32u_zone(), (n), (sz) )
+#define realloc(p, sz)     malloc_zone_realloc( igamecx_win32u_zone(), (p), (sz) )
+#endif
+
 static inline WCHAR *win32u_wcsdup( const WCHAR *str )
 {
     DWORD size = (lstrlenW( str ) + 1) * sizeof(WCHAR);

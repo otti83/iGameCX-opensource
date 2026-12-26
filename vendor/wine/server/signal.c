@@ -23,6 +23,11 @@
 #include <signal.h>
 #include <stdio.h>
 #include <sys/time.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <sys/ucontext.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <poll.h>
 #ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
@@ -200,9 +205,40 @@ static void do_sigchld( int signum )
 }
 
 /* SIGSEGV handler */
-static void do_sigsegv( int signum )
+static void do_sigsegv( int signum, siginfo_t *si, void *ucp )
 {
-    fprintf( stderr, "wineserver crashed, please enable coredumps (ulimit -c unlimited) and restart.\n");
+    void *pc = NULL;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (ucp) {
+        ucontext_t *uc = (ucontext_t *)ucp;
+        if (uc->uc_mcontext) pc = (void *)(uintptr_t)uc->uc_mcontext->__ss.__pc;
+    }
+#endif
+    fprintf( stderr, "wineserver crashed: signal=%d si_addr=%p si_code=%d pc=%p — enable coredumps (ulimit -c unlimited) and restart.\n",
+             signum, si ? si->si_addr : NULL, si ? si->si_code : 0, pc );
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        Dl_info info;
+        if (pc && dladdr( pc, &info ))
+            fprintf( stderr, "  pc %p = %s + 0x%lx  (%s)\n", pc,
+                     info.dli_sname ? info.dli_sname : "?",
+                     (unsigned long)((char *)pc - (char *)(info.dli_saddr ? info.dli_saddr : info.dli_fbase)),
+                     info.dli_fname ? info.dli_fname : "?" );
+        void *bt[32];
+        int n = backtrace( bt, 32 );
+        for (int i = 0; i < n; i++) {
+            Dl_info bi;
+            if (dladdr( bt[i], &bi ))
+                fprintf( stderr, "  #%d %p %s + 0x%lx (%s)\n", i, bt[i],
+                         bi.dli_sname ? bi.dli_sname : "?",
+                         (unsigned long)((char *)bt[i] - (char *)(bi.dli_saddr ? bi.dli_saddr : bi.dli_fbase)),
+                         bi.dli_fname ? bi.dli_fname : "?" );
+            else
+                fprintf( stderr, "  #%d %p (no symbol)\n", i, bt[i] );
+        }
+    }
+#endif
+    fflush( stderr );
     abort();
 }
 
@@ -284,8 +320,12 @@ void init_signals(void)
     sigaction( SIGTERM, &action, NULL );
     if (core_dump_disabled())
     {
-        action.sa_handler = do_sigsegv;
+        action.sa_sigaction = do_sigsegv;
+        action.sa_flags = SA_SIGINFO;
         sigaction( SIGSEGV, &action, NULL );
+        sigaction( SIGBUS, &action, NULL );
+        sigaction( SIGILL, &action, NULL );
+        action.sa_flags = 0;
     }
     action.sa_handler = SIG_IGN;
     sigaction( SIGXFSZ, &action, NULL );

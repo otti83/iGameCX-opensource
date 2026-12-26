@@ -32,6 +32,11 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
 #ifdef SONAME_LIBGNUTLS
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
@@ -48,6 +53,7 @@
 
 #include "wine/unixlib.h"
 #include "wine/debug.h"
+#include "wine/igamecx_guest_ptr.h"
 
 #if defined(SONAME_LIBGNUTLS)
 
@@ -1471,7 +1477,7 @@ static NTSTATUS process_attach( void *args )
         setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
     }
 
-    libgnutls_handle = dlopen(SONAME_LIBGNUTLS, RTLD_NOW);
+    libgnutls_handle = igx_dlopen(SONAME_LIBGNUTLS, RTLD_NOW);
     if (!libgnutls_handle)
     {
         ERR_(winediag)("Failed to load libgnutls, secure connections will not be available.\n");
@@ -1665,12 +1671,12 @@ static NTSTATUS wow64_schan_allocate_certificate_credentials( void *args )
     } const *params32 = args;
     struct allocate_certificate_credentials_params params =
     {
-        ULongToPtr(params32->c),
+        igamecx_guest_to_host32( params32->c ),
         params32->cert_encoding,
         params32->cert_size,
-        ULongToPtr(params32->cert_blob),
+        igamecx_guest_to_host32( params32->cert_blob ),
         params32->key_size,
-        ULongToPtr(params32->key_blob),
+        igamecx_guest_to_host32( params32->key_blob ),
     };
     return schan_allocate_certificate_credentials(&params);
 }
@@ -1684,8 +1690,8 @@ static NTSTATUS wow64_schan_create_session( void *args )
     } const *params32 = args;
     struct create_session_params params =
     {
-        ULongToPtr(params32->cred),
-        ULongToPtr(params32->session),
+        igamecx_guest_to_host32( params32->cred ),
+        igamecx_guest_to_host32( params32->session ),
     };
     return schan_create_session(&params);
 }
@@ -1698,7 +1704,7 @@ static NTSTATUS wow64_schan_free_certificate_credentials( void *args )
     } const *params32 = args;
     struct free_certificate_credentials_params params =
     {
-        ULongToPtr(params32->c),
+        igamecx_guest_to_host32( params32->c ),
     };
     return schan_free_certificate_credentials(&params);
 }
@@ -1713,7 +1719,7 @@ static NTSTATUS wow64_schan_get_application_protocol( void *args )
     struct get_application_protocol_params params =
     {
         params32->session,
-        ULongToPtr(params32->protocol),
+        igamecx_guest_to_host32( params32->protocol ),
     };
     return schan_get_application_protocol(&params);
 }
@@ -1728,7 +1734,7 @@ static NTSTATUS wow64_schan_get_connection_info( void *args )
     struct get_connection_info_params params =
     {
         params32->session,
-        ULongToPtr(params32->info),
+        igamecx_guest_to_host32( params32->info ),
     };
     return schan_get_connection_info(&params);
 }
@@ -1743,7 +1749,7 @@ static NTSTATUS wow64_schan_get_cipher_info( void *args )
     struct get_cipher_info_params params =
     {
         params32->session,
-        ULongToPtr(params32->info),
+        igamecx_guest_to_host32( params32->info ),
     };
     return schan_get_cipher_info(&params);
 }
@@ -1760,9 +1766,9 @@ static NTSTATUS wow64_schan_get_session_peer_certificate( void *args )
     struct get_session_peer_certificate_params params =
     {
         params32->session,
-        ULongToPtr(params32->buffer),
-        ULongToPtr(params32->bufsize),
-        ULongToPtr(params32->retcount),
+        igamecx_guest_to_host32( params32->buffer ),
+        igamecx_guest_to_host32( params32->bufsize ),
+        igamecx_guest_to_host32( params32->retcount ),
     };
     return schan_get_session_peer_certificate(&params);
 }
@@ -1778,8 +1784,8 @@ static NTSTATUS wow64_schan_get_unique_channel_binding( void *args )
     struct get_unique_channel_binding_params params =
     {
         params32->session,
-        ULongToPtr(params32->buffer),
-        ULongToPtr(params32->bufsize),
+        igamecx_guest_to_host32( params32->buffer ),
+        igamecx_guest_to_host32( params32->bufsize ),
     };
     return schan_get_unique_channel_binding(&params);
 }
@@ -1792,10 +1798,10 @@ static void secbufferdesc_32to64(const SecBufferDesc32 *desc32, SecBufferDesc *d
     desc->cBuffers = desc32->cBuffers;
     for (i = 0; i < desc->cBuffers; ++i)
     {
-        SecBuffer32 *buffer32 = ULongToPtr(desc32->pBuffers + i * sizeof(*buffer32));
+        SecBuffer32 *buffer32 = igamecx_guest_to_host32( desc32->pBuffers + i * sizeof(*buffer32) );
         desc->pBuffers[i].cbBuffer = buffer32->cbBuffer;
         desc->pBuffers[i].BufferType = buffer32->BufferType;
-        desc->pBuffers[i].pvBuffer = ULongToPtr(buffer32->pvBuffer);
+        desc->pBuffers[i].pvBuffer = igamecx_guest_to_host32( buffer32->pvBuffer );
     }
 }
 
@@ -1825,22 +1831,22 @@ static NTSTATUS wow64_schan_handshake( void *args )
         params32->input ? &input : NULL,
         params32->input_size,
         params32->output ? &output : NULL,
-        ULongToPtr(params32->input_offset),
-        ULongToPtr(params32->output_buffer_idx),
-        ULongToPtr(params32->output_offset),
+        igamecx_guest_to_host32( params32->input_offset ),
+        igamecx_guest_to_host32( params32->output_buffer_idx ),
+        igamecx_guest_to_host32( params32->output_offset ),
         params32->control_token,
         params32->alert_type,
         params32->alert_number,
     };
     if (params32->input)
     {
-        SecBufferDesc32 *desc32 = ULongToPtr(params32->input);
+        SecBufferDesc32 *desc32 = igamecx_guest_to_host32( params32->input );
         assert(desc32->cBuffers <= ARRAY_SIZE(input_buffers));
         secbufferdesc_32to64(desc32, &input);
     }
     if (params32->output)
     {
-        SecBufferDesc32 *desc32 = ULongToPtr(params32->output);
+        SecBufferDesc32 *desc32 = igamecx_guest_to_host32( params32->output );
         assert(desc32->cBuffers <= ARRAY_SIZE(output_buffers));
         secbufferdesc_32to64(desc32, &output);
     }
@@ -1865,12 +1871,12 @@ static NTSTATUS wow64_schan_recv( void *args )
         params32->session,
         params32->input ? &input : NULL,
         params32->input_size,
-        ULongToPtr(params32->buffer),
-        ULongToPtr(params32->length),
+        igamecx_guest_to_host32( params32->buffer ),
+        igamecx_guest_to_host32( params32->length ),
     };
     if (params32->input)
     {
-        SecBufferDesc32 *desc32 = ULongToPtr(params32->input);
+        SecBufferDesc32 *desc32 = igamecx_guest_to_host32( params32->input );
         assert(desc32->cBuffers <= ARRAY_SIZE(buffers));
         secbufferdesc_32to64(desc32, &input);
     }
@@ -1895,14 +1901,14 @@ static NTSTATUS wow64_schan_send( void *args )
     {
         params32->session,
         params32->output ? &output : NULL,
-        ULongToPtr(params32->buffer),
+        igamecx_guest_to_host32( params32->buffer ),
         params32->length,
-        ULongToPtr(params32->output_buffer_idx),
-        ULongToPtr(params32->output_offset),
+        igamecx_guest_to_host32( params32->output_buffer_idx ),
+        igamecx_guest_to_host32( params32->output_offset ),
     };
     if (params32->output)
     {
-        SecBufferDesc32 *desc32 = ULongToPtr(params32->output);
+        SecBufferDesc32 *desc32 = igamecx_guest_to_host32( params32->output );
         assert(desc32->cBuffers <= ARRAY_SIZE(buffers));
         secbufferdesc_32to64(desc32, &output);
     }
@@ -1920,7 +1926,7 @@ static NTSTATUS wow64_schan_set_application_protocols( void *args )
     struct set_application_protocols_params params =
     {
         params32->session,
-        ULongToPtr(params32->buffer),
+        igamecx_guest_to_host32( params32->buffer ),
         params32->buflen,
     };
     return schan_set_application_protocols(&params);
@@ -1936,7 +1942,7 @@ static NTSTATUS wow64_schan_set_session_target( void *args )
     struct set_session_target_params params =
     {
         params32->session,
-        ULongToPtr(params32->target),
+        igamecx_guest_to_host32( params32->target ),
     };
     return schan_set_session_target(&params);
 }

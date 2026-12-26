@@ -1,13 +1,18 @@
 MODULE    = dxgi.dll
 IMPORTLIB = dxgi
 IMPORTS   = gdi32 dxguid uuid wined3d user32 win32u
+UNIXLIB   = dxgi.so
+UNIX_LIBS = -lobjc
 EXTRAINCL = $(VKD3D_PE_CFLAGS)
 
 VER_PRODUCTVERSION = 6,0,6000,16386
 
 SOURCES = \
 	adapter.c \
+	d3d11on12_swapchain.c \
 	device.c \
+	d12mt_provider.c \
+	d12mt_provider_unix.c \
 	dxgi_main.c \
 	factory.c \
 	output.c \

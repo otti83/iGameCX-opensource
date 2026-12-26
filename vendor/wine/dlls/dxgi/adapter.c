@@ -138,6 +138,22 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_EnumOutputs(IWineDXGIAdapter *ifac
     if (!output)
         return E_INVALIDARG;
 
+    if (adapter->factory->d12mt_native)
+    {
+        if (output_idx)
+        {
+            *output = NULL;
+            return DXGI_ERROR_NOT_FOUND;
+        }
+        if (FAILED(hr = dxgi_output_create(adapter, output_idx, &output_object)))
+        {
+            *output = NULL;
+            return hr;
+        }
+        *output = (IDXGIOutput *)&output_object->IDXGIOutput6_iface;
+        return S_OK;
+    }
+
     output_count = wined3d_adapter_get_output_count(adapter->wined3d_adapter);
     if (output_idx >= output_count)
     {
@@ -158,11 +174,31 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_EnumOutputs(IWineDXGIAdapter *ifac
     return S_OK;
 }
 
+#define DXGI_D12MT_VENDOR_ID_APPLE 0x106b
+
+static volatile UINT64 dxgi_d12mt_reservation[2];
+
 static HRESULT dxgi_adapter_get_desc(struct dxgi_adapter *adapter, DXGI_ADAPTER_DESC3 *desc)
 {
     char description[ARRAY_SIZE(desc->Description)];
     struct wined3d_adapter_identifier adapter_id;
     HRESULT hr;
+
+    if (adapter->factory->d12mt_native)
+    {
+        const struct dxgi_d12mt_snapshot *snapshot = &adapter->factory->d12mt_snapshot;
+
+        memset(desc, 0, sizeof(*desc));
+        if (!MultiByteToWideChar(CP_UTF8, 0, snapshot->name_utf8, -1,
+                desc->Description, ARRAY_SIZE(desc->Description)))
+            return E_FAIL;
+        desc->VendorId = DXGI_D12MT_VENDOR_ID_APPLE;
+        desc->DedicatedVideoMemory = snapshot->unified_memory ? 0 : snapshot->budget_bytes;
+        desc->SharedSystemMemory = snapshot->shared_capacity_bytes;
+        desc->AdapterLuid.LowPart = snapshot->luid_low;
+        desc->AdapterLuid.HighPart = snapshot->luid_high;
+        return S_OK;
+    }
 
     adapter_id.driver_size = 0;
     adapter_id.description = description;
@@ -186,6 +222,16 @@ static HRESULT dxgi_adapter_get_desc(struct dxgi_adapter *adapter, DXGI_ADAPTER_
     desc->DedicatedSystemMemory = 0; /* FIXME */
     desc->SharedSystemMemory = adapter_id.shared_system_memory;
     desc->AdapterLuid = adapter_id.adapter_luid;
+    {
+        static LONG luid_said;
+        if (!InterlockedExchange(&luid_said, 1))
+            FIXME("iGameCX P6-198 ADAPTER LUID: HighPart=%ld LowPart=%lu (as int64 %lld), "
+                  "vendor=%04x device=%04x -- a title that takes a LUID as input needs THIS.\n",
+                  (long)desc->AdapterLuid.HighPart, (unsigned long)desc->AdapterLuid.LowPart,
+                  (long long)(((INT64)desc->AdapterLuid.HighPart << 32)
+                              | (UINT32)desc->AdapterLuid.LowPart),
+                  desc->VendorId, desc->DeviceId);
+    }
     desc->Flags = 0;
     desc->GraphicsPreemptionGranularity = 0; /* FIXME */
     desc->ComputePreemptionGranularity = 0; /* FIXME */
@@ -228,6 +274,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_CheckInterfaceSupport(IWineDXGIAda
         WARN("Returning DXGI_ERROR_UNSUPPORTED for %s.\n", debugstr_guid(guid));
         return DXGI_ERROR_UNSUPPORTED;
     }
+
+    if (adapter->factory->d12mt_native)
+        return DXGI_ERROR_UNSUPPORTED;
 
     adapter_id.driver_size = 0;
     adapter_id.description_size = 0;
@@ -307,6 +356,24 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryVideoMemoryInfo(IWineDXGIAdap
     TRACE("iface %p, node_index %u, segment_group %#x, info %p.\n",
             iface, node_index, segment_group, info);
 
+    if (adapter->factory->d12mt_native)
+    {
+        struct dxgi_d12mt_snapshot snapshot;
+
+        if (!info || node_index || segment_group > DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+            return DXGI_ERROR_INVALID_CALL;
+        if (FAILED(hr = dxgi_d12mt_provider_get_snapshot(&snapshot))) return hr;
+        memset(info, 0, sizeof(*info));
+        if (segment_group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+        {
+            info->Budget = snapshot.budget_bytes;
+            info->CurrentUsage = snapshot.current_usage_bytes;
+            info->AvailableForReservation = 0;
+        }
+        info->CurrentReservation = dxgi_d12mt_reservation[segment_group];
+        return S_OK;
+    }
+
     if (SUCCEEDED(hr = wined3d_adapter_get_video_memory_info(adapter->wined3d_adapter, node_index,
             (enum wined3d_memory_segment_group)segment_group, &wined3d_info)))
     {
@@ -324,6 +391,26 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryVideoMemoryInfo(IWineDXGIAdap
 static HRESULT STDMETHODCALLTYPE dxgi_adapter_SetVideoMemoryReservation(IWineDXGIAdapter *iface,
         UINT node_index, DXGI_MEMORY_SEGMENT_GROUP segment_group, UINT64 reservation)
 {
+    struct dxgi_adapter *adapter = impl_from_IWineDXGIAdapter(iface);
+
+    if (adapter->factory->d12mt_native)
+    {
+        TRACE("iface %p, node_index %u, segment_group %#x, reservation 0x%s.\n",
+                iface, node_index, segment_group, wine_dbgstr_longlong(reservation));
+
+        if (node_index || (segment_group != DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+                && segment_group != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL))
+            return DXGI_ERROR_INVALID_CALL;
+        if (reservation > 0)
+        {
+            WARN("Refusing a reservation of 0x%s, nothing is available for reservation.\n",
+                    wine_dbgstr_longlong(reservation));
+            return DXGI_ERROR_INVALID_CALL;
+        }
+        dxgi_d12mt_reservation[segment_group] = reservation;
+        return S_OK;
+    }
+
     FIXME("iface %p, node_index %u, segment_group %#x, reservation 0x%s stub!\n",
             iface, node_index, segment_group, wine_dbgstr_longlong(reservation));
 
@@ -340,6 +427,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_RegisterVideoMemoryBudgetChangeNot
     if (!event || !cookie)
         return DXGI_ERROR_INVALID_CALL;
 
+    if (adapter->factory->d12mt_native)
+        return DXGI_ERROR_UNSUPPORTED;
+
     return wined3d_adapter_register_budget_change_notification(adapter->wined3d_adapter, event, cookie);
 }
 
@@ -347,6 +437,9 @@ static void STDMETHODCALLTYPE dxgi_adapter_UnregisterVideoMemoryBudgetChangeNoti
         IWineDXGIAdapter *iface, DWORD cookie)
 {
     TRACE("iface %p, cookie %#lx.\n", iface, cookie);
+
+    if (impl_from_IWineDXGIAdapter(iface)->factory->d12mt_native)
+        return;
 
     wined3d_adapter_unregister_budget_change_notification(cookie);
 }
@@ -371,6 +464,15 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_get_adapter_info(IWineDXGIAdapter 
     HRESULT hr;
 
     TRACE("iface %p, info %p.\n", iface, info);
+
+    if (adapter->factory->d12mt_native)
+    {
+        memset(info, 0, sizeof(*info));
+        info->luid.LowPart = adapter->factory->d12mt_snapshot.luid_low;
+        info->luid.HighPart = adapter->factory->d12mt_snapshot.luid_high;
+        info->vendor_id = DXGI_D12MT_VENDOR_ID_APPLE;
+        return S_OK;
+    }
 
     memset(&adapter_id, 0, sizeof(adapter_id));
     if (SUCCEEDED(hr = wined3d_adapter_get_identifier(adapter->wined3d_adapter, 0, &adapter_id)))
@@ -438,7 +540,7 @@ static void dxgi_adapter_init(struct dxgi_adapter *adapter, struct dxgi_factory 
 {
     adapter->IWineDXGIAdapter_iface.lpVtbl = &dxgi_adapter_vtbl;
     adapter->refcount = 1;
-    adapter->wined3d_adapter = wined3d_get_adapter(factory->wined3d, ordinal);
+    adapter->wined3d_adapter = factory->d12mt_native ? NULL : wined3d_get_adapter(factory->wined3d, ordinal);
     wined3d_private_store_init(&adapter->private_store);
     adapter->ordinal = ordinal;
     adapter->factory = factory;

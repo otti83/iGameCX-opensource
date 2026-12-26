@@ -1,7 +1,7 @@
 MODULE    = plugplay.exe
 IMPORTS   = advapi32 rpcrt4
 DELAYIMPORTS = user32
-ENABLE_ARCHS = $(HOST_ARCH)
+ENABLE_ARCHS = $(PE_ARCHS)
 
 EXTRADLLFLAGS = -mconsole -municode
 

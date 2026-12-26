@@ -1121,11 +1121,21 @@ SOURCES = \
 	wine/condrv.h \
 	wine/dcetypes.idl \
 	wine/debug.h \
+	wine/igamecx_child_frame.h \
+	wine/igx_fw.h \
+	wine/igx_presentation.h \
+	wine/igx_slot_env.h \
+	wine/igx_slot_heap.h \
+	wine/igamecx_exception_copy.h \
+	wine/igamecx_guest_ptr.h \
+	wine/igamecx_role_census.h \
+	wine/igamecx_shared_map.h \
 	wine/dplaysp.h \
 	wine/epm.idl \
 	wine/exception.h \
 	wine/fil_data.idl \
 	wine/gdi_driver.h \
+	wine/igamecx_wait_snapshot.h \
 	wine/glu.h \
 	wine/hid.h \
 	wine/http.h \

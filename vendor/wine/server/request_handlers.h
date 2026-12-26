@@ -314,6 +314,15 @@ DECL_HANDLER(d3dkmt_mutex_release);
 DECL_HANDLER(d3dkmt_sync_wait);
 DECL_HANDLER(d3dkmt_sync_signal);
 DECL_HANDLER(alpc_create_port);
+DECL_HANDLER(igamecx_shared_device_register);
+DECL_HANDLER(igamecx_shared_device_unregister);
+DECL_HANDLER(igamecx_shared_surface_prepare);
+DECL_HANDLER(igamecx_shared_surface_commit);
+DECL_HANDLER(igamecx_shared_surface_abort);
+DECL_HANDLER(igamecx_shared_keyed_wait);
+DECL_HANDLER(igamecx_shared_keyed_release_begin);
+DECL_HANDLER(igamecx_shared_keyed_release_commit);
+DECL_HANDLER(igamecx_shared_keyed_release_abort);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -625,6 +634,15 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_d3dkmt_sync_wait,
     (req_handler)req_d3dkmt_sync_signal,
     (req_handler)req_alpc_create_port,
+    (req_handler)req_igamecx_shared_device_register,
+    (req_handler)req_igamecx_shared_device_unregister,
+    (req_handler)req_igamecx_shared_surface_prepare,
+    (req_handler)req_igamecx_shared_surface_commit,
+    (req_handler)req_igamecx_shared_surface_abort,
+    (req_handler)req_igamecx_shared_keyed_wait,
+    (req_handler)req_igamecx_shared_keyed_release_begin,
+    (req_handler)req_igamecx_shared_keyed_release_commit,
+    (req_handler)req_igamecx_shared_keyed_release_abort,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2386,3 +2404,47 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
 C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
 C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
 C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_device_register_request) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_device_register_reply, device_id) == 8 );
+C_ASSERT( sizeof(struct igamecx_shared_device_register_reply) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_device_unregister_request, device_id) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_device_unregister_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, token) == 12 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, width) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, height) == 20 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, format) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, misc_flags) == 28 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_request, device_id) == 32 );
+C_ASSERT( sizeof(struct igamecx_shared_surface_prepare_request) == 40 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, token) == 8 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, lease) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, width) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, height) == 28 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, format) == 32 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, misc_flags) == 36 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, broker_id) == 40 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_prepare_reply, generation) == 48 );
+C_ASSERT( sizeof(struct igamecx_shared_surface_prepare_reply) == 56 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_commit_request, lease) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_surface_commit_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_commit_reply, handle) == 8 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_commit_reply, token) == 12 );
+C_ASSERT( sizeof(struct igamecx_shared_surface_commit_reply) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_surface_abort_request, lease) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_surface_abort_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_wait_request, view) == 12 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_wait_request, key) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_wait_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_wait_reply, wait_handle) == 8 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_wait_reply) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_begin_request, view) == 12 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_begin_request, key) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_release_begin_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_begin_reply, nonce) == 8 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_release_begin_reply) == 16 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_commit_request, view) == 12 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_commit_request, nonce) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_release_commit_request) == 24 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_abort_request, view) == 12 );
+C_ASSERT( offsetof(struct igamecx_shared_keyed_release_abort_request, nonce) == 16 );
+C_ASSERT( sizeof(struct igamecx_shared_keyed_release_abort_request) == 24 );

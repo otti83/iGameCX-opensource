@@ -1724,4 +1724,9 @@
 # or 'wine_' (for user-visible functions) to avoid namespace conflicts.
 
 @ cdecl wine_ntoskrnl_main_loop(long)
+@ cdecl wine_igamecx_nsi_main_loop(long)
 @ cdecl wine_enumerate_root_devices(wstr)
+@ cdecl wine_igamecx_load_driver_no_scm(ptr)
+@ extern wine_igamecx_loop_ready
+@ extern wine_igamecx_nsi_loop_ready
+@ cdecl wine_igamecx_module_trace(ptr ptr)

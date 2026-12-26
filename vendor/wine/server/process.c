@@ -57,12 +57,75 @@
 #include "ddk/wdm.h"
 
 #include "file.h"
+#include "igx_exitdbg.h"
 #include "handle.h"
 #include "process.h"
 #include "thread.h"
 #include "request.h"
+#include "shared_surface.h"
 #include "user.h"
+#include <dlfcn.h>
+#include "wine/igx_presentation.h"
 #include "security.h"
+
+int igamecx_p6206_suspend_trace_enabled( void )
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *value = getenv( "IGAMECX_P6206_SUSPEND_TRACE" );
+        enabled = value && value[0] == '1' && !value[1];
+    }
+    return enabled;
+}
+
+int igamecx_p6206_is_javaw( const struct process *process )
+{
+    static const WCHAR target[] = {'j','a','v','a','w','.','e','x','e'};
+    const WCHAR *image, *base;
+    data_size_t count, i;
+
+    if (!process || !(image = process->image)) return 0;
+    count = process->imagelen / sizeof(WCHAR);
+    base = image;
+    for (i = 0; i < count; i++) if (image[i] == '\\' || image[i] == '/') base = image + i + 1;
+    if ((size_t)(image + count - base) != ARRAY_SIZE(target)) return 0;
+    for (i = 0; i < ARRAY_SIZE(target); i++) if (base[i] != target[i]) return 0;
+    return 1;
+}
+
+void igamecx_p6206_suspend_log( const char *format, ... )
+{
+    static unsigned int records;
+    unsigned int saved_error;
+    int saved_errno;
+    char buffer[1024];
+    int len;
+    va_list args;
+
+    if (!igamecx_p6206_suspend_trace_enabled()) return;
+    saved_error = get_error();
+    saved_errno = errno;
+    if (records < 63)
+    {
+        len = snprintf( buffer, sizeof(buffer), "[iGameCX P6-206 suspend] " );
+        va_start( args, format );
+        len += vsnprintf( buffer + len, sizeof(buffer) - len, format, args );
+        va_end( args );
+        if (len >= sizeof(buffer) - 1) len = sizeof(buffer) - 2;
+        buffer[len++] = '\n';
+        write( STDERR_FILENO, buffer, len );
+        records++;
+    }
+    else if (records == 63)
+    {
+        static const char cap[] = "[iGameCX P6-206 suspend] CAP records=64 attribution=limited\n";
+        write( STDERR_FILENO, cap, sizeof(cap) - 1 );
+        records++;
+    }
+    set_error( saved_error );
+    errno = saved_errno;
+}
 
 /* process object */
 
@@ -567,6 +630,7 @@ static void process_sigkill( void *private )
     process->sigkill_delay *= 2;
     if (process->sigkill_delay >= TICKS_PER_SEC / 2)
         signal = SIGKILL;
+    igx_srv_dbg( "process_sigkill: delay=%ld signal=%ld", (long)process->sigkill_delay, (long)signal );
 
     if (!kill( process->unix_pid, signal ) && !signal)
         process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
@@ -581,8 +645,9 @@ static void process_sigkill( void *private )
 /* start the sigkill timer for a process upon exit */
 static void start_sigkill_timer( struct process *process )
 {
+    igx_srv_dbg( "start_sigkill_timer: pid=%ld unix_pid=%ld", (long)process->id, (long)process->unix_pid );
     grab_object( process );
-    if (process->unix_pid != -1)
+    if (process->unix_pid != -1 && !process->igx_inproc_child && !process->igx_shares_host)
         process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
     else
         process_died( process );
@@ -613,6 +678,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->machine         = native_machine;
     process->page_size       = get_page_size();
     process->unix_pid        = -1;
+    process->igx_inproc_child = 0;
+    process->igx_shares_host = 0;
     process->exit_code       = STILL_ACTIVE;
     process->running_threads = 0;
     process->user_threads    = 0;
@@ -865,6 +932,11 @@ struct process *get_process_from_id( process_id_t id )
     return NULL;
 }
 
+process_id_t get_process_object_id( const struct object *obj )
+{
+    return obj && obj->ops == &process_ops ? ((const struct process *)obj)->id : 0;
+}
+
 /* get a process from a handle (and increment the refcount) */
 struct process *get_process_from_handle( obj_handle_t handle, unsigned int access )
 {
@@ -926,6 +998,15 @@ void kill_console_processes( struct thread *renderer, int exit_code )
 static void process_killed( struct process *process )
 {
     assert( list_empty( &process->thread_list ));
+    shared_surface_process_exit( process );
+    if (igx_present_service()) igx_present_service()->retire_client( -1, process->id );
+    if (process->igx_inproc_child)
+    {
+        static void (*ended)( unsigned int, int );
+        static int resolved;
+        if (!resolved) { ended = (void (*)( unsigned int, int ))dlsym( RTLD_DEFAULT, "igx_host_slot_process_ended" ); resolved = 1; }
+        if (ended) ended( process->id, process->exit_code );
+    }
     process->end_time = current_time;
     close_process_desktop( process );
     process->winstation = 0;
@@ -993,6 +1074,8 @@ void remove_process_thread( struct process *process, struct thread *thread )
 /* suspend all the threads of a process */
 void suspend_process( struct process *process )
 {
+    int before = process->suspend;
+
     if (!process->suspend++)
     {
         struct list *ptr, *next;
@@ -1003,11 +1086,16 @@ void suspend_process( struct process *process )
             if (!thread->bypass_proc_suspend && !thread->suspend) stop_thread( thread );
         }
     }
+    if (igamecx_p6206_is_javaw( process ))
+        igamecx_p6206_suspend_log( "PROCESS path=internal-debugger op=suspend actor=unknown target_p=%04x process=%d->%d",
+                                   get_process_id( process ), before, process->suspend );
 }
 
 /* resume all the threads of a process */
 void resume_process( struct process *process )
 {
+    int before = process->suspend;
+
     assert (process->suspend > 0);
     if (!--process->suspend)
     {
@@ -1019,6 +1107,9 @@ void resume_process( struct process *process )
             if (!thread->bypass_proc_suspend && !thread->suspend) wake_thread( thread );
         }
     }
+    if (igamecx_p6206_is_javaw( process ))
+        igamecx_p6206_suspend_log( "PROCESS path=internal-debugger op=resume actor=unknown target_p=%04x process=%d->%d wake_requested=%d",
+                                   get_process_id( process ), before, process->suspend, before == 1 );
 }
 
 /* kill a process on the spot */
@@ -1444,6 +1535,10 @@ DECL_HANDLER(init_process_done)
         process->idle_event = create_event( NULL, empty_str, 0, 1, 0, NULL );
     if (process->debug_obj) set_process_debug_flag( process, 1 );
     reply->suspend = (current->suspend || process->suspend);
+    if (igamecx_p6206_is_javaw( process ))
+        igamecx_p6206_suspend_log( "INIT path=public-request requester=self target_p=%04x target_t=%04x thread=%d process=%d bypass=%d reply_suspend=%d status=%08x",
+                                   get_process_id( process ), current->id, current->suspend,
+                                   process->suspend, current->bypass_proc_suspend, reply->suspend, get_error() );
 }
 
 /* open a handle to a process */
@@ -1475,6 +1570,9 @@ DECL_HANDLER(terminate_process)
         if (process->is_terminating) exit_code = 0; /* use stored exit code */
     }
 
+#ifdef __APPLE__
+    if (igamecx_in_process_server && req->handle && current->process == process) flush_registry();
+#endif
     terminate_process( process, current, exit_code );
     reply->self = (current->process == process);
     if (reply->self) reply->exit_code = current->exit_code;
@@ -1959,6 +2057,8 @@ DECL_HANDLER(suspend_process)
     if ((process = get_process_from_handle( req->handle, PROCESS_SUSPEND_RESUME )))
     {
         struct list *ptr, *next;
+        int exact = igamecx_p6206_is_javaw( process );
+        process_id_t pid = get_process_id( process );
 
         LIST_FOR_EACH_SAFE( ptr, next, &process->thread_list )
         {
@@ -1966,8 +2066,16 @@ DECL_HANDLER(suspend_process)
             if (!thread->bypass_proc_suspend) suspend_thread( thread );
         }
 
+        if (exact)
+            igamecx_p6206_suspend_log( "PROCESS path=public-request op=suspend requester_p=%04x requester_t=%04x target_p=%04x status=%08x process_count=%d",
+                                       get_process_id( current->process ), current->id, pid,
+                                       get_error(), process->suspend );
+
         release_object( process );
     }
+    else if (igamecx_p6206_suspend_trace_enabled())
+        igamecx_p6206_suspend_log( "PROCESS path=public-request op=suspend target=unattributed handle=%04x status=%08x",
+                                   req->handle, get_error() );
 }
 
 /* Resume a process */
@@ -1978,6 +2086,8 @@ DECL_HANDLER(resume_process)
     if ((process = get_process_from_handle( req->handle, PROCESS_SUSPEND_RESUME )))
     {
         struct list *ptr, *next;
+        int exact = igamecx_p6206_is_javaw( process );
+        process_id_t pid = get_process_id( process );
 
         LIST_FOR_EACH_SAFE( ptr, next, &process->thread_list )
         {
@@ -1985,8 +2095,16 @@ DECL_HANDLER(resume_process)
             if (!thread->bypass_proc_suspend) resume_thread( thread );
         }
 
+        if (exact)
+            igamecx_p6206_suspend_log( "PROCESS path=public-request op=resume requester_p=%04x requester_t=%04x target_p=%04x status=%08x process_count=%d",
+                                       get_process_id( current->process ), current->id, pid,
+                                       get_error(), process->suspend );
+
         release_object( process );
     }
+    else if (igamecx_p6206_suspend_trace_enabled())
+        igamecx_p6206_suspend_log( "PROCESS path=public-request op=resume target=unattributed handle=%04x status=%08x",
+                                   req->handle, get_error() );
 }
 
 /* Get a list of processes and threads currently running */

@@ -39,6 +39,7 @@
 #endif
 #include "wine/wined3d.h"
 #include "wine/winedxgi.h"
+#include "d12mt_provider.h"
 
 enum dxgi_frame_latency
 {
@@ -117,6 +118,8 @@ struct dxgi_factory
     LONG refcount;
     struct wined3d_private_store private_store;
     struct wined3d *wined3d;
+    BOOL d12mt_native;
+    struct dxgi_d12mt_snapshot d12mt_snapshot;
     BOOL extended;
     HWND device_window;
 };
@@ -150,6 +153,8 @@ struct dxgi_output
     struct wined3d_output *wined3d_output;
     struct wined3d_private_store private_store;
     struct dxgi_adapter *adapter;
+    BOOL d12mt_native;
+    UINT output_idx;
 };
 
 HRESULT dxgi_output_create(struct dxgi_adapter *adapter, unsigned int output_idx,
@@ -194,6 +199,10 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
 HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
         IDXGISwapChain1 **swapchain);
+
+extern const GUID IID_D12MT_FEQueueAccess;
+HRESULT d3d11on12_swapchain_create(IUnknown *fe_device, IDXGISwapChain1 *inner,
+        DXGI_SWAP_EFFECT swap_effect, IDXGISwapChain1 **swapchain);
 
 BOOL dxgi_validate_swapchain_desc(const DXGI_SWAP_CHAIN_DESC1 *desc);
 BOOL dxgi_validate_swapchain_fullscreen_desc(const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *desc);

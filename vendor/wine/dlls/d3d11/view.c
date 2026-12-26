@@ -18,6 +18,7 @@
  */
 
 #include "d3d11_private.h"
+#include "fe11_viewdesc.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
@@ -32,52 +33,61 @@ static HRESULT get_resource_properties(ID3D11Resource *resource, D3D11_RESOURCE_
 
         case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
         {
-            const struct d3d_texture1d *texture;
+            D3D11_TEXTURE1D_DESC texture_desc;
+            ID3D11Texture1D *texture;
 
-            if (!(texture = unsafe_impl_from_ID3D11Texture1D((ID3D11Texture1D *)resource)))
+            if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture1D, (void **)&texture)))
             {
-                ERR("Cannot get implementation from ID3D11Texture1D.\n");
-                return E_FAIL;
+                ERR("Resource of type TEXTURE1D doesn't implement ID3D11Texture1D.\n");
+                return E_INVALIDARG;
             }
+            ID3D11Texture1D_GetDesc(texture, &texture_desc);
+            ID3D11Texture1D_Release(texture);
 
-            *format = texture->desc.Format;
+            *format = texture_desc.Format;
             if (miplevel_count)
-                *miplevel_count = texture->desc.MipLevels;
-            *layer_count = texture->desc.ArraySize;
+                *miplevel_count = texture_desc.MipLevels;
+            *layer_count = texture_desc.ArraySize;
             break;
         }
 
         case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
         {
-            const struct d3d_texture2d *texture;
+            D3D11_TEXTURE2D_DESC texture_desc;
+            ID3D11Texture2D *texture;
 
-            if (!(texture = unsafe_impl_from_ID3D11Texture2D((ID3D11Texture2D *)resource)))
+            if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture)))
             {
-                ERR("Cannot get implementation from ID3D11Texture2D.\n");
-                return E_FAIL;
+                ERR("Resource of type TEXTURE2D doesn't implement ID3D11Texture2D.\n");
+                return E_INVALIDARG;
             }
+            ID3D11Texture2D_GetDesc(texture, &texture_desc);
+            ID3D11Texture2D_Release(texture);
 
-            *format = texture->desc.Format;
+            *format = texture_desc.Format;
             if (miplevel_count)
-                *miplevel_count = texture->desc.MipLevels;
-            *layer_count = texture->desc.ArraySize;
+                *miplevel_count = texture_desc.MipLevels;
+            *layer_count = texture_desc.ArraySize;
             break;
         }
 
         case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
         {
-            const struct d3d_texture3d *texture;
+            D3D11_TEXTURE3D_DESC texture_desc;
+            ID3D11Texture3D *texture;
 
-            if (!(texture = unsafe_impl_from_ID3D11Texture3D((ID3D11Texture3D *)resource)))
+            if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture3D, (void **)&texture)))
             {
-                ERR("Cannot get implementation from ID3D11Texture3D.\n");
-                return E_FAIL;
+                ERR("Resource of type TEXTURE3D doesn't implement ID3D11Texture3D.\n");
+                return E_INVALIDARG;
             }
+            ID3D11Texture3D_GetDesc(texture, &texture_desc);
+            ID3D11Texture3D_Release(texture);
 
-            *format = texture->desc.Format;
+            *format = texture_desc.Format;
             if (miplevel_count)
-                *miplevel_count = texture->desc.MipLevels;
-            *layer_count = texture->desc.Depth;
+                *miplevel_count = texture_desc.MipLevels;
+            *layer_count = texture_desc.Depth;
             break;
         }
 
@@ -910,6 +920,42 @@ static HRESULT normalize_uav_desc(D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11
     }
 
     return S_OK;
+}
+
+HRESULT d3d11_resolve_rtv_desc(D3D11_RENDER_TARGET_VIEW_DESC *out,
+        const D3D11_RENDER_TARGET_VIEW_DESC *desc, ID3D11Resource *resource)
+{
+    if (!desc)
+        return set_rtv_desc_from_resource(out, resource);
+    *out = *desc;
+    return normalize_rtv_desc(out, resource);
+}
+
+HRESULT d3d11_resolve_srv_desc(D3D11_SHADER_RESOURCE_VIEW_DESC *out,
+        const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11Resource *resource)
+{
+    if (!desc)
+        return set_srv_desc_from_resource(out, resource);
+    *out = *desc;
+    return normalize_srv_desc(out, resource);
+}
+
+HRESULT d3d11_resolve_dsv_desc(D3D11_DEPTH_STENCIL_VIEW_DESC *out,
+        const D3D11_DEPTH_STENCIL_VIEW_DESC *desc, ID3D11Resource *resource)
+{
+    if (!desc)
+        return set_dsv_desc_from_resource(out, resource);
+    *out = *desc;
+    return normalize_dsv_desc(out, resource);
+}
+
+HRESULT d3d11_resolve_uav_desc(D3D11_UNORDERED_ACCESS_VIEW_DESC *out,
+        const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc, ID3D11Resource *resource)
+{
+    if (!desc)
+        return set_uav_desc_from_resource(out, resource);
+    *out = *desc;
+    return normalize_uav_desc(out, resource);
 }
 
 /* ID3D11DepthStencilView methods */

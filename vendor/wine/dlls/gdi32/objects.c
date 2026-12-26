@@ -67,6 +67,13 @@ static CRITICAL_SECTION obj_map_cs = { &obj_map_debug, -1, 0, 0, 0, 0 };
 
 static GDI_SHARED_MEMORY *get_gdi_shared(void)
 {
+#if defined(__APPLE__) && !defined(_WIN64)
+    {
+        PEB *peb32 = NtCurrentTeb()->Peb;
+        if (peb32 && peb32->GdiSharedHandleTable)
+            return (GDI_SHARED_MEMORY *)peb32->GdiSharedHandleTable;
+    }
+#endif
 #ifndef _WIN64
     if (NtCurrentTeb()->GdiBatchCount)
     {

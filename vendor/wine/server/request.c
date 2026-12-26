@@ -55,6 +55,7 @@
 #include "winternl.h"
 
 #include "file.h"
+#include "igx_exitdbg.h"
 #include "process.h"
 #include "thread.h"
 #include "security.h"
@@ -268,6 +269,21 @@ static void send_reply( union generic_reply *reply )
 }
 
 /* call a request handler */
+static int igamecx_srv_trace_on(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv( "IGAMECX_SERVER_TRACE" ) ? 1 : 0;
+    return v;
+}
+#define IGAMECX_SRV_LOG(...) do { if (igamecx_srv_trace_on()) fprintf( stderr, __VA_ARGS__ ); } while (0)
+
+static int igamecx_p6119_req_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_P6_119_REQ_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+
 static void call_req_handler( struct thread *thread )
 {
     union generic_reply reply;
@@ -278,12 +294,28 @@ static void call_req_handler( struct thread *thread )
     clear_error();
     memset( &reply, 0, sizeof(reply) );
 
+    if (igamecx_p6119_req_trace())
+        fprintf( stderr, "[iGameCX P6-119 req] t%04x p%04x req=%d\n", thread->id,
+                 thread->process ? get_process_id( thread->process ) : 0, (int)req );
+
     if (debug_level) trace_request();
+
+    if (req == REQ_create_device)
+        IGAMECX_SRV_LOG( "[server-dispatch] call_req_handler: req=create_device(%d) reached, "
+                         "request_size=%u\n", (int)req, thread->req.request_header.request_size );
 
     if (req < REQ_NB_REQUESTS)
         req_handlers[req]( &current->req, &reply );
     else
+    {
+        IGAMECX_SRV_LOG( "[server-dispatch] call_req_handler: req=%d >= REQ_NB_REQUESTS "
+                         "-> STATUS_NOT_IMPLEMENTED\n", (int)req );
         set_error( STATUS_NOT_IMPLEMENTED );
+    }
+
+    if (req == REQ_create_device)
+        IGAMECX_SRV_LOG( "[server-dispatch] call_req_handler: create_device handler returned, "
+                         "current->error=%x\n", current ? current->error : 0xffffffffu );
 
     if (current)
     {
@@ -312,6 +344,9 @@ void read_request( struct thread *thread )
     {
         if ((ret = read( get_unix_fd( thread->request_fd ), &thread->req,
                          sizeof(thread->req) )) != sizeof(thread->req)) goto error;
+        if (thread->req.request_header.req == REQ_create_device)
+            IGAMECX_SRV_LOG( "[server-readreq] create_device fixed header received, "
+                             "request_size=%u\n", thread->req.request_header.request_size );
         if (!(thread->req_toread = thread->req.request_header.request_size))
         {
             /* no data, handle request at once */
@@ -336,6 +371,8 @@ void read_request( struct thread *thread )
         if (ret <= 0) break;
         if (!(thread->req_toread -= ret))
         {
+            if (thread->req.request_header.req == REQ_create_device)
+                IGAMECX_SRV_LOG( "[server-readreq] create_device vararg data complete, dispatching\n" );
             call_req_handler( thread );
             free( thread->req_data );
             thread->req_data = NULL;
@@ -344,6 +381,9 @@ void read_request( struct thread *thread )
     }
 
 error:
+    if (thread->req.request_header.req == REQ_create_device)
+        IGAMECX_SRV_LOG( "[server-readreq] create_device error path: ret=%d errno=%d req_toread=%u\n",
+                         ret, errno, thread->req_toread );
     if (!ret)  /* closed pipe */
         kill_thread( thread, 0 );
     else if (ret > 0)
@@ -624,8 +664,15 @@ static char *create_server_dir( int force )
     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
         fatal_error( "out of memory\n" );
 #else
-    if (asprintf( &base_dir, "/tmp/.wine-%u", getuid() ) == -1)
-        fatal_error( "out of memory\n" );
+    {
+        const char *rt = getenv( "IGAMECX_WINE_RUNTIME_DIR" );
+        int rc;
+        if (rt && rt[0] == '/')
+            rc = asprintf( &base_dir, "%s/.wine-%u", rt, getuid() );
+        else
+            rc = asprintf( &base_dir, "/tmp/.wine-%u", getuid() );
+        if (rc == -1) fatal_error( "out of memory\n" );
+    }
 #endif
     create_dir( base_dir, &st2 );
 
@@ -886,6 +933,7 @@ void open_master_socket(void)
 static void close_socket_timeout( void *arg )
 {
     master_timeout = NULL;
+    igx_srv_dbg( "close_socket_timeout: flush_registry + exit(0) %ld %ld", 0, 0 );
     flush_registry();
     if (debug_level) fprintf( stderr, "wineserver: exiting (pid=%ld)\n", (long) getpid() );
 

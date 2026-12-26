@@ -1,0 +1,6 @@
+MODULE  = igxcodefetchtest.dll
+UNIXLIB = igxcodefetchtest.so
+
+SOURCES = \
+	main.c \
+	unixlib.c

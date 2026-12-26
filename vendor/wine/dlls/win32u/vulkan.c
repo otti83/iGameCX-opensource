@@ -622,6 +622,24 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     ALL_VK_INSTANCE_FUNCS
 #undef USE_VK_FUNC
 
+#define KHR_FALLBACK( name )                                                                         \
+    if (!instance->obj.p_##name)                                                                      \
+    {                                                                                                \
+        instance->obj.p_##name = (void *)p_vkGetInstanceProcAddr( instance->obj.host.instance, #name "KHR" ); \
+        if (instance->obj.p_##name)                                                                   \
+            ERR( "iGameCX P6-148: host proc %s NULL; recovered via %sKHR\n", #name, #name );          \
+        else                                                                                          \
+            ERR( "iGameCX P6-148: host proc %s and %sKHR both NULL\n", #name, #name );                \
+    }
+    KHR_FALLBACK( vkGetPhysicalDeviceFeatures2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceProperties2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceFormatProperties2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceImageFormatProperties2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceQueueFamilyProperties2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceMemoryProperties2 )
+    KHR_FALLBACK( vkGetPhysicalDeviceSparseImageFormatProperties2 )
+#undef KHR_FALLBACK
+
     /* Cache physical devices for vkEnumeratePhysicalDevices within the instance as each vkPhysicalDevice is a dispatchable
      * object, which means we need to wrap the host physical devices and present those to the application.
      */
@@ -3175,7 +3193,12 @@ static void vulkan_init_once(void)
 
 #ifdef SONAME_LIBVULKAN
     vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
-    if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
+    if (!vulkan_handle)
+    {
+        const char *err = dlerror();
+        ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
+        if (err) fprintf( stderr, "[vulkan_init_once] dlerror: %s\n", err );
+    }
 #else
     ERR( "Wine was built without Vulkan support.\n" );
 #endif

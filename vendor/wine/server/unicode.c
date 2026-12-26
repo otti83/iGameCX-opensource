@@ -338,7 +338,11 @@ struct fd *load_intl_file(void)
     int unix_fd;
     mode_t mode = 0600;
 
-    nls_dirs[0] = get_nls_dir();
+    {
+        const char *env_nls = getenv( "WINE_NLS_DIR" );
+        if (env_nls && env_nls[0]) nls_dirs[0] = strdup( env_nls );
+        else nls_dirs[0] = get_nls_dir();
+    }
     for (i = 0; i < ARRAY_SIZE( nls_dirs ); i++)
     {
         if (!nls_dirs[i]) continue;

@@ -23,7 +23,13 @@
 #endif
 
 #include "config.h"
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <stdarg.h>
+#include <errno.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 
@@ -1062,11 +1068,26 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
     TRACE( "%p %d %p %d %p %d %p %d %p\n", key_data, key_size, rw_data, rw_size,
            dynamic_data, dynamic_size, static_data, static_size, count );
 
-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+    static int gaa_diag = -1;
+    if (gaa_diag < 0) { const char *e = getenv( "IGAMECX_GAA_DIAG" ); gaa_diag = (e && *e == '1'); }
+
+    if (getifaddrs( &addrs ))
+    {
+        if (gaa_diag) fprintf( stderr, "[iGameCX GAA] getifaddrs() FAILED (family=%d errno=%d)\n", family, errno );
+        return STATUS_NO_MORE_ENTRIES;
+    }
 
     for (entry = addrs; entry; entry = entry->ifa_next)
     {
         if (!entry->ifa_addr || entry->ifa_addr->sa_family != family) continue;
+
+        if (gaa_diag && family == AF_INET)
+        {
+            struct sockaddr_in *sin = (struct sockaddr_in *)entry->ifa_addr;
+            unsigned char *b = (unsigned char *)&sin->sin_addr;
+            fprintf( stderr, "[iGameCX GAA] unicast AF_INET: if=%s ip=%u.%u.%u.%u\n",
+                     entry->ifa_name ? entry->ifa_name : "?", b[0], b[1], b[2], b[3] );
+        }
 
         if (num < *count)
         {
@@ -1078,6 +1099,9 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
         }
         num++;
     }
+
+    if (gaa_diag && family == AF_INET)
+        fprintf( stderr, "[iGameCX GAA] ipv4_unicast_enumerate_all: total_AF_INET=%u\n", num );
 
     freeifaddrs( addrs );
 
@@ -1318,7 +1342,7 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
         }
         fclose( fp );
     }
-#elif defined(HAVE_SYS_SYSCTL_H)
+#elif defined(HAVE_SYS_SYSCTL_H) && !TARGET_OS_IPHONE
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO }, sinarp_len;
         size_t needed;
@@ -1583,7 +1607,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
         }
         fclose( fp );
     }
-#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
+#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP) && !TARGET_OS_IPHONE
     {
         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
         size_t needed;
@@ -1696,6 +1720,42 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             num++;
         }
         free( buf );
+    }
+#elif defined(TARGET_OS_IPHONE)
+    {
+        struct ifaddrs *addrs, *ifentry;
+
+        if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+        for (ifentry = addrs; ifentry; ifentry = ifentry->ifa_next)
+        {
+            struct sockaddr_in *sin, *snm;
+            struct in_addr mask;
+
+            if (!ifentry->ifa_addr || ifentry->ifa_addr->sa_family != AF_INET) continue;
+            if (!convert_unix_name_to_luid( ifentry->ifa_name, &entry.luid )) continue;
+            if (!convert_luid_to_index( &entry.luid, &entry.if_index )) continue;
+
+            sin = (struct sockaddr_in *)ifentry->ifa_addr;
+            snm = (struct sockaddr_in *)ifentry->ifa_netmask;
+            mask.s_addr = snm ? snm->sin_addr.s_addr : htonl( 0xffffffff );
+            entry.prefix.s_addr = sin->sin_addr.s_addr & mask.s_addr;
+            entry.next_hop.s_addr = 0;
+            entry.metric = 1;
+            entry.prefix_len = mask_v4_to_prefix( &mask );
+            entry.protocol = MIB_IPPROTO_LOCAL;
+            entry.loopback = (ifentry->ifa_flags & IFF_LOOPBACK) ? 1 : 0;
+
+            if (num < *count)
+            {
+                ipv4_forward_fill_entry( &entry, key_data, rw_data, dynamic_data, static_data );
+                key_data = (BYTE *)key_data + key_size;
+                rw_data = (BYTE *)rw_data + rw_size;
+                dynamic_data = (BYTE *)dynamic_data + dynamic_size;
+                static_data = (BYTE *)static_data + static_size;
+            }
+            num++;
+        }
+        freeifaddrs( addrs );
     }
 #else
     FIXME( "not implemented\n" );

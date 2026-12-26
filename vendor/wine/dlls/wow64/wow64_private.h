@@ -72,6 +72,14 @@ static inline const WCHAR *get_machine_wow64_dir( USHORT machine )
     }
 }
 
+extern ULONG64 igamecx_guest_base;
+extern BOOL igamecx_trace_syscalls;
+
+static inline void *guest_to_host( ULONG addr )
+{
+    return addr ? (void *)(ULONG_PTR)(igamecx_guest_base + addr) : NULL;
+}
+
 static inline TEB32 *NtCurrentTeb32(void)
 {
     return (TEB32 *)((char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset);
@@ -79,7 +87,7 @@ static inline TEB32 *NtCurrentTeb32(void)
 
 static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
 static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
-static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+static inline void *get_ptr( UINT **args ) { return guest_to_host( *(*args)++ ); }
 
 static inline ULONG64 get_ulong64( UINT **args )
 {
@@ -99,7 +107,7 @@ static inline ULONG_PTR get_zero_bits( ULONG_PTR zero_bits )
 static inline void **addr_32to64( void **addr, ULONG *addr32 )
 {
     if (!addr32) return NULL;
-    *addr = ULongToPtr( *addr32 );
+    *addr = guest_to_host( *addr32 );
     return addr;
 }
 
@@ -117,7 +125,7 @@ static inline void *apc_32to64( ULONG func )
 
 static inline void *apc_param_32to64( ULONG func, ULONG context )
 {
-    if (!func) return ULongToPtr( context );
+    if (!func) return guest_to_host( context );
     return (void *)(ULONG_PTR)(((ULONG64)func << 32) | context);
 }
 
@@ -133,7 +141,7 @@ static inline UNICODE_STRING *unicode_str_32to64( UNICODE_STRING *str, const UNI
     if (!str32) return NULL;
     str->Length = str32->Length;
     str->MaximumLength = str32->MaximumLength;
-    str->Buffer = ULongToPtr( str32->Buffer );
+    str->Buffer = guest_to_host( str32->Buffer );
     return str;
 }
 
@@ -163,10 +171,10 @@ static inline SECURITY_DESCRIPTOR *secdesc_32to64( SECURITY_DESCRIPTOR *out, con
     }
     else
     {
-        out->Owner = ULongToPtr( sd->Owner );
-        out->Group = ULongToPtr( sd->Group );
-        out->Sacl = (sd->Control & SE_SACL_PRESENT) ? ULongToPtr( sd->Sacl ) : NULL;
-        out->Dacl = (sd->Control & SE_DACL_PRESENT) ? ULongToPtr( sd->Dacl ) : NULL;
+        out->Owner = guest_to_host( sd->Owner );
+        out->Group = guest_to_host( sd->Group );
+        out->Sacl = (sd->Control & SE_SACL_PRESENT) ? guest_to_host( sd->Sacl ) : NULL;
+        out->Dacl = (sd->Control & SE_DACL_PRESENT) ? guest_to_host( sd->Dacl ) : NULL;
     }
     return out;
 }
@@ -180,9 +188,9 @@ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, cons
     out->attr.Length = sizeof(out->attr);
     out->attr.RootDirectory = LongToHandle( in->RootDirectory );
     out->attr.Attributes = in->Attributes;
-    out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( in->ObjectName ));
-    out->attr.SecurityQualityOfService = ULongToPtr( in->SecurityQualityOfService );
-    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( in->SecurityDescriptor ));
+    out->attr.ObjectName = unicode_str_32to64( &out->str, guest_to_host( in->ObjectName ));
+    out->attr.SecurityQualityOfService = guest_to_host( in->SecurityQualityOfService );
+    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, guest_to_host( in->SecurityDescriptor ));
     return &out->attr;
 }
 
@@ -491,7 +499,7 @@ static inline ALPC_MESSAGE_ATTRIBUTES32 *alpc_port_message_attributes_64to32( AL
 static inline TOKEN_USER *token_user_32to64( TOKEN_USER *out, const TOKEN_USER32 *in )
 {
     if (!in) return NULL;
-    out->User.Sid = ULongToPtr( in->User.Sid );
+    out->User.Sid = guest_to_host( in->User.Sid );
     out->User.Attributes = in->User.Attributes;
     return out;
 }
@@ -499,21 +507,21 @@ static inline TOKEN_USER *token_user_32to64( TOKEN_USER *out, const TOKEN_USER32
 static inline TOKEN_OWNER *token_owner_32to64( TOKEN_OWNER *out, const TOKEN_OWNER32 *in )
 {
     if (!in) return NULL;
-    out->Owner = ULongToPtr( in->Owner );
+    out->Owner = guest_to_host( in->Owner );
     return out;
 }
 
 static inline TOKEN_PRIMARY_GROUP *token_primary_group_32to64( TOKEN_PRIMARY_GROUP *out, const TOKEN_PRIMARY_GROUP32 *in )
 {
     if (!in) return NULL;
-    out->PrimaryGroup = ULongToPtr( in->PrimaryGroup );
+    out->PrimaryGroup = guest_to_host( in->PrimaryGroup );
     return out;
 }
 
 static inline TOKEN_DEFAULT_DACL *token_default_dacl_32to64( TOKEN_DEFAULT_DACL *out, const TOKEN_DEFAULT_DACL32 *in )
 {
     if (!in) return NULL;
-    out->DefaultDacl = ULongToPtr( in->DefaultDacl );
+    out->DefaultDacl = guest_to_host( in->DefaultDacl );
     return out;
 }
 
@@ -522,9 +530,27 @@ static inline void put_handle( ULONG *handle32, HANDLE handle )
     *handle32 = HandleToULong( handle );
 }
 
-static inline void put_addr( ULONG *addr32, void *addr )
+static inline BOOL igamecx_in_guest_window( const void *ptr )
 {
-    if (addr32) *addr32 = PtrToUlong( addr );
+    ULONG64 off;
+    if (!igamecx_guest_base) return TRUE;
+    if (!ptr) return TRUE;
+    off = (ULONG64)(ULONG_PTR)ptr - igamecx_guest_base;
+    return off < 0x100000000ull;
+}
+
+extern ULONG igamecx_host_to_guest32( void *addr, const char *site );
+
+static inline ULONG host_to_guest32( const void *ptr )
+{
+    return igamecx_guest_base ? (ULONG)((ULONG_PTR)ptr - igamecx_guest_base) : PtrToUlong( ptr );
+}
+
+#define put_addr( addr32, addr ) put_addr_at( (addr32), (addr), __func__ )
+
+static inline void put_addr_at( ULONG *addr32, void *addr, const char *site )
+{
+    if (addr32) *addr32 = igamecx_host_to_guest32( addr, site );
 }
 
 static inline void put_size( ULONG *size32, SIZE_T size )

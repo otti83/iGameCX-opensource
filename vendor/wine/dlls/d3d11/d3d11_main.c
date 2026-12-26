@@ -23,6 +23,8 @@
 #define D3D11_INIT_GUID
 #include "d3d11_private.h"
 
+#include "fe11_proxy.h"
+
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
 static const char *debug_d3d_driver_type(D3D_DRIVER_TYPE driver_type)
@@ -170,6 +172,17 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
         *obtained_feature_level = 0;
     if (immediate_context)
         *immediate_context = NULL;
+
+    {
+        HRESULT thin_hr;
+        if (igamecx_d11thin_try_create_device(adapter, driver_type, flags, feature_levels, levels,
+                device_out, obtained_feature_level, immediate_context, &thin_hr))
+        {
+            TRACE("igx-d3d11-create thin hr=%08x fl=%08x\n", (unsigned int)thin_hr,
+                    obtained_feature_level ? (unsigned int)*obtained_feature_level : 0);
+            return thin_hr;
+        }
+    }
 
     if (adapter)
     {

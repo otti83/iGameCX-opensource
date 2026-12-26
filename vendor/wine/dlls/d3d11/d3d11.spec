@@ -43,3 +43,5 @@
 @ stub D3DKMTWaitForVerticalBlankEvent
 @ stub OpenAdapter10
 @ stub OpenAdapter10_2
+@ stdcall igamecx_d11_shared_surface_transfer_probe(ptr int64 int64 long long long ptr)
+@ stdcall igamecx_d11_shared_surface_texture_probe(ptr long long long ptr ptr)

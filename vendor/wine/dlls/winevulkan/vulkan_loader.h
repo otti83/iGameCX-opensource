@@ -35,6 +35,10 @@
 
 #include "loader_thunks.h"
 
+#ifdef WINE_UNIX_LIB
+#include "wine/igamecx_guest_ptr.h"
+#endif
+
 /* Magic value defined by Vulkan ICD / Loader spec */
 #define VULKAN_ICD_MAGIC_VALUE 0x01CDC0DE
 
@@ -46,7 +50,11 @@ struct vk_command_pool
 
 static inline struct vk_command_pool *command_pool_from_handle(VkCommandPool handle)
 {
+#ifdef WINE_UNIX_LIB
+    return igamecx_winevulkan_client_handle_to_host((UINT64)handle);
+#else
     return (struct vk_command_pool *)(uintptr_t)handle;
+#endif
 }
 
 struct VkCommandBuffer_T

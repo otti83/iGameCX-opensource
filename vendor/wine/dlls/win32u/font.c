@@ -30,6 +30,9 @@
 #include <string.h>
 #include <assert.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "ntstatus.h"
 #include "winerror.h"
@@ -43,6 +46,8 @@
 #include "wine/unixlib.h"
 #include "wine/rbtree.h"
 #include "wine/debug.h"
+#include "wine/igamecx_guest_ptr.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
 
@@ -462,6 +467,49 @@ static const struct nls_update_font_list
 
 static pthread_mutex_t font_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static inline BOOL igamecx_simulator_named_mutex_workaround(void)
+{
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    static int hold = -1;
+    if (hold == -1) { const char *e = getenv( "IGAMECX_FONT_MUTEX_HOLD" ); hold = (e && *e && *e != '0') ? 1 : 0; }
+    return !hold;
+#else
+    return FALSE;
+#endif
+}
+
+static volatile unsigned igx_font_owner;
+static int igx_font_trace_mode(void)
+{
+    static int t = -1;
+    if (t < 0) { const char *e = getenv( "IGAMECX_FONTLOCK_TRACE" ); t = (e && *e == '1'); }
+    return t;
+}
+static inline unsigned igx_cur_tid(void)
+{
+    return (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+}
+static inline void igx_font_lock(void)
+{
+    if (igx_font_trace_mode())
+    {
+        if (pthread_mutex_trylock( &font_lock ) != 0)
+        {
+            unsigned o = igx_font_owner;
+            fprintf( stderr, "[iGameCX FONTLOCK] t%04x waiting owner=t%04x\n", igx_cur_tid(), o );
+            pthread_mutex_lock( &font_lock );
+            fprintf( stderr, "[iGameCX FONTLOCK] t%04x acquired (prev owner=t%04x)\n", igx_cur_tid(), o );
+        }
+    }
+    else pthread_mutex_lock( &font_lock );
+    igx_font_owner = igx_cur_tid();
+}
+static inline void igx_font_unlock(void)
+{
+    igx_font_owner = 0;
+    pthread_mutex_unlock( &font_lock );
+}
+
 #ifdef WORDS_BIGENDIAN
 #define GET_BE_WORD(x) (x)
 #define GET_BE_DWORD(x) (x)
@@ -475,6 +523,7 @@ static void get_fonts_data_dir_path( const WCHAR *file, WCHAR *path )
     const WCHAR *dir = ntdll_get_build_dir();
 
     if (!dir) dir = ntdll_get_data_dir();
+    if (!dir) { path[0] = 0; return; }
     wcscpy( path, dir );
     asciiz_to_unicode( path + wcslen(path), "\\fonts\\" );
     if (file) lstrcatW( path, file );
@@ -1076,7 +1125,7 @@ static int remove_font( const WCHAR *file, DWORD flags )
     struct gdi_font_face *face, *face_next;
     int count = 0;
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, family_next, &family_name_tree, struct gdi_font_family, name_entry )
     {
         family->refcount++;
@@ -1093,7 +1142,7 @@ static int remove_font( const WCHAR *file, DWORD flags )
 	}
         release_family( family );
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return count;
 }
 
@@ -1618,7 +1667,28 @@ static const struct font_links_defaults_list
     }
 };
 
+#define IGX_SYSTEM_LINK_REVISION 2
+
+#ifdef __APPLE__
+# define IGX_APPLE_LINKS_JP \
+    "HiraginoSans.ttc,Hiragino Sans\0" \
+    "HiraginoMinchoProN.ttc,Hiragino Mincho ProN\0"
+# define IGX_APPLE_LINKS_SC \
+    "PingFang.ttc,PingFang SC\0" \
+    "HiraginoSansGB.ttc,Hiragino Sans GB\0"
+# define IGX_APPLE_LINKS_TC \
+    "PingFang.ttc,PingFang TC\0"
+# define IGX_APPLE_LINKS_KR \
+    "AppleSDGothicNeo.ttc,Apple SD Gothic Neo\0"
+#else
+# define IGX_APPLE_LINKS_JP
+# define IGX_APPLE_LINKS_SC
+# define IGX_APPLE_LINKS_TC
+# define IGX_APPLE_LINKS_KR
+#endif
+
 static const char system_link_tahoma_sc[] =
+    IGX_APPLE_LINKS_SC
     "SIMSUN.TTC,SimSun\0"
     "MINGLIU.TTC,PMingLiu\0"
     "MSGOTHIC.TTC,MS UI Gothic\0"
@@ -1630,6 +1700,7 @@ static const char system_link_tahoma_sc[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_tahoma_tc[] =
+    IGX_APPLE_LINKS_TC
     "MINGLIU.TTC,PMingLiu\0"
     "SIMSUN.TTC,SimSun\0"
     "MSGOTHIC.TTC,MS UI Gothic\0"
@@ -1641,6 +1712,7 @@ static const char system_link_tahoma_tc[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_tahoma_jp[] =
+    IGX_APPLE_LINKS_JP
     "MSGOTHIC.TTC,MS UI Gothic\0"
     "MINGLIU.TTC,PMingLiU\0"
     "SIMSUN.TTC,SimSun\0"
@@ -1652,6 +1724,7 @@ static const char system_link_tahoma_jp[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_tahoma_kr[] =
+    IGX_APPLE_LINKS_KR
     "GULIM.TTC,Gulim\0"
     "MSGOTHIC.TTC,MS UI Gothic\0"
     "MINGLIU.TTC,PMingLiU\0"
@@ -1663,6 +1736,10 @@ static const char system_link_tahoma_kr[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_tahoma_non_cjk[] =
+    IGX_APPLE_LINKS_JP
+    IGX_APPLE_LINKS_SC
+    IGX_APPLE_LINKS_TC
+    IGX_APPLE_LINKS_KR
     "MSGOTHIC.TTC,MS UI Gothic\0"
     "MINGLIU.TTC,PMingLiU\0"
     "SIMSUN.TTC,SimSun\0"
@@ -1674,6 +1751,7 @@ static const char system_link_tahoma_non_cjk[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_ms_gothic[] =
+    IGX_APPLE_LINKS_JP
     "MINGLIU.TTC,MingLiU\0"
     "SIMSUN.TTC,SimSun\0"
     "GULIM.TTC,GulimChe\0"
@@ -1684,6 +1762,7 @@ static const char system_link_ms_gothic[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_ms_p_gothic[] =
+    IGX_APPLE_LINKS_JP
     "MINGLIU.TTC,PMingLiU\0"
     "SIMSUN.TTC,SimSun\0"
     "GULIM.TTC,Gulim\0"
@@ -1694,6 +1773,7 @@ static const char system_link_ms_p_gothic[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_ms_ui_gothic[] =
+    IGX_APPLE_LINKS_JP
     "MICROSS.TTF,Microsoft Sans Serif\0"
     "MINGLIU.TTC,PMingLiU\0"
     "SIMSUN.TTC,SimSun\0"
@@ -1821,6 +1901,7 @@ static const char system_link_ming_li_u_hkscs_ext_b[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_yu_gothic_ui[] =
+    IGX_APPLE_LINKS_JP
     "SEGOEUI.TTF,Segoe UI\0"
     "MSJH.TTC,Microsoft JhengHei\0"
     "MSYH.TTC,Microsoft YaHei\0"
@@ -1856,6 +1937,7 @@ static const char system_link_yu_gothic_ui_semibold[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_meiryo[] =
+    IGX_APPLE_LINKS_JP
     "SEGOEUI.TTF,Segoe UI\0"
     "YUGOTHM.TTC,Yu Gothic UI\0"
     "MSGOTHIC.TTC,MS UI Gothic\0"
@@ -1874,6 +1956,7 @@ static const char system_link_meiryo_bold[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_meiryo_ui[] =
+    IGX_APPLE_LINKS_JP
     "SEGOEUI.TTF,Segoe UI\0"
     "YUGOTHM.TTC,Yu Gothic UI\0"
     "MSGOTHIC.TTC,MS UI Gothic\0"
@@ -1892,6 +1975,7 @@ static const char system_link_meiryo_ui_bold[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_ms_mincho[] =
+    IGX_APPLE_LINKS_JP
     "MINGLIU.TTC,MingLiU\0"
     "SIMSUN.TTC,SimSun\0"
     "BATANG.TTC,Batang\0"
@@ -1902,6 +1986,7 @@ static const char system_link_ms_mincho[] =
     "SEGUISYM.TTF,Segoe UI Symbol\0";
 
 static const char system_link_ms_p_mincho[] =
+    IGX_APPLE_LINKS_JP
     "MINGLIU.TTC,PMingLiU\0"
     "SIMSUN.TTC,SimSun\0"
     "BATANG.TTC,Batang\0"
@@ -2885,7 +2970,7 @@ static void release_gdi_font( struct gdi_font *font )
     TRACE( "font %p\n", font );
 
     /* add it to the unused list */
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if (!--font->refcount)
     {
         list_add_head( &unused_gdi_font_list, &font->unused_entry );
@@ -2899,7 +2984,7 @@ static void release_gdi_font( struct gdi_font *font )
         }
         else unused_font_count++;
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
 }
 
 static void add_font_list(HKEY hkey, const struct nls_update_font_list *fl, int dpi)
@@ -3022,13 +3107,39 @@ static void update_font_system_link_info(void)
             }
             set_multi_value_key(hkey, link_reg->font_name, link, len);
         }
+        {
+            static const WCHAR revW[] =
+                { 'i','G','a','m','e','C','X','L','i','n','k','R','e','v',0 };
+            DWORD rev = IGX_SYSTEM_LINK_REVISION;
+            set_reg_value( hkey, revW, REG_DWORD, &rev, sizeof(rev) );
+        }
         NtClose( hkey );
     }
+}
+
+static BOOL system_link_revision_current(void)
+{
+    char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buffer;
+    static const WCHAR revW[] =
+        { 'i','G','a','m','e','C','X','L','i','n','k','R','e','v',0 };
+    BOOL current = FALSE;
+    HKEY hkey;
+
+    if ((hkey = reg_open_key( NULL, system_link_keyW, sizeof(system_link_keyW) )))
+    {
+        if (query_reg_value( hkey, revW, info, sizeof(buffer) ) && info->Type == REG_DWORD)
+            current = (*(const DWORD *)info->Data == IGX_SYSTEM_LINK_REVISION);
+        NtClose( hkey );
+    }
+    return current;
 }
 
 static void update_codepage( UINT screen_dpi )
 {
     USHORT utf8_hdr[2] = { 0, CP_UTF8 };
+    USHORT *ansi_data = RtlGetCurrentPeb()->AnsiCodePageData;
+    USHORT *oem_data = RtlGetCurrentPeb()->OemCodePageData;
     char value_buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[40 * sizeof(WCHAR)])];
     KEY_VALUE_PARTIAL_INFORMATION *info = (void *)value_buffer;
     char cpbuf[40];
@@ -3045,13 +3156,21 @@ static void update_codepage( UINT screen_dpi )
     if (size == sizeof(DWORD) && info->Type == REG_DWORD)
         font_dpi = *(DWORD *)info->Data;
 
+    if (igamecx_guest_base32())
+    {
+        if ((ULONG_PTR)ansi_data <= ~(ULONG)0)
+            ansi_data = igamecx_guest_to_host32( (ULONG)(ULONG_PTR)ansi_data );
+        if ((ULONG_PTR)oem_data <= ~(ULONG)0)
+            oem_data = igamecx_guest_to_host32( (ULONG)(ULONG_PTR)oem_data );
+    }
+
     RtlInitCodePageTable( utf8_hdr, &utf8_cp );
-    if (RtlGetCurrentPeb()->AnsiCodePageData)
-        RtlInitCodePageTable( RtlGetCurrentPeb()->AnsiCodePageData, &ansi_cp );
+    if (ansi_data)
+        RtlInitCodePageTable( ansi_data, &ansi_cp );
     else
         ansi_cp = utf8_cp;
-    if (RtlGetCurrentPeb()->OemCodePageData)
-        RtlInitCodePageTable( RtlGetCurrentPeb()->OemCodePageData, &oem_cp );
+    if (oem_data)
+        RtlInitCodePageTable( oem_data, &oem_cp );
     else
         oem_cp = utf8_cp;
     snprintf( cpbuf, sizeof(cpbuf), "%u,%u", ansi_cp.CodePage, oem_cp.CodePage );
@@ -3145,7 +3264,7 @@ static void update_codepage( UINT screen_dpi )
 
     /* update locale dependent font association info and font system link info in registry.
        update only when codepages changed, not logpixels. */
-    if (!cp_match)
+    if (!cp_match || !system_link_revision_current())
     {
         update_font_association_info();
         update_font_system_link_info();
@@ -3431,9 +3550,9 @@ static BOOL enum_face_charsets( const struct gdi_font_family *family, struct gdi
                elf.elfLogFont.lfCharSet, type, debugstr_w(elf.elfScript),
                elf.elfLogFont.lfItalic, elf.elfLogFont.lfWeight, ntm.ntmTm.ntmFlags );
         /* release section before callback (FIXME) */
-        pthread_mutex_unlock( &font_lock );
+        igx_font_unlock();
         if (!proc( &elf.elfLogFont, (TEXTMETRICW *)&ntm, type, lparam )) return FALSE;
-        pthread_mutex_lock( &font_lock );
+        igx_font_lock();
     }
     return TRUE;
 }
@@ -3452,7 +3571,7 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
 
     count = create_enum_charset_list( charset, enum_charsets );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
 
     if (lf && lf->lfFaceName[0])
     {
@@ -3488,7 +3607,7 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
                 return FALSE; /* enum_face_charsets() unlocked font_lock */
 	}
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -3836,13 +3955,13 @@ static BOOL font_GetCharABCWidths( PHYSDEV dev, UINT first, UINT count, WCHAR *c
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : first + i;
         get_glyph_outline( physdev->font, c, GGO_METRICS, NULL, &buffer[i], 0, NULL, NULL );
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -3863,11 +3982,11 @@ static BOOL font_GetCharABCWidthsI( PHYSDEV dev, UINT first, UINT count, WORD *g
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     for (c = 0; c < count; c++, buffer++)
         get_glyph_outline( physdev->font, gi ? gi[c] : first + c, GGO_METRICS | GGO_GLYPH_INDEX,
                            NULL, buffer, 0, NULL, NULL );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -3889,7 +4008,7 @@ static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR 
 
     TRACE( "%p, %d, %d, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : i + first;
@@ -3898,7 +4017,7 @@ static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR 
         else
             buffer[i] = abc.abcA + abc.abcB + abc.abcC;
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -4023,7 +4142,7 @@ static DWORD font_GetGlyphIndices( PHYSDEV dev, const WCHAR *str, INT count, WOR
         got_default = TRUE;
     }
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
 
     for (i = 0; i < count; i++)
     {
@@ -4052,7 +4171,7 @@ static DWORD font_GetGlyphIndices( PHYSDEV dev, const WCHAR *str, INT count, WOR
         else gi[i] = get_GSUB_vert_glyph( physdev->font, glyph );
     }
 
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return count;
 }
 
@@ -4071,9 +4190,9 @@ static DWORD font_GetGlyphOutline( PHYSDEV dev, UINT glyph, UINT format,
         dev = GET_NEXT_PHYSDEV( dev, pGetGlyphOutline );
         return dev->funcs->pGetGlyphOutline( dev, glyph, format, gm, buflen, buf, mat );
     }
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     ret = get_glyph_outline( physdev->font, glyph, format, gm, NULL, buflen, buf, mat );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return ret;
 }
 
@@ -4091,11 +4210,11 @@ static DWORD font_GetKerningPairs( PHYSDEV dev, DWORD count, KERNINGPAIR *pairs 
         return dev->funcs->pGetKerningPairs( dev, count, pairs );
     }
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if (physdev->font->kern_count == -1)
         physdev->font->kern_count = font_funcs->get_kerning_pairs( physdev->font,
                                                                    &physdev->font->kern_pairs );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
 
     if (count && pairs)
     {
@@ -4188,7 +4307,7 @@ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRI
 
     if (!physdev->font->scalable) return 0;
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if (font_funcs->set_outline_text_metrics( physdev->font ))
     {
 	ret = physdev->font->otm.otmSize;
@@ -4210,7 +4329,7 @@ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRI
             scale_outline_font_metrics( physdev->font, metrics );
         }
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return ret;
 }
 
@@ -4249,14 +4368,14 @@ static BOOL font_GetTextExtentExPoint( PHYSDEV dev, const WCHAR *str, INT count,
 
     TRACE( "%p, %s, %d\n", physdev->font, debugstr_wn(str, count), count );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     for (i = pos = 0; i < count; i++)
     {
         get_glyph_outline( physdev->font, str[i], GGO_METRICS, NULL, &abc, 0, NULL, NULL );
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -4278,7 +4397,7 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
 
     TRACE( "%p, %p, %d\n", physdev->font, indices, count );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     for (i = pos = 0; i < count; i++)
     {
         get_glyph_outline( physdev->font, indices[i], GGO_METRICS | GGO_GLYPH_INDEX,
@@ -4286,7 +4405,7 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return TRUE;
 }
 
@@ -4375,7 +4494,7 @@ static BOOL font_GetTextMetrics( PHYSDEV dev, TEXTMETRICW *metrics )
         return dev->funcs->pGetTextMetrics( dev, metrics );
     }
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if (font_funcs->set_outline_text_metrics( physdev->font ) ||
         font_funcs->set_bitmap_text_metrics( physdev->font ))
     {
@@ -4383,7 +4502,7 @@ static BOOL font_GetTextMetrics( PHYSDEV dev, TEXTMETRICW *metrics )
         scale_font_metrics( physdev->font, metrics );
         ret = TRUE;
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return ret;
 }
 
@@ -4581,7 +4700,7 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
         }
         TRACE( "DC transform %f %f %f %f\n", dcmat.eM11, dcmat.eM12, dcmat.eM21, dcmat.eM22 );
 
-        pthread_mutex_lock( &font_lock );
+        igx_font_lock();
 
         font = select_font( &lf, dcmat, can_use_bitmap );
 
@@ -4598,7 +4717,7 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
             *aa_flags = font_funcs->get_aa_flags( font, *aa_flags, antialias_fakes );
         }
         TRACE( "%p %s %d aa %x\n", hfont, debugstr_w(lf.lfFaceName), lf.lfHeight, *aa_flags );
-        pthread_mutex_unlock( &font_lock );
+        igx_font_unlock();
     }
     physdev->font = font;
     if (prev) release_gdi_font( prev );
@@ -6265,7 +6384,7 @@ ULONG WINAPI NtGdiMakeFontDir( DWORD embed, BYTE *buffer, UINT size, const WCHAR
     if (path[len / sizeof(WCHAR) - 1]) return 0;
     if (wcslen( path ) != len / sizeof(WCHAR) - 1) return 0;
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if (!(font = alloc_gdi_font( path, NULL, 0 ))) goto done;
     font->lf.lfHeight = 100;
     if (!font_funcs->load_font( font )) goto done;
@@ -6299,12 +6418,12 @@ ULONG WINAPI NtGdiMakeFontDir( DWORD embed, BYTE *buffer, UINT size, const WCHAR
 
     memcpy( buffer, &fontdir, sizeof(fontdir) );
     free_gdi_font( font );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return fontdir.dfFace + pos;
 
 done:
     if (font) free_gdi_font( font );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return 0;
 }
 
@@ -6398,16 +6517,16 @@ static int add_system_font_resource( const WCHAR *file, DWORD flags )
 
     /* try in %WINDIR%/fonts, needed for Fotobuch Designer */
     get_fonts_win_dir_path( file, path );
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     ret = font_funcs->add_font( path, flags );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     /* try in datadir/fonts (or builddir/fonts), needed for Magic the Gathering Online */
     if (!ret)
     {
         get_fonts_data_dir_path( file, path );
-        pthread_mutex_lock( &font_lock );
+        igx_font_lock();
         ret = font_funcs->add_font( path, flags );
-        pthread_mutex_unlock( &font_lock );
+        igx_font_unlock();
     }
     return ret;
 }
@@ -6435,9 +6554,9 @@ static int add_font_resource( LPCWSTR file, DWORD flags )
         DWORD addfont_flags = ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE;
 
         if (!(flags & FR_PRIVATE)) addfont_flags |= ADDFONT_ADD_TO_CACHE;
-        pthread_mutex_lock( &font_lock );
+        igx_font_lock();
         ret = font_funcs->add_font( file, addfont_flags );
-        pthread_mutex_unlock( &font_lock );
+        igx_font_unlock();
     }
     else if (!wcschr( file, '\\' ))
         ret = add_system_font_resource( file, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
@@ -6731,7 +6850,8 @@ UINT font_init(void)
     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
     UNICODE_STRING name;
     HANDLE mutex;
-    DWORD disposition;
+    DWORD disposition = REG_OPENED_EXISTING_KEY;
+    BOOL created_new;
     UINT dpi = 0;
 
     static WCHAR wine_font_mutexW[] =
@@ -6764,19 +6884,31 @@ UINT font_init(void)
 
     wine_fonts_cache_key = reg_create_key( wine_fonts_key, cacheW, sizeof(cacheW),
                                            REG_OPTION_VOLATILE, &disposition );
+    created_new = (disposition == REG_CREATED_NEW_KEY);
 
-    if (disposition == REG_CREATED_NEW_KEY)
+    if (igamecx_simulator_named_mutex_workaround())
     {
+        NtReleaseMutant( mutex, NULL );
+
         load_registry_fonts();
-        update_external_font_keys();
+        if (created_new) update_external_font_keys();
+        else load_font_list_from_cache();
     }
-
-    NtReleaseMutant( mutex, NULL );
-
-    if (disposition != REG_CREATED_NEW_KEY)
+    else
     {
-        load_registry_fonts();
-        load_font_list_from_cache();
+        if (created_new)
+        {
+            load_registry_fonts();
+            update_external_font_keys();
+        }
+
+        NtReleaseMutant( mutex, NULL );
+
+        if (!created_new)
+        {
+            load_registry_fonts();
+            load_font_list_from_cache();
+        }
     }
 
     reorder_font_list();
@@ -6817,9 +6949,9 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
     if (!(copy = malloc( size ))) return NULL;
     memcpy( copy, ptr, size );
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     num_fonts = font_funcs->add_mem_font( copy, size, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
 
     if (!num_fonts)
     {
@@ -6957,7 +7089,7 @@ BOOL WINAPI NtGdiGetFontFileData( DWORD instance_id, DWORD file_index, UINT64 *o
     BOOL ret = FALSE;
 
     if (!font_funcs) return FALSE;
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
     if ((font = get_font_from_handle( instance_id )))
     {
         if (font->ttc_item_offset) tag = MS_TTCF_TAG;
@@ -6967,7 +7099,7 @@ BOOL WINAPI NtGdiGetFontFileData( DWORD instance_id, DWORD file_index, UINT64 *o
         else
             RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
     }
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     return ret;
 }
 
@@ -6981,7 +7113,7 @@ BOOL WINAPI NtGdiGetFontFileInfo( DWORD instance_id, DWORD file_index, struct fo
     struct gdi_font *font;
     BOOL ret = FALSE;
 
-    pthread_mutex_lock( &font_lock );
+    igx_font_lock();
 
     if ((font = get_font_from_handle( instance_id )))
     {
@@ -6996,7 +7128,7 @@ BOOL WINAPI NtGdiGetFontFileInfo( DWORD instance_id, DWORD file_index, struct fo
         else RtlSetLastWin32Error( ERROR_INSUFFICIENT_BUFFER );
     }
 
-    pthread_mutex_unlock( &font_lock );
+    igx_font_unlock();
     if (needed) *needed = required_size;
     return ret;
 }

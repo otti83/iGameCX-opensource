@@ -3839,11 +3839,11 @@ const SIZE * WINAPI ScriptString_pSize(SCRIPT_STRING_ANALYSIS ssa)
 
     if (!(analysis->flags & SCRIPT_STRING_ANALYSIS_FLAGS_SIZE))
     {
-        analysis->sz.cy = analysis->glyphs[0].sc->tm.tmHeight;
-
-        analysis->sz.cx = 0;
+        analysis->sz.cx = analysis->sz.cy = 0;
         for (i = 0; i < analysis->numItems; i++)
         {
+            if (!analysis->glyphs[i].sc)
+                continue;
             if (analysis->glyphs[i].sc->tm.tmHeight > analysis->sz.cy)
                 analysis->sz.cy = analysis->glyphs[i].sc->tm.tmHeight;
             for (j = 0; j < analysis->glyphs[i].numGlyphs; j++)

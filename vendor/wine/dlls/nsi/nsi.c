@@ -56,6 +56,25 @@ static inline HANDLE get_nsi_device( BOOL async )
     {
         device = CreateFileW( L"\\\\.\\Nsi", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                               async ? FILE_FLAG_OVERLAPPED : 0, NULL );
+        if (device == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND)
+        {
+            static LONG gave_up;
+            unsigned int waited;
+
+            if (!gave_up && GetEnvironmentVariableW( L"IGAMECX_NTOSKRNL_BOOTSTRAP", NULL, 0 ) &&
+                !GetEnvironmentVariableW( L"IGAMECX_DISABLE_NSIPROXY_BOOTSTRAP", NULL, 0 ))
+            {
+                for (waited = 0; device == INVALID_HANDLE_VALUE && waited < 10000; waited += 10)
+                {
+                    Sleep( 10 );
+                    device = CreateFileW( L"\\\\.\\Nsi", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                          OPEN_EXISTING, async ? FILE_FLAG_OVERLAPPED : 0, NULL );
+                    if (device == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) break;
+                }
+                if (device == INVALID_HANDLE_VALUE) InterlockedExchange( &gave_up, 1 );
+            }
+            if (device == INVALID_HANDLE_VALUE) SetLastError( ERROR_FILE_NOT_FOUND );
+        }
         if (device != INVALID_HANDLE_VALUE
             && InterlockedCompareExchangePointer( cached_device, device, INVALID_HANDLE_VALUE ) != INVALID_HANDLE_VALUE)
             CloseHandle( device );

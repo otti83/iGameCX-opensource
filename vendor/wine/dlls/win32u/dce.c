@@ -31,6 +31,7 @@
 #include "wine/opengl_driver.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 
@@ -765,8 +766,11 @@ void flush_window_surfaces( BOOL idle )
     pthread_mutex_lock( &surfaces_lock );
     now = NtGetTickCount();
     if (idle) last_idle = now;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#else
     /* if not idle, we only flush if there's evidence that the app never goes idle */
     else if ((int)(now - last_idle) < 50) goto done;
+#endif
 
     LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
         window_surface_flush( surface );
@@ -877,6 +881,21 @@ static void update_visible_region( struct dce *dce )
             surface = win->surface;
             if (surface) window_surface_add_ref( surface );
             release_win_ptr( win );
+        }
+    }
+
+    {
+        static unsigned int diag_count;
+        if (diag_count < 80) {
+            const char *kind = "?";
+            if (!surface) kind = "NULL";
+            else if (surface == &dummy_surface) kind = "DUMMY";
+            else if (surface->funcs == &offscreen_window_surface_funcs) kind = "OFFSCREEN";
+            else kind = "DRIVER(wineios?)";
+            fprintf( stderr,
+                     "[iGameCX dce] update_vis_rgn dce->hwnd=%p top_win=%p surface=%p kind=%s paint_flags=%#x\n",
+                     dce->hwnd, top_win, surface, kind, paint_flags );
+            diag_count++;
         }
     }
 

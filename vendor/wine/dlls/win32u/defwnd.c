@@ -311,6 +311,26 @@ static BOOL set_window_text( HWND hwnd, const void *text, BOOL ansi )
         return FALSE;
     }
 
+    if (str && str[0] && win != WND_OTHER_PROCESS && win != WND_DESKTOP)
+    {
+        static int trace_all = -1;
+        if (trace_all < 0)
+        {
+            const char *e = getenv( "IGAMECX_TRACE_DIALOG" );
+            trace_all = (e && e[0] && e[0] != '0') ? 1 : 0;
+        }
+        if (win->dlgInfo || trace_all)
+        {
+            char buf[256];
+            int i;
+            for (i = 0; i < (int)sizeof(buf) - 1 && str[i]; i++)
+                buf[i] = (str[i] >= 0x20 && str[i] < 0x7f) ? (char)str[i] : '?';
+            buf[i] = 0;
+            fprintf( stderr, "[iGameCX %s] hwnd=%p \"%s\"\n",
+                     win->dlgInfo ? "DIALOG" : "WINTEXT", hwnd, buf );
+        }
+    }
+
     free( win->text );
     win->text = str;
     SERVER_START_REQ( set_window_text )

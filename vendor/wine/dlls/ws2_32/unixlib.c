@@ -98,6 +98,7 @@
 #include "wsipx.h"
 #include "af_irda.h"
 #include "wine/debug.h"
+#include "wine/igamecx_guest_ptr.h"
 
 #include "ws2_32_private.h"
 
@@ -1220,16 +1221,16 @@ static NTSTATUS wow64_unix_getaddrinfo( void *args )
     struct WS_addrinfo hints;
     struct getaddrinfo_params params =
     {
-        ULongToPtr( params32->node ),
-        ULongToPtr( params32->service ),
+        igamecx_guest_to_host32( params32->node ),
+        igamecx_guest_to_host32( params32->service ),
         NULL,
         NULL,
-        ULongToPtr(params32->size)
+        igamecx_guest_to_host32( params32->size )
     };
 
     if (params32->hints)
     {
-        const struct WS_addrinfo32 *hints32 = ULongToPtr(params32->hints);
+        const struct WS_addrinfo32 *hints32 = igamecx_guest_to_host32( params32->hints );
         hints.ai_flags    = hints32->ai_flags;
         hints.ai_family   = hints32->ai_family;
         hints.ai_socktype = hints32->ai_socktype;
@@ -1239,7 +1240,8 @@ static NTSTATUS wow64_unix_getaddrinfo( void *args )
 
     if (!(params.info = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_getaddrinfo( &params );
-    if (!status) put_addrinfo32( params.info, ULongToPtr(params32->info), ULongToPtr(params32->size) );
+    if (!status) put_addrinfo32( params.info, igamecx_guest_to_host32( params32->info ),
+                                igamecx_guest_to_host32( params32->size ) );
     free( params.info );
     return status;
 }

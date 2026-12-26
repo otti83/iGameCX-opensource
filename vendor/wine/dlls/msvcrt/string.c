@@ -3050,9 +3050,52 @@ __ASM_GLOBAL_FUNC( sse2_memmove,
 #else
 # define MERGE(w1, sh1, w2, sh2) ((w1 >> sh1) | (w2 << sh2))
 #endif
+
+#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#define IGX_ERMS_MOVE_MIN 16
+#define IGX_ERMS_SET_MIN 80
+static int igx_erms = -1;
+static DECLSPEC_NOINLINE int igx_erms_init(void)
+{
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    int ret = 0;
+    __asm__( "cpuid" : "+a"(a), "+b"(b), "+c"(c), "+d"(d) );
+    if (a >= 7)
+    {
+        a = 7; c = 0;
+        __asm__( "cpuid" : "+a"(a), "+b"(b), "+c"(c), "+d"(d) );
+        ret = (b >> 9) & 1;
+    }
+    igx_erms = ret;
+    return ret;
+}
+#if defined(__clang__)
+# define IGX_MUSTTAIL __attribute__((musttail))
+#else
+# define IGX_MUSTTAIL
+#endif
+void * __cdecl memmove( void *dst, const void *src, size_t n );
+void * __cdecl memset( void *dst, int c, size_t n );
+static DECLSPEC_NOINLINE void * __cdecl igx_erms_move( void *dst, const void *src, size_t n )
+{
+    void *d = dst;
+    if (igx_erms < 0 && !igx_erms_init()) return memmove( dst, src, n );
+    __asm__ __volatile__( "rep movsb" : "+D"(d), "+S"(src), "+c"(n) : : "memory" );
+    return dst;
+}
+static DECLSPEC_NOINLINE void * __cdecl igx_erms_set( void *dst, int c, size_t n )
+{
+    void *d = dst;
+    if (igx_erms < 0 && !igx_erms_init()) return memset( dst, c, n );
+    __asm__ __volatile__( "rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory" );
+    return dst;
+}
+#endif
 void * __cdecl memmove(void *dst, const void *src, size_t n)
 {
 #if defined(__x86_64__) && !defined(__arm64ec__)
+    if (n >= IGX_ERMS_MOVE_MIN && igx_erms && (size_t)dst - (size_t)src >= n)
+        IGX_MUSTTAIL return igx_erms_move( dst, src, n );
     return sse2_memmove(dst, src, n);
 #else
     unsigned char *d = dst;
@@ -3060,6 +3103,8 @@ void * __cdecl memmove(void *dst, const void *src, size_t n)
     int sh1;
 
 #ifdef __i386__
+    if (n >= IGX_ERMS_MOVE_MIN && igx_erms && (size_t)dst - (size_t)src >= n)
+        IGX_MUSTTAIL return igx_erms_move( dst, src, n );
     if (sse2_supported)
         return sse2_memmove(dst, src, n);
 #endif
@@ -3200,6 +3245,11 @@ void *__cdecl memset(void *dst, int c, size_t n)
     uint64_t v = 0x101010101010101ull * (unsigned char)c;
     unsigned char *d = (unsigned char *)dst;
     size_t a = 0x20 - ((uintptr_t)d & 0x1f);
+
+#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+    if (n >= IGX_ERMS_SET_MIN && igx_erms)
+        IGX_MUSTTAIL return igx_erms_set( dst, c, n );
+#endif
 
     if (n >= 16)
     {

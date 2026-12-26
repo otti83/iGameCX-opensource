@@ -815,5 +815,7 @@ NTSTATUS WINAPI pdo_close( DEVICE_OBJECT *device, IRP *irp )
 
 NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
 {
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] DriverEntry: hidclass.sys loaded and "
+                        "DriverEntry called driver=%p\n", driver );
     return STATUS_SUCCESS;
 }

@@ -25,6 +25,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winnt.h"
+#include "winternl.h"
 #include "winsvc.h"
 #include "irot.h"
 #include "epm.h"
@@ -192,7 +193,7 @@ static RPC_STATUS RPCSS_Initialize(void)
     }
 
     status = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
-    if (status != RPC_S_OK)
+    if (status != RPC_S_OK && status != RPC_S_ALREADY_LISTENING)
         goto fail;
 
     return RPC_S_OK;
@@ -280,5 +281,122 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
     };
 
     StartServiceCtrlDispatcherW( service_table );
+    return 0;
+}
+
+static void rpcss_inproc_log( const char *s )
+{
+    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
+    IO_STATUS_BLOCK io = {{0}};
+    SIZE_T n = 0;
+    if (h == INVALID_HANDLE_VALUE || h == NULL) return;
+    while (s[n]) n++;
+    NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)s, (ULONG)n, NULL, NULL );
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_rpcss_inline_probe( void *param )
+{
+    return 0x10D10D;
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_rpcss_inline_probe_teb( void *param )
+{
+    void *teb = NtCurrentTeb();
+    return (DWORD)(uintptr_t)teb;
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_rpcss_inline_probe_iat( void *param )
+{
+    static const char msg[] = "[iGameCX rpcss-iat-probe] reached IAT call\n";
+    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
+    if (h && h != INVALID_HANDLE_VALUE)
+    {
+        IO_STATUS_BLOCK io = {{0}};
+        NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)msg, sizeof(msg)-1, NULL, NULL );
+    }
+    return 0xDEADBEEF;
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_rpcss_ping_entry( void *param )
+{
+    HANDLE ready_evt;
+    char buf[160];
+
+    rpcss_inproc_log( "[iGameCX rpcss-ping] entry hit\n" );
+
+    ready_evt = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"IGAMECX_RPCSS_READY" );
+    if (ready_evt)
+    {
+        SetEvent( ready_evt );
+        CloseHandle( ready_evt );
+        rpcss_inproc_log( "[iGameCX rpcss-ping] ready event signaled\n" );
+    }
+    else
+    {
+        snprintf( buf, sizeof(buf),
+                  "[iGameCX rpcss-ping] OpenEventW(IGAMECX_RPCSS_READY) -> %lu\n",
+                  GetLastError() );
+        rpcss_inproc_log( buf );
+    }
+
+    rpcss_inproc_log( "[iGameCX rpcss-ping] calling ExitThread(0)\n" );
+    ExitThread( 0 );
+
+    rpcss_inproc_log( "[iGameCX rpcss-ping] post-ExitThread (BUG)\n" );
+    return 0;
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_rpcss_inproc_run( void *param )
+{
+    RPC_STATUS ret;
+    HANDLE ready_evt;
+    char buf[200];
+
+    SetEnvironmentVariableA( "IGAMECX_RPCSS_INPROC_BOOTSTRAPPING", "1" );
+    rpcss_inproc_log( "[iGameCX rpcss-inproc] bootstrap flag set\n" );
+
+    rpcss_inproc_log( "[iGameCX rpcss-inproc] entry hit, calling RPCSS_Initialize\n" );
+    ret = RPCSS_Initialize();
+    snprintf( buf, sizeof(buf),
+              "[iGameCX rpcss-inproc] RPCSS_Initialize -> 0x%lx (listener thread spawned internally by rpcrt4)\n",
+              ret );
+    rpcss_inproc_log( buf );
+
+    if (ret == RPC_S_OK)
+    {
+        SetEnvironmentVariableA( "IGAMECX_RPCSS_INPROC_BOOTSTRAPPING", NULL );
+        SetEnvironmentVariableA( "IGAMECX_RPCSS_INPROC_RUNNING", "1" );
+        rpcss_inproc_log( "[iGameCX rpcss-inproc] bootstrap flag cleared, running flag set\n" );
+    }
+    else
+    {
+        SetEnvironmentVariableA( "IGAMECX_RPCSS_INPROC_BOOTSTRAPPING", NULL );
+        rpcss_inproc_log( "[iGameCX rpcss-inproc] bootstrap flag cleared (RPCSS_Initialize failed)\n" );
+    }
+
+    ready_evt = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"IGAMECX_RPCSS_READY" );
+    if (ready_evt)
+    {
+        SetEvent( ready_evt );
+        CloseHandle( ready_evt );
+        rpcss_inproc_log( "[iGameCX rpcss-inproc] ready event signaled\n" );
+    }
+    else
+    {
+        snprintf( buf, sizeof(buf),
+                  "[iGameCX rpcss-inproc] OpenEventW(IGAMECX_RPCSS_READY) -> %lu\n",
+                  GetLastError() );
+        rpcss_inproc_log( buf );
+    }
+
+    if (ret)
+    {
+        rpcss_inproc_log( "[iGameCX rpcss-inproc] init failed; thread exiting\n" );
+        return ret;
+    }
+
+    rpcss_inproc_log( "[iGameCX rpcss-inproc] init OK, parking thread (SleepEx INFINITE)\n" );
+    SleepEx( INFINITE, FALSE );
+    rpcss_inproc_log( "[iGameCX rpcss-inproc] SleepEx returned (unexpected)\n" );
     return 0;
 }

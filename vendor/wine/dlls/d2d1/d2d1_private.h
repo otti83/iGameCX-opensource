@@ -240,7 +240,7 @@ struct d2d_wic_render_target
     IDXGISurface *dxgi_surface;
     ID2D1RenderTarget *dxgi_target;
     IUnknown *dxgi_inner;
-    ID3D10Texture2D *readback_texture;
+    ID3D11Texture2D *readback_texture;
     IWICBitmap *bitmap;
 
     unsigned int width;
@@ -249,7 +249,7 @@ struct d2d_wic_render_target
 };
 
 HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, ID2D1Factory1 *factory,
-        ID3D10Device1 *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+        ID3D11Device *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc);
 
 struct d2d_dc_render_target
 {
@@ -257,7 +257,7 @@ struct d2d_dc_render_target
     LONG refcount;
 
     IDXGISurface1 *dxgi_surface;
-    ID3D10Device1 *d3d_device;
+    ID3D11Device *d3d_device;
     ID2D1RenderTarget *dxgi_target;
     IUnknown *dxgi_inner;
 
@@ -268,7 +268,7 @@ struct d2d_dc_render_target
 };
 
 HRESULT d2d_dc_render_target_init(struct d2d_dc_render_target *render_target, ID2D1Factory1 *factory,
-        ID3D10Device1 *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc);
+        ID3D11Device *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc);
 
 struct d2d_hwnd_render_target
 {
@@ -285,7 +285,7 @@ struct d2d_hwnd_render_target
 };
 
 HRESULT d2d_hwnd_render_target_init(struct d2d_hwnd_render_target *render_target, ID2D1Factory1 *factory,
-        ID3D10Device1 *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc,
+        ID3D11Device *d3d_device, const D2D1_RENDER_TARGET_PROPERTIES *desc,
         const D2D1_HWND_RENDER_TARGET_PROPERTIES *hwnd_desc);
 
 struct d2d_bitmap_render_target
@@ -770,7 +770,7 @@ struct d2d_factory
     ID2D1Multithread ID2D1Multithread_iface;
     LONG refcount;
 
-    ID3D10Device1 *device;
+    ID3D11Device *device;
 
     float dpi_x;
     float dpi_y;

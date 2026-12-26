@@ -151,7 +151,7 @@ static ULONG STDMETHODCALLTYPE d2d_factory_Release(ID2D1Factory7 *iface)
     if (!refcount)
     {
         if (factory->device)
-            ID3D10Device1_Release(factory->device);
+            ID3D11Device_Release(factory->device);
         LIST_FOR_EACH_ENTRY_SAFE(reg, reg2, &factory->effects, struct d2d_effect_registration, entry)
         {
             d2d_effect_registration_cleanup(reg);
@@ -381,12 +381,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
     return S_OK;
 }
 
-static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1 **device)
+static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D11Device **device)
 {
     HRESULT hr = S_OK;
 
-    if (!factory->device && FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, D3D10_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D10_FEATURE_LEVEL_10_0, D3D10_1_SDK_VERSION, &factory->device)))
+    if (!factory->device && FAILED(hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            NULL, 0, D3D11_SDK_VERSION, &factory->device, NULL, NULL)))
         WARN("Failed to create device, hr %#lx.\n", hr);
 
     *device = factory->device;
@@ -398,7 +398,7 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateWicBitmapRenderTarget(ID2D1Fa
 {
     struct d2d_factory *factory = impl_from_ID2D1Factory7(iface);
     struct d2d_wic_render_target *object;
-    ID3D10Device1 *device;
+    ID3D11Device *device;
     HRESULT hr;
 
     TRACE("iface %p, target %p, desc %p, render_target %p.\n", iface, target, desc, render_target);
@@ -431,7 +431,7 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateHwndRenderTarget(ID2D1Factory
 {
     struct d2d_factory *factory = impl_from_ID2D1Factory7(iface);
     struct d2d_hwnd_render_target *object;
-    ID3D10Device1 *device;
+    ID3D11Device *device;
     HRESULT hr;
 
     TRACE("iface %p, desc %p, hwnd_rt_desc %p, render_target %p.\n", iface, desc, hwnd_rt_desc, render_target);
@@ -489,7 +489,7 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDCRenderTarget(ID2D1Factory7 
 {
     struct d2d_factory *factory = impl_from_ID2D1Factory7(iface);
     struct d2d_dc_render_target *object;
-    ID3D10Device1 *device;
+    ID3D11Device *device;
     HRESULT hr;
 
     TRACE("iface %p, desc %p, render_target %p.\n", iface, desc, render_target);

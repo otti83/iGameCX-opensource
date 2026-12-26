@@ -27,13 +27,19 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <execinfo.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #ifdef HAVE_SYS_TIMES_H
 # include <sys/times.h>
@@ -59,6 +65,9 @@
 #ifdef HAVE_MACH_MACH_H
 # include <mach/mach.h>
 #endif
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -69,6 +78,7 @@
 #include "wine/condrv.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "wine/igamecx_role_census.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
@@ -77,6 +87,189 @@ static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
 
 static UINT process_error_mode;
 ULONG process_cookie = 0xdeadbeef;
+
+static int igx_role_census_enabled(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    const char *value = getenv( "IGAMECX_SIM_STEAM_ROLE_CENSUS" );
+    return value && !strcmp( value, "1" );
+#else
+    return 0;
+#endif
+}
+
+static struct igx_wait_snapshot *wait_snapshot;
+static uint64_t wait_snapshot_calls, wait_snapshot_value, wait_snapshot_call;
+
+void igx_wait_snapshot_init(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    const char *enabled, *directory;
+    struct stat st;
+    struct igx_wait_snapshot *map;
+    char leaf[48];
+    int dir, fd, saved_errno = errno;
+    enabled = getenv( "IGAMECX_SIM_WAIT_SNAPSHOT" );
+    directory = getenv( "IGAMECX_SIM_WAIT_SNAPSHOT_DIRECTORY" );
+    if (!enabled || strcmp( enabled, "1" ) || !directory || directory[0] != '/')
+    { errno = saved_errno; return; }
+    if ((dir = open( directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) < 0)
+    { errno = saved_errno; return; }
+    if (fstat( dir, &st ) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700)
+    { close( dir ); errno = saved_errno; return; }
+    snprintf( leaf, sizeof(leaf), "%u.wait", (unsigned int)getpid() );
+    fd = openat( dir, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
+    close( dir );
+    if (fd < 0) { errno = saved_errno; return; }
+    if (fstat( fd, &st ) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        fchmod( fd, 0600 ) || ftruncate( fd, sizeof(*map) ))
+    { close( fd ); errno = saved_errno; return; }
+    map = mmap( NULL, sizeof(*map), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+    close( fd );
+    if (map == MAP_FAILED) { errno = saved_errno; return; }
+    map->host_pid = getpid();
+    map->main_tid = (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+    __atomic_store_n( &map->magic, IGX_WAIT_MAGIC, __ATOMIC_SEQ_CST );
+    wait_snapshot_calls = wait_snapshot_value = wait_snapshot_call = 0;
+    __atomic_store_n( &wait_snapshot, map, __ATOMIC_RELEASE );
+    errno = saved_errno;
+#endif
+}
+
+struct igx_wait_scope igx_wait_snapshot_begin( unsigned int api, const void *timeout )
+{
+    struct igx_wait_scope scope = {0};
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    struct igx_wait_snapshot *map = __atomic_load_n( &wait_snapshot, __ATOMIC_ACQUIRE );
+    if (!map || process_exiting || map->host_pid != getpid() ||
+        map->main_tid != (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread) return scope;
+    scope.previous_value = wait_snapshot_value;
+    scope.previous_call = wait_snapshot_call;
+    scope.value = api | UINT64_C(0x100) | ((uint64_t)(timeout ? 2 : 1) << 16);
+    scope.call_id = ++wait_snapshot_calls;
+    wait_snapshot_value = scope.value;
+    wait_snapshot_call = scope.call_id;
+    igx_wait_publish( map, scope.call_id, scope.value );
+#endif
+    return scope;
+}
+
+void igx_wait_snapshot_end( struct igx_wait_scope scope, NTSTATUS status )
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    struct igx_wait_snapshot *map = __atomic_load_n( &wait_snapshot, __ATOMIC_ACQUIRE );
+    if (!scope.call_id || process_exiting || !map || map->host_pid != getpid() ||
+        map->main_tid != (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread) return;
+    if (((scope.previous_value >> 8) & 255) == 1)
+    {
+        wait_snapshot_value = scope.previous_value;
+        wait_snapshot_call = scope.previous_call;
+    }
+    else
+    {
+        wait_snapshot_value = (scope.value & UINT64_C(0x00ff00ff)) | UINT64_C(0x200) |
+                              ((uint64_t)(uint32_t)status << 32);
+        wait_snapshot_call = scope.call_id;
+    }
+    igx_wait_publish( map, wait_snapshot_call, wait_snapshot_value );
+#endif
+}
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+static pthread_once_t role_sink_once = PTHREAD_ONCE_INIT;
+static FILE *role_sink;
+static unsigned int role_sink_records;
+
+static void init_role_sink(void)
+{
+    const char *directory = getenv( "IGAMECX_SIM_ROLE_DIRECTORY" );
+    char path[4096];
+    struct stat st;
+    int fd, len;
+    if (!directory || directory[0] != '/') return;
+    if (lstat( directory, &st ) || !S_ISDIR( st.st_mode ) ||
+        st.st_uid != getuid() || (st.st_mode & 0777) != 0700) return;
+    len = snprintf( path, sizeof(path), "%s/%u.role", directory, (unsigned int)getpid() );
+    if (len < 0 || len >= sizeof(path)) return;
+    fd = open( path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
+    if (fd == -1) return;
+    if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_nlink != 1 || fchmod( fd, 0600 ))
+    {
+        close( fd );
+        return;
+    }
+    role_sink = fdopen( fd, "w" );
+    if (!role_sink) close( fd );
+    else setvbuf( role_sink, NULL, _IONBF, 0 );
+}
+#endif
+
+FILE *igx_role_census_private_stream(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    unsigned int count;
+
+    if (!igx_role_census_enabled()) return NULL;
+    pthread_once( &role_sink_once, init_role_sink );
+    count = __atomic_load_n( &role_sink_records, __ATOMIC_RELAXED );
+    do
+    {
+        if (count >= 255) return NULL;
+    } while (!__atomic_compare_exchange_n( &role_sink_records, &count, count + 1, FALSE,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED ));
+    return role_sink;
+#else
+    return NULL;
+#endif
+}
+
+FILE *igx_role_census_private_terminal_stream(void)
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    unsigned int count;
+
+    if (!igx_role_census_enabled()) return NULL;
+    pthread_once( &role_sink_once, init_role_sink );
+    count = __atomic_load_n( &role_sink_records, __ATOMIC_RELAXED );
+    do
+    {
+        if (count >= 256) return NULL;
+    } while (!__atomic_compare_exchange_n( &role_sink_records, &count, count + 1, FALSE,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED ));
+    return role_sink;
+#else
+    return NULL;
+#endif
+}
+
+static void igx_role_census_spawn_allocated( const RTL_USER_PROCESS_PARAMETERS *params,
+                                             ULONG child_pid )
+{
+    struct igx_role_metadata metadata;
+    unsigned int caller_pid;
+    FILE *stream;
+    if (!igx_role_census_enabled()) return;
+    if (!(stream = igx_role_census_private_stream())) return;
+    metadata = igx_role_classify( (const uint16_t *)params->ImagePathName.Buffer,
+                                  params->ImagePathName.Length,
+                                  (const uint16_t *)params->CommandLine.Buffer,
+                                  params->CommandLine.Length );
+    caller_pid = (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+    igx_role_write_spawn( stream, (unsigned int)getpid(), (unsigned int)getppid(), caller_pid,
+                          (unsigned int)child_pid, &metadata );
+}
+
+static void igx_role_spawn_progress( ULONG child_pid, const char *step, NTSTATUS status, BOOL success )
+{
+    int saved_errno = errno;
+    FILE *stream = igx_role_census_private_stream();
+    if (stream)
+        fprintf( stream, "[igx-role-v1] phase=spawn-progress host-pid=%u caller-wine-pid=%u "
+                 "child-wine-pid=%u step=%s status=%08x success=%u\n",
+                 (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)child_pid, step, (unsigned int)status, !!success );
+    errno = saved_errno;
+}
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
@@ -333,6 +526,100 @@ static ULONG get_env_size( const RTL_USER_PROCESS_PARAMETERS *params, char **win
     return (ptr - params->Environment) * sizeof(WCHAR);
 }
 
+static WCHAR *create_x86launcher_loader_diag_env( const UNICODE_STRING *image,
+                                                  const void *source, ULONG source_size,
+                                                  ULONG *result_size )
+{
+    static const char target[] = "\\??\\C:\\SteamW64\\bin\\x86launcher.exe";
+    static const char request_name[] = "IGAMECX_LOADER_DEP_DIAG=";
+    static const char entry[] = "IGAMECX_LOADER_DEP_DIAG=1";
+    const WCHAR *ptr = source;
+    WCHAR *copy, *out;
+    const char *request = getenv( "IGAMECX_LOADER_DEP_DIAG_REQUEST" );
+    size_t i, target_len = strlen(target), entry_len = strlen(entry);
+
+    if (!request || strcmp( request, "1" ) || !image ||
+        image->Length != target_len * sizeof(WCHAR)) return NULL;
+    for (i = 0; i < target_len; ++i)
+        if (image->Buffer[i] != (unsigned char)target[i]) return NULL;
+
+    while (*ptr)
+    {
+        BOOL same = TRUE;
+        size_t ptr_len = wcslen(ptr), name_len = strlen(request_name);
+        if (ptr_len < name_len) same = FALSE;
+        for (i = 0; same && i < name_len; ++i)
+            if (towupper(ptr[i]) != request_name[i]) same = FALSE;
+        if (same)
+        {
+            fprintf( stderr, "[IGX-LOADER-ENV] qualified=0 existing_entry=1\n" );
+            return NULL;
+        }
+        ptr += wcslen(ptr) + 1;
+    }
+
+    *result_size = source_size + (entry_len + 1) * sizeof(WCHAR);
+    if (!(copy = malloc( *result_size )))
+    {
+        fprintf( stderr, "[IGX-LOADER-ENV] qualified=0 allocation_failed=1 bytes=%u\n",
+                 *result_size );
+        return NULL;
+    }
+    memcpy( copy, source, source_size - sizeof(WCHAR) );
+    out = (WCHAR *)((char *)copy + source_size - sizeof(WCHAR));
+    for (i = 0; i < entry_len; ++i) out[i] = (unsigned char)entry[i];
+    out[entry_len] = 0;
+    out += entry_len + 1;
+    *out = 0;
+    fprintf( stderr, "[IGX-LOADER-ENV] qualified=1 source_bytes=%u result_bytes=%u\n",
+             source_size, *result_size );
+    return copy;
+}
+
+static WCHAR *strip_nsi_session_owner_env( const void *source, ULONG source_size,
+                                           ULONG *result_size, BOOL *marker_found )
+{
+    static const char marker[] = "IGAMECX_NSI_SESSION_OWNER=";
+    const WCHAR *ptr = source, *end = (const WCHAR *)((const char *)source + source_size);
+    WCHAR *copy, *out;
+    size_t marker_len = strlen(marker), i;
+    BOOL found = FALSE;
+
+    *marker_found = FALSE;
+
+    while (ptr < end && *ptr)
+    {
+        size_t len = wcslen(ptr);
+        BOOL same = len >= marker_len;
+        for (i = 0; same && i < marker_len; ++i)
+            if (towupper(ptr[i]) != marker[i]) same = FALSE;
+        if (same) { found = TRUE; break; }
+        ptr += len + 1;
+    }
+    if (!found) return NULL;
+    *marker_found = TRUE;
+    if (!(copy = malloc(source_size))) return NULL;
+    out = copy;
+    ptr = source;
+    while (ptr < end && *ptr)
+    {
+        size_t len = wcslen(ptr);
+        BOOL same = len >= marker_len;
+        for (i = 0; same && i < marker_len; ++i)
+            if (towupper(ptr[i]) != marker[i]) same = FALSE;
+        if (!same)
+        {
+            memcpy(out, ptr, (len + 1) * sizeof(WCHAR));
+            out += len + 1;
+        }
+        ptr += len + 1;
+    }
+    *out++ = 0;
+    *result_size = (char *)out - (char *)copy;
+    fprintf(stderr, "[iGameCX NSI owner] stripped root capability from child environment\n");
+    return copy;
+}
+
 
 /***********************************************************************
  *           get_unix_curdir
@@ -399,13 +686,151 @@ static BOOL is_unix_console_handle( HANDLE handle )
 /***********************************************************************
  *           spawn_process
  */
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+static BOOL igx_sim_wilds_smc_target( const UNICODE_STRING *path )
+{
+    static const WCHAR name[] = {'m','o','n','s','t','e','r','h','u','n','t','e','r',
+                                 'w','i','l','d','s','.','e','x','e'};
+    const WCHAR *tail;
+    unsigned int count, i;
+
+    if (!path || !path->Buffer || (path->Length % sizeof(WCHAR))) return FALSE;
+    count = path->Length / sizeof(WCHAR);
+    if (count < ARRAY_SIZE(name)) return FALSE;
+    tail = path->Buffer + count - ARRAY_SIZE(name);
+    if (tail != path->Buffer && tail[-1] != '\\' && tail[-1] != '/') return FALSE;
+    for (i = 0; i < ARRAY_SIZE(name); ++i)
+    {
+        WCHAR value = tail[i];
+        if (value >= 'A' && value <= 'Z') value += 'a' - 'A';
+        if (value != name[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL igx_sim_wilds_smc_argv( const char *arg )
+{
+    const char *base = arg, *ptr;
+    if (!arg) return FALSE;
+    for (ptr = arg; *ptr; ++ptr) if (*ptr == '/' || *ptr == '\\') base = ptr + 1;
+    return !strcasecmp( base, "MonsterHunterWilds.exe" );
+}
+#endif
+
+#ifdef __APPLE__
+struct igx_slot_spawn_request
+{
+    int          argc;
+    char       **argv;
+    const char **env;
+};
+
+extern USHORT igamecx_complus_machine(void);
+
+static int igx_slots_enabled(void)
+{
+    int (*enabled)(void) = (int (*)(void))dlsym( RTLD_DEFAULT, "igx_host_slots_enabled" );
+    return enabled && enabled();
+}
+
+static NTSTATUS igx_spawn_in_slot( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd, char *winedebug,
+                                   const struct pe_image_info *pe_info )
+{
+    int (*spawn)( const struct igx_slot_spawn_request * ) =
+        (int (*)( const struct igx_slot_spawn_request * ))dlsym( RTLD_DEFAULT, "igx_host_slot_spawn" );
+    char socket_env[64], reserve_env[64], band_env[64];
+    const char *env[14], *band_size, *be, *orig;
+    BOOL box64;
+    struct igx_slot_spawn_request req;
+    WORD machine = pe_info->machine;
+    char **argv;
+    int fd, n = 0, slot, argc = 0;
+
+    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = igamecx_complus_machine();
+    if (!spawn) return STATUS_NOT_SUPPORTED;
+    if ((fd = dup( socketfd )) == -1) return STATUS_TOO_MANY_OPENED_FILES;
+    fcntl( fd, F_SETFD, FD_CLOEXEC );
+
+    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", fd );
+    env[n++] = socket_env;
+    env[n++] = "WINELOADERNOEXEC=1";
+    env[n++] = machine == IMAGE_FILE_MACHINE_I386 ? "IGAMECX_GUEST_BASE=1" : "IGAMECX_GUEST_BASE";
+    be = getenv( "IGAMECX_CPU_BACKEND" );
+    orig = getenv( "IGAMECX_CPU_BACKEND_PARENT" );
+    box64 = (be && !strcmp( be, "box64" )) || (orig && !strcmp( orig, "box64" ));
+    if (box64 && is_machine_64bit( machine ))
+    {
+        env[n++] = "IGAMECX_CPU_BACKEND=box64";
+        env[n++] = "IGAMECX_CPU_BACKEND_PARENT";
+    }
+    else if (box64)
+    {
+        env[n++] = "IGAMECX_CPU_BACKEND=fex";
+        env[n++] = "IGAMECX_CPU_BACKEND_PARENT=box64";
+        fprintf( stderr, "[iGameCX] 32-bit child process in a slot: CPU backend FEX (the parent runs on Box64)\n" );
+    }
+    else
+    {
+        env[n++] = "IGAMECX_CPU_BACKEND=fex";
+        env[n++] = "IGAMECX_CPU_BACKEND_PARENT";
+    }
+    band_size = getenv( "IGAMECX_SLOT_VA_SIZE" );
+    if (!band_size || !*band_size)
+    {
+        const char *low_va = getenv( "IGAMECX_WINE_LOW_VA" );
+        BOOL small = low_va && *low_va && strtoull( low_va, NULL, 0 ) <= 0x400000000ull;
+        band_size = !small ? "0x1000000000" : machine == IMAGE_FILE_MACHINE_I386 ? "0x40000000" : "0x80000000";
+    }
+    snprintf( band_env, sizeof(band_env), "IGAMECX_SLOT_VA_BAND=%s", band_size );
+    env[n++] = band_env;
+    if (!is_machine_64bit( machine ) && pe_info->base && !pe_info->wine_fakedll)
+    {
+        snprintf( reserve_env, sizeof(reserve_env), "WINEPRELOADRESERVE=%x-%x",
+                  (UINT)pe_info->base, (UINT)(pe_info->base + pe_info->map_size) );
+        env[n++] = reserve_env;
+    }
+    if (winedebug) env[n++] = winedebug;
+    env[n] = NULL;
+
+    argv = build_argv( &params->CommandLine, 1 );
+    if (!argv) { close( fd ); return STATUS_NO_MEMORY; }
+    argv[0] = (char *)"wine";
+    while (argv[argc]) argc++;
+    req.argc = argc;
+    req.argv = argv;
+    req.env = env;
+    slot = spawn( &req );
+    if (slot <= 0)
+    {
+        ERR( "iGameCX slot: no in-process child for %s (host error %d)\n", debugstr_us(&params->ImagePathName), slot );
+        close( fd );
+        free( argv );
+        return STATUS_NO_MEMORY;
+    }
+    TRACE( "iGameCX slot: started %s in slot %d (server fd %d)\n", debugstr_us(&params->ImagePathName), slot, fd );
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
 {
+    struct igx_exec_diag_record
+    {
+        char phase;
+        int error;
+        unsigned int status;
+    };
     NTSTATUS status = STATUS_SUCCESS;
-    int stdin_fd = -1, stdout_fd = -1;
+    int stdin_fd = -1, stdout_fd = -1, exec_diag[2] = { -1, -1 };
+    const char *trace = getenv( "IGAMECX_P6_119_REQ_TRACE" );
+    BOOL exec_diag_enabled = trace && *trace == '1';
     pid_t pid;
     char **argv;
+
+#ifdef __APPLE__
+    if (igx_slots_enabled()) return igx_spawn_in_slot( params, socketfd, winedebug, pe_info );
+#endif
 
     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
         isatty(0) && is_unix_console_handle( params->hStdInput ))
@@ -415,10 +840,17 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
+    if (exec_diag_enabled)
+    {
+        if (pipe( exec_diag ) == -1) exec_diag[0] = exec_diag[1] = -1;
+    }
+
     if (!(pid = fork()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
+            struct igx_exec_diag_record record = { 'P', 0, 0 };
+            if (exec_diag[0] != -1) close( exec_diag[0] );
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
                 params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
@@ -441,11 +873,83 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
             }
             argv = build_argv( &params->CommandLine, 2 );
 
-            exec_wineloader( argv, socketfd, pe_info );
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+            if (getenv( "IGAMECX_SIM_WILDS_SMC_FULL" ) &&
+                !strcmp( getenv( "IGAMECX_SIM_WILDS_SMC_FULL" ), "1" ))
+            {
+                BOOL image_match = igx_sim_wilds_smc_target( &params->ImagePathName );
+                BOOL argv_match = argv && igx_sim_wilds_smc_argv( argv[2] );
+                fprintf( stderr, "[igx-sim-wilds-smc] control host-pid=%u image=%u argv=%u\n",
+                         (unsigned int)getpid(), image_match, argv_match );
+                if (image_match && argv_match)
+                {
+                    setenv( "IGAMECX_FEX_SMC_FULL", "1", 1 );
+                    fprintf( stderr, "[igx-sim-wilds-smc] game-child full validation host-pid=%u\n",
+                             (unsigned int)getpid() );
+                }
+            }
+#endif
+
+            {
+                const char *be = getenv( "IGAMECX_CPU_BACKEND" ), *orig = getenv( "IGAMECX_CPU_BACKEND_PARENT" );
+                const char *pe32 = getenv( "IGAMECX_BOX64_PE32" );
+                if (pe_info->machine == IMAGE_FILE_MACHINE_I386 && pe32 && pe32[0] == '0')
+                {
+                    if (be && !strcmp( be, "box64" ))
+                    {
+                        setenv( "IGAMECX_CPU_BACKEND_PARENT", "box64", 1 );
+                        setenv( "IGAMECX_CPU_BACKEND", "fex", 1 );
+                        fprintf( stderr, "[iGameCX] 32-bit child process: CPU backend FEX (the parent runs on Box64)\n" );
+                    }
+                }
+                else if (orig && !strcmp( orig, "box64" ))
+                {
+                    setenv( "IGAMECX_CPU_BACKEND", "box64", 1 );
+                    unsetenv( "IGAMECX_CPU_BACKEND_PARENT" );
+                }
+            }
+
+            {
+                char diag_fd_env[64];
+                if (exec_diag[1] != -1)
+                {
+                    snprintf( diag_fd_env, sizeof(diag_fd_env), "IGAMECX_EXEC_DIAG_FD=%d", exec_diag[1] );
+                    putenv( diag_fd_env );
+                }
+                if (exec_diag[1] != -1) write( exec_diag[1], &record, sizeof(record) );
+                NTSTATUS exec_status = exec_wineloader( argv, socketfd, pe_info );
+                record.phase = 'R';
+                record.error = errno;
+                record.status = exec_status;
+                if (exec_diag[1] != -1) write( exec_diag[1], &record, sizeof(record) );
+                if (trace && *trace == '1')
+                    fprintf( stderr, "[iGameCX P6-206 spawn] exec_wineloader returned status=%#x errno=%d\n",
+                             (unsigned int)exec_status, errno );
+            }
             _exit(1);
         }
 
+        if (exec_diag[0] != -1) close( exec_diag[0] );
+        if (exec_diag[1] != -1) close( exec_diag[1] );
         _exit(pid == -1);
+    }
+
+    if (exec_diag[1] != -1)
+    {
+        struct igx_exec_diag_record record;
+        ssize_t count;
+        close( exec_diag[1] );
+        exec_diag[1] = -1;
+        while ((count = read( exec_diag[0], &record, sizeof(record) )) == sizeof(record))
+            ERR( "iGameCX P6-206 EXEC-DIAG: phase=%s errno=%d status=%#x\n",
+                 record.phase == 'P' ? "PRE_EXEC" :
+                 record.phase == 'M' ? "LOADER_MAIN" :
+                 record.phase == 'D' ? "NTDLL_LOADED" :
+                 record.phase == 'I' ? "INIT_CALL" :
+                 record.phase == 'E' ? "LOADER_ERROR" : "EXEC_RETURN",
+                 record.error, record.status );
+        close( exec_diag[0] );
+        exec_diag[0] = -1;
     }
 
     if (pid != -1)
@@ -454,6 +958,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         pid_t wret;
         do {
             wret = waitpid(pid, NULL, 0);
+            if (wret < 0 && errno == EINTR) igx_quit_poll();
         } while (wret < 0 && errno == EINTR);
     }
     else status = STATUS_NO_MEMORY;
@@ -472,7 +977,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
     pid_t pid, wret;
     int fd[2], status, err;
 
-#ifdef HAVE_PIPE2
+#if defined(HAVE_PIPE2) && !defined(__APPLE__)
     if (pipe2( fd, O_CLOEXEC ) == -1)
 #endif
     {
@@ -502,7 +1007,10 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
     if (pid != -1)
     {
         while (pid != (wret = waitpid( pid, &status, 0 )))
+        {
             if (wret == -1 && errno != EINTR) break;
+            igx_quit_poll();
+        }
 
         if (read( fd[0], &err, sizeof(err) ) <= 0)  /* if we read something, exec or second fork failed */
         {
@@ -568,7 +1076,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
     char **argv;
     NTSTATUS status = STATUS_SUCCESS;
 
-#ifdef HAVE_PIPE2
+#if defined(HAVE_PIPE2) && !defined(__APPLE__)
     if (pipe2( fd, O_CLOEXEC ) == -1)
 #endif
     {
@@ -643,6 +1151,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         pid_t wret;
         do {
             wret = waitpid(pid, NULL, 0);
+            if (wret < 0 && errno == EINTR) igx_quit_poll();
         } while (wret < 0 && errno == EINTR);
         read( fd[0], &status, sizeof(status) );  /* if we read something, exec or second fork failed */
     }
@@ -677,6 +1186,183 @@ static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_
     return STATUS_SUCCESS;
 }
 
+static const WCHAR *igx_wcs_ifind( const WCHAR *hay, size_t hay_len, const WCHAR *needle )
+{
+    size_t nlen = 0, i, j;
+    while (needle[nlen]) nlen++;
+    if (!nlen || hay_len < nlen) return NULL;
+    for (i = 0; i + nlen <= hay_len; i++)
+    {
+        for (j = 0; j < nlen; j++)
+        {
+            WCHAR a = hay[i+j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+        }
+        if (j == nlen) return hay + i;
+    }
+    return NULL;
+}
+
+static int igx_cmd_has_arg( const WCHAR *cmd, size_t len, const WCHAR *arg )
+{
+    const WCHAR *p = cmd;
+    size_t arg_len = 0;
+    while (arg[arg_len]) arg_len++;
+    while (p < cmd + len)
+    {
+        const WCHAR *match = igx_wcs_ifind( p, cmd + len - p, arg );
+        WCHAR before, after;
+        if (!match) return 0;
+        before = match == cmd ? ' ' : match[-1];
+        after = match + arg_len == cmd + len ? ' ' : match[arg_len];
+        if ((before == ' ' || before == '\t' || before == '"') &&
+            (after == ' ' || after == '\t' || after == '"')) return 1;
+        p = match + 1;
+    }
+    return 0;
+}
+
+static void igx_sanitize_webhelper_cmdline( RTL_USER_PROCESS_PARAMETERS *params )
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    const char *inline_gpu = getenv( "IGAMECX_SIM_CEF_IN_PROCESS_GPU" );
+    if (inline_gpu && !strcmp( inline_gpu, "1" ) && igx_role_census_enabled() &&
+        params->CommandLine.Length <= params->CommandLine.MaximumLength &&
+        params->ImagePathName.Length <= params->ImagePathName.MaximumLength)
+    {
+        static const WCHAR append[] = {' ','-','-','i','n','-','p','r','o','c','e','s','s','-','g','p','u',0};
+        UNICODE_STRING *command = &params->CommandLine;
+        struct igx_role_metadata metadata = igx_role_classify(
+            (const uint16_t *)params->ImagePathName.Buffer, params->ImagePathName.Length,
+            (const uint16_t *)command->Buffer, command->Length );
+        if (igx_role_inline_gpu_candidate( metadata ) && command->Length <= command->MaximumLength &&
+            command->Length <= UINT16_MAX - sizeof(append))
+        {
+            WCHAR *buffer = malloc( command->Length + sizeof(append) );
+            if (buffer)
+            {
+                FILE *stream;
+                memcpy( buffer, command->Buffer, command->Length );
+                memcpy( (char *)buffer + command->Length, append, sizeof(append) );
+                command->Buffer = buffer;
+                command->Length += sizeof(append) - sizeof(WCHAR);
+                command->MaximumLength = command->Length + sizeof(WCHAR);
+                stream = igx_role_census_private_stream();
+                if (stream) fprintf( stream, "[igx-role-v1] phase=cef-topology-applied host-pid=%u wine-pid=%u mode=in-process-gpu\n",
+                                     (unsigned int)getpid(), (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess );
+            }
+        }
+    }
+#endif
+    static const WCHAR webhelper[] = {'s','t','e','a','m','w','e','b','h','e','l','p','e','r','.','e','x','e',0};
+    static const WCHAR type_sw[]   = {'-','-','t','y','p','e','=',0};
+    static const WCHAR start_sp[]  = {'-','-','s','t','a','r','t','-','s','t','a','c','k','-','p','r','o','f','i','l','e','r',0};
+    static const WCHAR disable_sp[]= {' ','-','-','d','i','s','a','b','l','e','-','s','t','a','c','k','-','p','r','o','f','i','l','e','r',0};
+    static const WCHAR disable_gpu[] = {'-','-','d','i','s','a','b','l','e','-','g','p','u',0};
+    static const WCHAR disable_gpu_comp[] = {'-','-','d','i','s','a','b','l','e','-','g','p','u','-','c','o','m','p','o','s','i','t','i','n','g',0};
+    static const WCHAR no_sandbox[] = {'-','-','n','o','-','s','a','n','d','b','o','x',0};
+    static const WCHAR inproc_gpu[] = {'-','-','i','n','-','p','r','o','c','e','s','s','-','g','p','u',0};
+    static const WCHAR add_disable_gpu[] = {' ','-','-','d','i','s','a','b','l','e','-','g','p','u',0};
+    static const WCHAR add_disable_gpu_comp[] = {' ','-','-','d','i','s','a','b','l','e','-','g','p','u','-','c','o','m','p','o','s','i','t','i','n','g',0};
+    static const WCHAR add_no_sandbox[] = {' ','-','-','n','o','-','s','a','n','d','b','o','x',0};
+    static const WCHAR add_inproc_gpu[] = {' ','-','-','i','n','-','p','r','o','c','e','s','s','-','g','p','u',0};
+    static const WCHAR renderer_sw[] = {'-','-','t','y','p','e','=','r','e','n','d','e','r','e','r',0};
+    static const WCHAR renderer_log[] = {' ','-','-','e','n','a','b','l','e','-','l','o','g','g','i','n','g','=','s','t','d','e','r','r',' ','-','-','v','=','1',0};
+    static int sp_gate = -1;
+    static int inproc_gate = -1;
+    static int renderer_log_gate = -1;
+    UNICODE_STRING *cl;
+    unsigned int clen;
+    int is_child;
+    const WCHAR *tok;
+
+    if (sp_gate < 0) sp_gate = getenv( "IGAMECX_STEAM_NO_STACK_PROFILER" ) ? 1 : 0;
+    if (inproc_gate < 0)
+    {
+        const char *value = getenv( "IGAMECX_STEAM_CEF_IN_PROCESS_GPU" );
+        inproc_gate = value && value[0] == '1' && !value[1];
+    }
+    if (renderer_log_gate < 0)
+    {
+        const char *value = getenv( "IGAMECX_STEAM_CEF_RENDERER_STDERR" );
+        renderer_log_gate = value && value[0] == '1' && !value[1];
+    }
+    if ((!sp_gate && !inproc_gate && !renderer_log_gate) || !params->ImagePathName.Buffer || !params->CommandLine.Buffer) return;
+    if (!igx_wcs_ifind( params->ImagePathName.Buffer,
+                        params->ImagePathName.Length / sizeof(WCHAR), webhelper )) return;
+
+    cl = &params->CommandLine;
+    clen = cl->Length / sizeof(WCHAR);
+    is_child = igx_wcs_ifind( cl->Buffer, clen, type_sw ) != NULL;
+
+    if (renderer_log_gate && igx_cmd_has_arg( cl->Buffer, clen, renderer_sw ))
+    {
+        unsigned int addlen = ARRAY_SIZE(renderer_log) - 1;
+        USHORT newbytes = (USHORT)((clen + addlen) * sizeof(WCHAR));
+        WCHAR *nb = malloc( newbytes + sizeof(WCHAR) );
+        if (nb)
+        {
+            memcpy( nb, cl->Buffer, clen * sizeof(WCHAR) );
+            memcpy( nb + clen, renderer_log, addlen * sizeof(WCHAR) );
+            nb[clen + addlen] = 0;
+            cl->Buffer = nb;
+            cl->Length = newbytes;
+            cl->MaximumLength = (USHORT)(newbytes + sizeof(WCHAR));
+            clen += addlen;
+        }
+    }
+
+    if (sp_gate && (tok = igx_wcs_ifind( cl->Buffer, clen, start_sp )))
+    {
+        WCHAR *s = (WCHAR *)tok, *e = s + (ARRAY_SIZE(start_sp) - 1);
+        unsigned int tail;
+        while (*e == ' ') e++;
+        if (s > cl->Buffer && s[-1] == ' ') s--;
+        tail = clen - (unsigned int)(e - cl->Buffer);
+        memmove( s, e, tail * sizeof(WCHAR) );
+        cl->Length -= (USHORT)((e - s) * sizeof(WCHAR));
+        clen = cl->Length / sizeof(WCHAR);
+        if (cl->Length + sizeof(WCHAR) <= cl->MaximumLength) cl->Buffer[clen] = 0;
+    }
+
+    if (!is_child)
+    {
+        int add_disable_comp = inproc_gate && !igx_cmd_has_arg( cl->Buffer, clen, disable_gpu_comp );
+        int add_disable = inproc_gate && !igx_cmd_has_arg( cl->Buffer, clen, disable_gpu );
+        int add_nosandbox = inproc_gate && !igx_cmd_has_arg( cl->Buffer, clen, no_sandbox );
+        int add_inproc = inproc_gate && !igx_cmd_has_arg( cl->Buffer, clen, inproc_gpu );
+        unsigned int addlen = (sp_gate ? ARRAY_SIZE(disable_sp) - 1 : 0) +
+                              (add_disable_comp ? ARRAY_SIZE(add_disable_gpu_comp) - 1 : 0) +
+                              (add_disable ? ARRAY_SIZE(add_disable_gpu) - 1 : 0) +
+                              (add_nosandbox ? ARRAY_SIZE(add_no_sandbox) - 1 : 0) +
+                              (add_inproc ? ARRAY_SIZE(add_inproc_gpu) - 1 : 0);
+        if (addlen)
+        {
+            USHORT newbytes = (USHORT)((clen + addlen) * sizeof(WCHAR));
+            WCHAR *nb = malloc( newbytes + sizeof(WCHAR) ), *p;
+            if (nb)
+            {
+                memcpy( nb, cl->Buffer, clen * sizeof(WCHAR) );
+                p = nb + clen;
+                if (sp_gate) { memcpy( p, disable_sp, (ARRAY_SIZE(disable_sp)-1)*sizeof(WCHAR) ); p += ARRAY_SIZE(disable_sp)-1; }
+                if (add_disable_comp) { memcpy( p, add_disable_gpu_comp, (ARRAY_SIZE(add_disable_gpu_comp)-1)*sizeof(WCHAR) ); p += ARRAY_SIZE(add_disable_gpu_comp)-1; }
+                if (add_disable) { memcpy( p, add_disable_gpu, (ARRAY_SIZE(add_disable_gpu)-1)*sizeof(WCHAR) ); p += ARRAY_SIZE(add_disable_gpu)-1; }
+                if (add_nosandbox) { memcpy( p, add_no_sandbox, (ARRAY_SIZE(add_no_sandbox)-1)*sizeof(WCHAR) ); p += ARRAY_SIZE(add_no_sandbox)-1; }
+                if (add_inproc) { memcpy( p, add_inproc_gpu, (ARRAY_SIZE(add_inproc_gpu)-1)*sizeof(WCHAR) ); p += ARRAY_SIZE(add_inproc_gpu)-1; }
+                *p = 0;
+                cl->Buffer = nb;
+                cl->Length = newbytes;
+                cl->MaximumLength = (USHORT)(newbytes + sizeof(WCHAR));
+            }
+        }
+    }
+
+    fprintf( stderr, "[iGameCX P6-119 spawn] steamwebhelper %s:%s\n", is_child ? "child" : "BROWSER",
+             sp_gate ? " stack-profiler-disabled" : inproc_gate ? " in-process-gpu-gate" : "" );
+}
+
 /**********************************************************************
  *           NtCreateUserProcess  (NTDLL.@)
  */
@@ -694,6 +1380,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     data_size_t attr_len;
     char *winedebug = NULL;
     char *unix_name = NULL;
+    WCHAR *server_environment = NULL;
     struct startup_info_data *startup_info = NULL;
     ULONG startup_info_size, env_size;
     int unixdir, socketfd[2] = { -1, -1 };
@@ -753,12 +1440,19 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
     if (!process_attr) process_attr = &empty_attr;
 
-    TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
-           debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
+    if (!igx_role_census_enabled())
+        TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
+               debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
+
+    igx_sanitize_webhelper_cmdline( params );
 
     unixdir = get_unix_curdir( params );
 
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
+    if (!igx_role_census_enabled())
+        ERR( "iGameCX P6-197 SPAWN-CENSUS: image=%s cmdline=%s machine=%x pflags=%lx tflags=%lx\n",
+             debugstr_us( &path ), debugstr_us( &params->CommandLine ),
+             machine, process_flags, thread_flags );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
         if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
@@ -780,6 +1474,29 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
         goto done;
     env_size = get_env_size( params, &winedebug );
+    {
+        ULONG serialized_env_size, stripped_env_size;
+        WCHAR *stripped_environment;
+        BOOL owner_marker_found;
+        server_environment = create_x86launcher_loader_diag_env( attr.ObjectName,
+                                                                  params->Environment, env_size,
+                                                                  &serialized_env_size );
+        if (server_environment) env_size = serialized_env_size;
+        stripped_environment = strip_nsi_session_owner_env(
+            server_environment ? server_environment : params->Environment, env_size,
+            &stripped_env_size, &owner_marker_found );
+        if (owner_marker_found && !stripped_environment)
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        if (stripped_environment)
+        {
+            free(server_environment);
+            server_environment = stripped_environment;
+            env_size = stripped_env_size;
+        }
+    }
 
     if ((status = wine_server_alloc_object_attributes( process_attr, &objattr, &attr_len ))) goto done;
 
@@ -834,11 +1551,13 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         wine_server_add_data( req, handles, handles_size );
         wine_server_add_data( req, jobs, jobs_size );
         wine_server_add_data( req, startup_info, startup_info_size );
-        wine_server_add_data( req, params->Environment, env_size );
+        wine_server_add_data( req, server_environment ? server_environment : params->Environment,
+                              env_size );
         if (!(status = wine_server_call( req )))
         {
             process_handle = wine_server_ptr_handle( reply->handle );
             process_id     = reply->pid;
+            igx_role_census_spawn_allocated( params, process_id );
         }
         process_info = wine_server_ptr_handle( reply->info );
     }
@@ -880,18 +1599,24 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
     SERVER_END_REQ;
     free( objattr );
+    igx_role_spawn_progress( process_id, "thread-created", status, !status );
     if (status) goto done;
 
     /* create the child process */
 
-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
+    status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info );
+    igx_role_spawn_progress( process_id, "host-spawn", status, !status );
+    if (status) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;
 
     /* wait for the new process info to be ready */
 
-    NtWaitForSingleObject( process_info, FALSE, NULL );
+    {
+        NTSTATUS wait_status = NtWaitForSingleObject( process_info, FALSE, NULL );
+        igx_role_spawn_progress( process_id, "startup-wait", wait_status, !wait_status );
+    }
     SERVER_START_REQ( get_new_process_info )
     {
         req->info = wine_server_obj_handle( process_info );
@@ -900,9 +1625,14 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         status = reply->exit_code;
     }
     SERVER_END_REQ;
+    igx_role_spawn_progress( process_id, "startup-result", status, success );
 
     if (!success)
     {
+        if (!igx_role_census_enabled())
+            ERR( "iGameCX P6-197 SPAWN-CENSUS: image=%s FAILED, server exit_code=%x "
+                 "(server-side constant, not the child's status)\n",
+                 debugstr_us( &path ), (unsigned)status );
         if (!status) status = STATUS_INTERNAL_ERROR;
         goto done;
     }
@@ -953,6 +1683,7 @@ done:
     if (socketfd[0] != -1) close( socketfd[0] );
     if (unixdir != -1) close( unixdir );
     free( startup_info );
+    free( server_environment );
     free( winedebug );
     free( unix_name );
     free( nt_name.Buffer );
@@ -966,8 +1697,118 @@ done:
 NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
 {
     unsigned int ret;
-    BOOL self;
+    BOOL self = FALSE;
+    ULONG diagnostic_target = 0;
+    NTSTATUS diagnostic_query = STATUS_NOT_SUPPORTED;
+    BOOL diagnostic_other = handle && handle != NtCurrentProcess() && igx_role_census_enabled();
 
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    if (exit_code == 83 && getenv( "IGAMECX_SIM_WILDS_SMC_FULL" ) &&
+        !strcmp( getenv( "IGAMECX_SIM_WILDS_SMC_FULL" ), "1" ) &&
+        getenv( "IGAMECX_FEX_SMC_FULL" ) &&
+        !strcmp( getenv( "IGAMECX_FEX_SMC_FULL" ), "1" ))
+    {
+        extern __thread uint64_t g_igx_last_syscall_rip, g_igx_last_syscall_rsp;
+        MEMORY_IMAGE_INFORMATION image = {0};
+        ULONG_PTR base = (ULONG_PTR)NtCurrentTeb()->Peb->ImageBaseAddress;
+        FILE *stream = igx_role_census_private_stream();
+        unsigned int found = 0, i;
+        if (stream && g_igx_last_syscall_rsp && base &&
+            !NtQueryVirtualMemory( GetCurrentProcess(), (void *)base, MemoryImageInformation,
+                                   &image, sizeof(image), NULL ) &&
+            (ULONG_PTR)image.ImageBase == base && image.SizeOfImage == 0x12fe6000)
+        {
+            MEMORY_IMAGE_INFORMATION caller_image = {0};
+            if (g_igx_last_syscall_rip &&
+                !NtQueryVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)g_igx_last_syscall_rip,
+                                       MemoryImageInformation, &caller_image,
+                                       sizeof(caller_image), NULL ))
+            {
+                ULONG_PTR caller_base = (ULONG_PTR)caller_image.ImageBase;
+                ULONG_PTR caller_rip = (ULONG_PTR)g_igx_last_syscall_rip;
+                if (caller_rip >= caller_base && caller_rip - caller_base < caller_image.SizeOfImage)
+                    fprintf( stream, "[igx-role-v1] phase=exit-game-syscall host-pid=%u wine-pid=%u kind=%s image-size=%016llx image-rva=%016llx\n",
+                             (unsigned int)getpid(),
+                             (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                             caller_base == base ? "main" : "other",
+                             (unsigned long long)caller_image.SizeOfImage,
+                             (unsigned long long)(caller_rip - caller_base) );
+            }
+            for (i = 0; i < 32 && found < 12; ++i)
+            {
+                uint64_t value = 0;
+                vm_size_t copied = 0;
+                MEMORY_IMAGE_INFORMATION return_image = {0};
+                if (vm_read_overwrite( mach_task_self(),
+                        (vm_address_t)(g_igx_last_syscall_rsp + i * sizeof(value)),
+                        sizeof(value), (vm_address_t)&value, &copied ) != KERN_SUCCESS ||
+                    copied != sizeof(value)) break;
+                if (!value || NtQueryVirtualMemory( GetCurrentProcess(), (void *)(ULONG_PTR)value,
+                        MemoryImageInformation, &return_image, sizeof(return_image), NULL )) continue;
+                if (value < (ULONG_PTR)return_image.ImageBase ||
+                    value - (ULONG_PTR)return_image.ImageBase >= return_image.SizeOfImage) continue;
+                fprintf( stream, "[igx-role-v1] phase=exit-image-return host-pid=%u wine-pid=%u stack-index=%u kind=%s image-size=%016llx image-rva=%016llx\n",
+                         (unsigned int)getpid(),
+                         (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                         i, (ULONG_PTR)return_image.ImageBase == base ? "main" : "other",
+                         (unsigned long long)return_image.SizeOfImage,
+                         (unsigned long long)(value - (ULONG_PTR)return_image.ImageBase) );
+                ++found;
+            }
+        }
+    }
+#endif
+
+    if (diagnostic_other)
+    {
+        PROCESS_BASIC_INFORMATION info;
+        diagnostic_query = NtQueryInformationProcess( handle, ProcessBasicInformation,
+                                                      &info, sizeof(info), NULL );
+        if (!diagnostic_query) diagnostic_target = (ULONG_PTR)info.UniqueProcessId;
+    }
+
+    if (getenv( "IGAMECX_TERMINATE_TRACE_MIN" ))
+    {
+        extern __thread uint64_t g_igx_last_syscall_rip;
+        fprintf( stderr,
+                 "[iGameCX EXIT-MIN pid=%d ppid=%d] NtTerminateProcess handle=%p "
+                 "exit_code=%d (%#x) guest_syscall_rip=0x%llx\n",
+                 getpid(), getppid(), handle, (int)exit_code, (unsigned)exit_code,
+                 (unsigned long long)g_igx_last_syscall_rip );
+        fflush( stderr );
+    }
+
+    if (getenv( "IGAMECX_TRACE_EXIT" ))
+    {
+        extern __thread uint64_t g_igx_last_syscall_rip, g_igx_last_syscall_rsp;
+        void *bt[32];
+        int n = backtrace( bt, 32 );
+        fprintf( stderr, "[iGameCX EXIT] NtTerminateProcess handle=%p exit_code=%d (%#x)\n",
+                 handle, (int)exit_code, (unsigned)exit_code );
+        fprintf( stderr, "[iGameCX EXIT] guest syscall rip=0x%llx rsp=0x%llx\n",
+                 (unsigned long long)g_igx_last_syscall_rip,
+                 (unsigned long long)g_igx_last_syscall_rsp );
+        if (g_igx_last_syscall_rsp)
+        {
+            const unsigned long long *sp = (const unsigned long long *)(uintptr_t)g_igx_last_syscall_rsp;
+            int i;
+            for (i = 0; i < 64; i++)
+            {
+                unsigned long long v = sp[i];
+                if (v >= 0x140001000ull && v < 0x140156000ull)
+                    fprintf( stderr, "[iGameCX EXIT]   guest-ret exe+0x%llx (sp+0x%x)\n",
+                             v - 0x140000000ull, i * 8 );
+                else if (v >= 0x6FFFFE9C0000ull && v < 0x6FFFFEC70000ull)
+                    fprintf( stderr, "[iGameCX EXIT]   guest-ret Runtime+0x%llx (sp+0x%x)\n",
+                             v - 0x6FFFFE9C0000ull, i * 8 );
+            }
+        }
+        fflush( stderr );
+        backtrace_symbols_fd( bt, n, 2 );
+    }
+
+    IGX_EXITDBG( "NtTerminateProcess enter handle/exit", (ULONG_PTR)handle, exit_code );
+    if (__builtin_expect( igx_exitdbg_on, 0 )) { extern void igx_exitdbg_mark_term(void); if (!handle) igx_exitdbg_mark_term(); }
     SERVER_START_REQ( terminate_process )
     {
         req->handle    = wine_server_obj_handle( handle );
@@ -977,8 +1818,25 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         exit_code = reply->exit_code;
     }
     SERVER_END_REQ;
+    IGX_EXITDBG( "NtTerminateProcess server returned self/ret", self, ret );
+    if (diagnostic_other && !self)
+    {
+        FILE *stream = igx_role_census_private_stream();
+        if (stream)
+            fprintf( stream, "[igx-role-v1] phase=terminate-other host-pid=%u wine-pid=%u target-wine-pid=%u query-status=%08x exit-code=%08x status=%08x\n",
+                     (unsigned int)getpid(),
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                     diagnostic_target, (unsigned int)diagnostic_query,
+                     (unsigned int)exit_code, ret );
+    }
     if (self)
     {
+        FILE *stream = igx_role_census_private_stream();
+        if (stream)
+            fprintf( stream, "[igx-role-v1] phase=terminate-self host-pid=%u wine-pid=%u exit-code=%08x\n",
+                     (unsigned int)getpid(),
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                     (unsigned int)exit_code );
         if (process_exiting) exit_process( exit_code );
         else if (!handle) process_exiting = TRUE;
         else abort_process( exit_code );

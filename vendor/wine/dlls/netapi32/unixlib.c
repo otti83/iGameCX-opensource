@@ -44,6 +44,10 @@
 
 #include "unixlib.h"
 
+#include "wine/igamecx_guest_ptr.h"
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+
 WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 

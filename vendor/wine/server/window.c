@@ -2446,7 +2446,7 @@ DECL_HANDLER(get_desktop_window)
             SHARED_WRITE_BEGIN( desktop->top_window->shared, window_shm_t )
             {
                 bool ansi = false;
-                memset( (void *)&shared->info, 0, sizeof(info) );
+                memset( (void *)&shared->info, 0, sizeof(shared->info) );
                 shared->info.style.ws = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
                 shared->info.wndproc = get_class_wndproc( desktop->top_window->class, &ansi );
                 shared->ansi = ansi;
@@ -2469,7 +2469,7 @@ DECL_HANDLER(get_desktop_window)
             SHARED_WRITE_BEGIN( desktop->msg_window->shared, window_shm_t )
             {
                 bool ansi = false;
-                memset( (void *)&shared->info, 0, sizeof(info) );
+                memset( (void *)&shared->info, 0, sizeof(shared->info) );
                 shared->info.style.ws = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
                 shared->info.wndproc = get_class_wndproc( desktop->msg_window->class, &ansi );
                 shared->ansi = ansi;

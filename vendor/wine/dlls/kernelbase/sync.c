@@ -355,6 +355,39 @@ DWORD WINAPI DECLSPEC_HOTPATCH SignalObjectAndWait( HANDLE signal, HANDLE wait,
 }
 
 
+static void igx_sleep_entry_trace( const char *fn, DWORD timeout, void *caller )
+{
+    static int enabled = -1;
+    static LONG count;
+    static LONG fastcount;
+    char buf[160];
+    int n;
+    DWORD w;
+
+    if (enabled < 0)
+    {
+        static const char name[] = "IGAMECX_SLEEP_ENTRY_TRACE";
+        const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters ? NtCurrentTeb()->Peb->ProcessParameters->Environment : NULL;
+        int on = 0;
+        for (; env && *env; env += wcslen( env ) + 1)
+        {
+            unsigned int i;
+            for (i = 0; i < sizeof(name) - 1 && env[i] == (WCHAR)name[i]; i++) ;
+            if (i == sizeof(name) - 1 && env[i] == '=') { on = env[i + 1] != 0; break; }
+        }
+        enabled = on;
+    }
+    if (!enabled) return;
+    if (timeout <= 1)
+    {
+        if (InterlockedIncrement( &fastcount ) > 96) return;
+    }
+    else if ((InterlockedIncrement( &count ) & 0x7f) != 1) return;
+    n = snprintf( buf, sizeof(buf), "[iGameCX SLEEP-ENTRY] %s tid=%04x ms=%u caller=%p\n",
+                  fn, (unsigned)GetCurrentThreadId(), (unsigned)timeout, caller );
+    if (n > 0) WriteFile( GetStdHandle( STD_ERROR_HANDLE ), buf, n, &w, NULL );
+}
+
 /***********************************************************************
  *              Sleep  (kernelbase.@)
  */
@@ -362,6 +395,7 @@ void WINAPI DECLSPEC_HOTPATCH Sleep( DWORD timeout )
 {
     LARGE_INTEGER time;
 
+    igx_sleep_entry_trace( "Sleep", timeout, __builtin_return_address(0) );
     NtDelayExecution( FALSE, get_nt_timeout( &time, timeout ) );
 }
 
@@ -374,6 +408,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH SleepEx( DWORD timeout, BOOL alertable )
     NTSTATUS status;
     LARGE_INTEGER time;
 
+    igx_sleep_entry_trace( "SleepEx", timeout, __builtin_return_address(0) );
     status = NtDelayExecution( alertable, get_nt_timeout( &time, timeout ) );
     if (status == STATUS_USER_APC) return WAIT_IO_COMPLETION;
     return 0;

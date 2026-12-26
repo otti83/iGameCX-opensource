@@ -35,6 +35,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
+#define CREATE_PROCESS_PATH_LEN 1024
+
 static DWORD shutdown_flags = 0;
 static DWORD shutdown_priority = 0x280;
 
@@ -49,15 +51,18 @@ static DWORD shutdown_priority = 0x280;
 static BOOL find_exe_file( const WCHAR *name, WCHAR *buffer, DWORD buflen )
 {
     WCHAR *load_path;
+    DWORD length;
     BOOL ret;
 
     if (!set_ntstatus( RtlGetExePath( name, &load_path ))) return FALSE;
 
     TRACE( "looking for %s in %s\n", debugstr_w(name), debugstr_w(load_path) );
 
-    ret = (SearchPathW( load_path, name, L".exe", buflen, buffer, NULL ) ||
-           /* not found, try without extension in case it is a Unix app */
-           SearchPathW( load_path, name, NULL, buflen, buffer, NULL ));
+    length = SearchPathW( load_path, name, L".exe", buflen, buffer, NULL );
+    if (!length)  /* not found, try without extension in case it is a Unix app */
+        length = SearchPathW( load_path, name, NULL, buflen, buffer, NULL );
+    ret = length && length < buflen;
+    if (length >= buflen) SetLastError( ERROR_FILENAME_EXCED_RANGE );
 
     if (ret)  /* make sure it can be opened, SearchPathW also returns directories */
     {
@@ -144,11 +149,13 @@ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename
 {
     RTL_USER_PROCESS_PARAMETERS *params;
     UNICODE_STRING imageW, curdirW, cmdlineW, titleW, desktopW, runtimeW, newdirW;
-    WCHAR imagepath[MAX_PATH];
+    WCHAR imagepath[CREATE_PROCESS_PATH_LEN];
     WCHAR *envW = env;
 
-    if (!GetLongPathNameW( filename, imagepath, MAX_PATH )) lstrcpynW( imagepath, filename, MAX_PATH );
-    if (!GetFullPathNameW( imagepath, MAX_PATH, imagepath, NULL )) lstrcpynW( imagepath, filename, MAX_PATH );
+    if (!GetLongPathNameW( filename, imagepath, ARRAY_SIZE(imagepath) ))
+        lstrcpynW( imagepath, filename, ARRAY_SIZE(imagepath) );
+    if (!GetFullPathNameW( imagepath, ARRAY_SIZE(imagepath), imagepath, NULL ))
+        lstrcpynW( imagepath, filename, ARRAY_SIZE(imagepath) );
 
     if (env && !(flags & CREATE_UNICODE_ENVIRONMENT))  /* convert environment to unicode */
     {
@@ -531,7 +538,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
                                                       PROCESS_INFORMATION *info, HANDLE *new_token )
 {
     struct _PROC_THREAD_ATTRIBUTE_LIST *attrs = NULL;
-    WCHAR name[MAX_PATH];
+    WCHAR name[CREATE_PROCESS_PATH_LEN];
     WCHAR *p, *tidy_cmdline = cmd_line;
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
     RTL_USER_PROCESS_INFORMATION rtl_info = { 0 };
@@ -706,10 +713,26 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessW( const WCHAR *app_name, WCHAR *cmd_
  */
 BOOL WINAPI SetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS info_class, void *info, DWORD size )
 {
+    char igx_trace[2];
+    BOOL igx_trace_memory_priority = info_class == ProcessMemoryPriority &&
+            GetEnvironmentVariableA( "IGAMECX_PROCESS_MEMORY_PRIORITY_TRACE", igx_trace, sizeof(igx_trace) ) &&
+            igx_trace[0] == '1';
+
+    if (igx_trace_memory_priority)
+        ERR( "iGameCX SetProcessMemoryPriority entry pid=%lu tid=%lu process=%p info=%p size=%lu caller=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), process, info, size, __builtin_return_address(0) );
+
     switch (info_class)
     {
         case ProcessMemoryPriority:
-            return set_ntstatus( NtSetInformationProcess( process, ProcessPagePriority, info, size ));
+        {
+            NTSTATUS status = NtSetInformationProcess( process, ProcessPagePriority, info, size );
+            BOOL ret = set_ntstatus( status );
+            if (igx_trace_memory_priority)
+                ERR( "iGameCX SetProcessMemoryPriority return=%u status=%#lx error=%lu caller=%p\n",
+                     ret, status, GetLastError(), __builtin_return_address(0) );
+            return ret;
+        }
         case ProcessPowerThrottling:
             return set_ntstatus( NtSetInformationProcess( process, ProcessPowerThrottlingState, info, size ));
         case ProcessLeapSecondInfo:
@@ -1068,6 +1091,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process( HANDLE process, PBOOL wow64 )
  */
 BOOL WINAPI GetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS info_class, void *data, DWORD size )
 {
+    char igx_trace[2];
+    BOOL igx_trace_memory_priority = info_class == ProcessMemoryPriority &&
+            GetEnvironmentVariableA( "IGAMECX_PROCESS_MEMORY_PRIORITY_TRACE", igx_trace, sizeof(igx_trace) ) &&
+            igx_trace[0] == '1';
+
+    if (igx_trace_memory_priority)
+        ERR( "iGameCX ProcessMemoryPriority entry pid=%lu tid=%lu process=%p data=%p size=%lu caller=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), process, data, size, __builtin_return_address(0) );
+
     switch (info_class)
     {
         case ProcessMachineTypeInfo:
@@ -1108,6 +1140,9 @@ BOOL WINAPI GetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS inf
             break;
         }
         default:
+            if (igx_trace_memory_priority)
+                ERR( "iGameCX ProcessMemoryPriority return=FALSE error=%lu caller=%p\n",
+                     GetLastError(), __builtin_return_address(0) );
             FIXME("Unsupported information class %d.\n", info_class);
     }
 

@@ -181,6 +181,14 @@ static struct icmp_data **next_free, **next_unused = handle_table;
 
 static void icmp_listen( void *args );
 
+void icmp_close_pipe(void)
+{
+    if (!socket_list_update_pipe[1]) return;
+    close( socket_list_update_pipe[0] );
+    close( socket_list_update_pipe[1] );
+    socket_list_update_pipe[0] = socket_list_update_pipe[1] = 0;
+}
+
 static icmp_handle handle_alloc( struct icmp_data *data )
 {
     struct icmp_data **entry;

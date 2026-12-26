@@ -1,0 +1,7 @@
+/.local/
+/vendor/freetype/
+/vendor/wine/build-*/
+/vendor/gnutls-deps/src-*/
+/vendor/gnutls-deps/prefix-*/
+__pycache__/
+.DS_Store

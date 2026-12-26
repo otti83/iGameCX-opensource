@@ -271,8 +271,9 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
     /* Copied from WCMD_run_program() in programs/cmd/wcmdmain.c */
 
 #define MAXSTRING 8192
+#define START_PATH_BUFFER 1024
 
-    WCHAR  temp[MAX_PATH];
+    WCHAR  temp[START_PATH_BUFFER];
     WCHAR  pathtosearch[MAXSTRING];
     WCHAR *pathposn;
     WCHAR  stemofsearch[MAX_PATH];    /* maximum allowed executable name is
@@ -320,7 +321,7 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
     WINE_TRACE("Searching in '%s' for '%s'\n", wine_dbgstr_w(pathtosearch),
                wine_dbgstr_w(stemofsearch));
     while (pathposn) {
-        WCHAR  thisDir[MAX_PATH] = {'\0'};
+        WCHAR  thisDir[START_PATH_BUFFER] = {'\0'};
         int    length            = 0;
         WCHAR *pos               = NULL;
         BOOL  found             = FALSE;
@@ -356,7 +357,7 @@ static BOOL search_path(const WCHAR *firstParam, WCHAR **full_path)
 
         /* Since you can have eg. ..\.. on the path, need to expand
            to full information                                      */
-        GetFullPathNameW(temp, MAX_PATH, thisDir, NULL);
+        GetFullPathNameW(temp, ARRAY_SIZE(thisDir), thisDir, NULL);
 
         /* 1. If extension supplied, see if that file exists */
         if (thisDir[lstrlenW(thisDir) - 1] != '\\') lstrcatW(thisDir, L"\\");

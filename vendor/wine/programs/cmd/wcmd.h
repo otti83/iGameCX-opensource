@@ -33,6 +33,7 @@
 
 /* msdn specified max for Win XP */
 #define MAXSTRING 8192
+#define WCMD_PATH_BUFFER 1024
 
 /* Data structure to express a redirection */
 typedef struct _CMD_REDIRECTION

@@ -933,7 +933,7 @@ BOOL WCMD_get_fullpath(const WCHAR* in, SIZE_T outsize, WCHAR* out, WCHAR** star
 {
     DWORD ret = GetFullPathNameW(in, outsize, out, start);
     if (!ret) return FALSE;
-    if (ret > outsize)
+    if (ret >= outsize)
     {
         WCMD_output_asis_stderr(WCMD_LoadMessage(WCMD_FILENAMETOOLONG));
         return FALSE;
@@ -1905,7 +1905,7 @@ static RETURN_CODE run_command_file(const WCHAR *file, WCHAR *full_cmdline)
 
 struct search_command
 {
-    WCHAR path[MAX_PATH];
+    WCHAR path[WCMD_PATH_BUFFER];
     BOOL has_path; /* if input has path part (ie cannot be a builtin command) */
     BOOL has_extension; /* if extension was given to input */
     BOOL is_command_file; /* when has_path is set, tells whether its a command file, or an external executable */
@@ -1993,7 +1993,7 @@ static BOOL search_in_pathext(WCHAR *path)
 
 static RETURN_CODE search_command(const WCHAR *command, struct search_command *sc, BOOL fast)
 {
-    WCHAR  temp[MAX_PATH];
+    WCHAR  temp[WCMD_PATH_BUFFER];
     WCHAR  pathtosearch[MAXSTRING];
     WCHAR *pathposn;
     WCHAR  stemofsearch[MAX_PATH];    /* maximum allowed executable name is
@@ -4945,6 +4945,12 @@ static void parse_command_line_parameters(struct cmd_parameters *parameters)
     cmd_line = GetCommandLineW();
     WINE_TRACE("Full commandline '%s'\n", wine_dbgstr_w(cmd_line));
 
+    if (*cmd_line == L'"')
+    {
+        ++cmd_line;
+        while (*cmd_line && *cmd_line != L'"') ++cmd_line;
+        if (*cmd_line) ++cmd_line;
+    }
     while (*cmd_line && *cmd_line != L'/') ++cmd_line;
 
     for (arg = cmd_line; *arg; ++arg)

@@ -43,7 +43,11 @@
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #ifdef __APPLE__
-# include <IOKit/serial/ioss.h>
+# if __has_include(<IOKit/serial/ioss.h>)
+#  include <IOKit/serial/ioss.h>
+# else
+#  define IOSSIOSPEED _IOW('T', 2, speed_t)
+# endif
 #endif
 #ifdef HAVE_SYS_FILIO_H
 # include <sys/filio.h>
@@ -1518,18 +1522,21 @@ NTSTATUS serial_FlushBuffersFile( int fd )
     while (tcdrain( fd ) == -1)
     {
         if (errno != EINTR) return errno_to_status( errno );
+        igx_quit_poll();
     }
     return STATUS_SUCCESS;
 #elif defined(TIOCDRAIN)
     while (ioctl( fd, TIOCDRAIN ) == -1)
     {
         if (errno != EINTR) return errno_to_status( errno );
+        igx_quit_poll();
     }
     return STATUS_SUCCESS;
 #elif defined(TCSBRK)
     while (ioctl( fd, TCSBRK, 1 ) == -1)
     {
         if (errno != EINTR) return errno_to_status( errno );
+        igx_quit_poll();
     }
     return STATUS_SUCCESS;
 #else

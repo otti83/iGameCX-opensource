@@ -18,6 +18,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <unistd.h>
+
 /*
   Important information:
   
@@ -77,6 +79,7 @@
 
 #include "ntgdi_private.h"
 #include "wine/debug.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(bitmap);
 
@@ -1476,22 +1479,51 @@ HBITMAP WINAPI NtGdiCreateDIBSection( HDC hdc, HANDLE section, DWORD offset, con
                                       UINT usage, UINT header_size, ULONG flags,
                                       ULONG_PTR color_space, void **bits )
 {
+    static LONG igx_trace_seq;
     char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     HBITMAP ret = 0;
     BITMAPOBJ *bmp;
     void *mapBits = NULL;
+    const char *igx_trace_env = getenv( "IGAMECX_DIBSECTION_TRACE" );
+    const BOOL igx_trace = igx_trace_env && igx_trace_env[0] == '1' && !igx_trace_env[1];
+    const LONG igx_call = igx_trace ? InterlockedIncrement( &igx_trace_seq ) : 0;
 
     if (bits) *bits = NULL;
-    if (!bitmapinfo_from_user_bitmapinfo( info, bmi, usage, FALSE )) return 0;
-    if (usage > DIB_PAL_COLORS) return 0;
+    if (!bitmapinfo_from_user_bitmapinfo( info, bmi, usage, FALSE ))
+    {
+        if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] pid=%u tid=%p call=%d fail=parse bmi=%p usage=%u section=%p offset=%u\n",
+                                (unsigned int)getpid(), NtCurrentTeb()->ClientId.UniqueThread, igx_call, bmi, usage, section, offset );
+        return 0;
+    }
+    if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] pid=%u tid=%p call=%d normalized width=%d height=%d planes=%u bpp=%u compression=%u sizeImage=%u stride=%u usage=%u section=%p offset=%u\n",
+                            (unsigned int)getpid(), NtCurrentTeb()->ClientId.UniqueThread, igx_call,
+                            info->bmiHeader.biWidth, info->bmiHeader.biHeight,
+                            info->bmiHeader.biPlanes, info->bmiHeader.biBitCount,
+                            info->bmiHeader.biCompression, info->bmiHeader.biSizeImage,
+                            get_dib_stride( info->bmiHeader.biWidth, info->bmiHeader.biBitCount ),
+                            usage, section, offset );
+    if (usage > DIB_PAL_COLORS)
+    {
+        if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=usage value=%u\n", igx_call, usage );
+        return 0;
+    }
     if (info->bmiHeader.biPlanes != 1)
     {
-        if (info->bmiHeader.biPlanes * info->bmiHeader.biBitCount > 16) return 0;
+        if (info->bmiHeader.biPlanes * info->bmiHeader.biBitCount > 16)
+        {
+            if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=planes value=%u bpp=%u\n",
+                                    igx_call, info->bmiHeader.biPlanes, info->bmiHeader.biBitCount );
+            return 0;
+        }
         WARN( "%u planes not properly supported\n", info->bmiHeader.biPlanes );
     }
 
-    if (!(bmp = calloc( 1, sizeof(*bmp) ))) return 0;
+    if (!(bmp = calloc( 1, sizeof(*bmp) )))
+    {
+        if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=calloc bytes=%zu\n", igx_call, sizeof(*bmp) );
+        return 0;
+    }
 
     TRACE("format (%d,%d), planes %d, bpp %d, %s, size %d %s\n",
           info->bmiHeader.biWidth, info->bmiHeader.biHeight,
@@ -1541,21 +1573,44 @@ HBITMAP WINAPI NtGdiCreateDIBSection( HDC hdc, HANDLE section, DWORD offset, con
     {
         LARGE_INTEGER map_offset;
         SIZE_T map_size;
+        NTSTATUS status;
 
         map_offset.QuadPart = offset - (offset % system_info.AllocationGranularity);
         map_size = bmp->dib.dsBmih.biSizeImage + (offset - map_offset.QuadPart);
-        if (NtMapViewOfSection( section, GetCurrentProcess(), &mapBits, zero_bits, 0, &map_offset,
-                                &map_size, ViewShare, 0, PAGE_READWRITE ))
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        {
+            extern NTSTATUS WINAPI igamecx_NtMapViewOfSection_apple(
+                HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T,
+                const LARGE_INTEGER *, SIZE_T *, SECTION_INHERIT, ULONG, ULONG );
+            status = igamecx_NtMapViewOfSection_apple( section, GetCurrentProcess(), &mapBits, zero_bits, 0,
+                                                       &map_offset, &map_size, ViewShare, 0,
+                                                       PAGE_READWRITE );
+        }
+#else
+        status = NtMapViewOfSection( section, GetCurrentProcess(), &mapBits, zero_bits, 0, &map_offset,
+                                     &map_size, ViewShare, 0, PAGE_READWRITE );
+#endif
+        if (status)
+        {
+            if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=map-section status=%#x map_size=%zu map_offset=%s\n",
+                                    igx_call, status, map_size, wine_dbgstr_longlong( map_offset.QuadPart ) );
             goto error;
+        }
         bmp->dib.dsBm.bmBits = (char *)mapBits + (offset - map_offset.QuadPart);
     }
     else
     {
         SIZE_T size = bmp->dib.dsBmih.biSizeImage;
+        NTSTATUS status;
         offset = 0;
-        if (NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
-                                     &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+        status = NtAllocateVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, zero_bits,
+                                          &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+        if (status)
+        {
+            if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=allocate status=%#x requested=%u resulting=%zu zero_bits=%lu\n",
+                                    igx_call, status, bmp->dib.dsBmih.biSizeImage, size, zero_bits );
             goto error;
+        }
     }
     bmp->dib.dshSection = section;
     bmp->dib.dsOffset = offset;
@@ -1563,8 +1618,13 @@ HBITMAP WINAPI NtGdiCreateDIBSection( HDC hdc, HANDLE section, DWORD offset, con
     if ((ret = alloc_gdi_handle( &bmp->obj, NTGDI_OBJ_BITMAP, &dib_funcs )))
     {
         if (bits) *bits = bmp->dib.dsBm.bmBits;
+        if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d success handle=%p bits=%p\n",
+                                igx_call, ret, bmp->dib.dsBm.bmBits );
         return ret;
     }
+
+    if (igx_trace) fprintf( stderr, "[iGameCX P6-206 DIB] call=%d fail=alloc-gdi-handle bits=%p\n",
+                            igx_call, bmp->dib.dsBm.bmBits );
 
     if (section) NtUnmapViewOfSection( GetCurrentProcess(), mapBits );
     else

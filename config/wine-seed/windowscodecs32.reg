@@ -1,0 +1,2390 @@
+WINE REGISTRY Version 2
+;; All keys relative to \Machine
+
+#arch=win64
+
+[Software\\Wow6432Node\\Classes\\CLSID] 0
+#time=0
+@="ClassMoniker"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{00000301-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="PSFactoryBuffer"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{00000301-A8F2-4877-BA0A-FD2B6645FB94}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}] 0
+#time=0
+@="WIC TIFF Encoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{163BCC30-E2E9-4F0B-961D-A3E9FDB788A3}"
+"FileExtensions"=".tiff,.tif"
+"FriendlyName"="TIFF Encoder"
+"MimeTypes"="image/tiff,image/tif"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{0CE7A4A6-03E8-4A60-9D15-282EF32EE7DA}] 0
+#time=0
+"CLSID"="{0CE7A4A6-03E8-4A60-9D15-282EF32EE7DA}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{1767B93A-B021-44EA-920F-863C11F4F768}] 0
+#time=0
+"CLSID"="{1767B93A-B021-44EA-920F-863C11F4F768}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{32557D3B-69DC-4F95-836E-F5972B2F6159}] 0
+#time=0
+"CLSID"="{32557D3B-69DC-4F95-836E-F5972B2F6159}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{3692CA39-E082-4350-9E1F-3704CB083CD5}] 0
+#time=0
+"CLSID"="{3692CA39-E082-4350-9E1F-3704CB083CD5}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{3697790B-223B-484E-9925-C4869218F17A}] 0
+#time=0
+"CLSID"="{3697790B-223B-484E-9925-C4869218F17A}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}] 0
+#time=0
+"CLSID"="{41070793-59E4-479A-A1F7-954ADC2EF5FC}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{4B59AFCC-B8C3-408A-B670-89E5FAB6FDA7}] 0
+#time=0
+"CLSID"="{4B59AFCC-B8C3-408A-B670-89E5FAB6FDA7}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{699745C2-5066-4B82-A8E3-D40478DBEC8C}] 0
+#time=0
+"CLSID"="{699745C2-5066-4B82-A8E3-D40478DBEC8C}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{7447A267-0015-42C8-A8F1-FB3B94C68361}] 0
+#time=0
+"CLSID"="{7447A267-0015-42C8-A8F1-FB3B94C68361}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{877A0BB7-A313-4491-87B5-2E6D0594F520}] 0
+#time=0
+"CLSID"="{877A0BB7-A313-4491-87B5-2E6D0594F520}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{8F914656-9D0A-4EB2-9019-0BF96D8A9EE6}] 0
+#time=0
+"CLSID"="{8F914656-9D0A-4EB2-9019-0BF96D8A9EE6}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{B92E345D-F52D-41F3-B562-081BC772E3B9}] 0
+#time=0
+"CLSID"="{B92E345D-F52D-41F3-B562-081BC772E3B9}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{D9403860-297F-4A49-BF9B-77898150A442}] 0
+#time=0
+"CLSID"="{D9403860-297F-4A49-BF9B-77898150A442}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{D94EDF02-EFE5-4F0D-85C8-F5A68B3000B1}] 0
+#time=0
+"CLSID"="{D94EDF02-EFE5-4F0D-85C8-F5A68B3000B1}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{DDE33513-774E-4BCD-AE79-02F4ADFE62FC}] 0
+#time=0
+"CLSID"="{DDE33513-774E-4BCD-AE79-02F4ADFE62FC}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}\\Instance\\{F90B5F36-367B-402A-9DD1-BC0FD59D8F62}] 0
+#time=0
+"CLSID"="{F90B5F36-367B-402A-9DD1-BC0FD59D8F62}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05EC7C2B-F1E6-4961-AD46-E1CC810A87D2}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000010
+"ChannelCount"=dword:00000004
+"FriendlyName"="16bpp BGRA5551"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{05EC7C2B-F1E6-4961-AD46-E1CC810A87D2}\\ChannelMasks] 0
+#time=0
+"0"=hex:1f,00
+"1"=hex:e0,03
+"2"=hex:00,7c
+"3"=hex:00,80
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0CE7A4A6-03E8-4A60-9D15-282EF32EE7DA}] 0
+#time=0
+@="WIC Png bKGD Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk bKGD Reader"
+"MetadataFormat"="{E14D3571-6B47-4DEA-B60A-87CE0A78DFB7}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0CE7A4A6-03E8-4A60-9D15-282EF32EE7DA}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:62,4b,47,44
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{0CE7A4A6-03E8-4A60-9D15-282EF32EE7DA}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{114F5598-0B22-40A0-86A1-C83EA495ADBD}] 0
+#time=0
+@="WIC GIF Encoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}"
+"FileExtensions"=".gif"
+"FriendlyName"="GIF Encoder"
+"MimeTypes"="image/gif"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{114F5598-0B22-40A0-86A1-C83EA495ADBD}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{114F5598-0B22-40A0-86A1-C83EA495ADBD}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1767B93A-B021-44EA-920F-863C11F4F768}] 0
+#time=0
+@="WIC Application Extension Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Application Extension Reader"
+"MetadataFormat"="{2E043DC2-C967-4E05-875E-618BF67E85C3}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1767B93A-B021-44EA-920F-863C11F4F768}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\0] 0
+#time=0
+"Mask"=hex:ff,ff,ff
+"Pattern"=hex:21,ff,0b
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1767B93A-B021-44EA-920F-863C11F4F768}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}] 0
+#time=0
+@="WIC JPEG Encoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{19E4A5AA-5662-4FC5-A0C0-1758028E1057}"
+"FileExtensions"=".jpeg,.jpe,.jpg,.jfif,.exif"
+"FriendlyName"="JPEG Encoder"
+"MimeTypes"="image/jpeg,image/jpe,image/jpg"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}] 0
+#time=0
+@="WIC Default Format Converter"
+"Author"="The Wine Project"
+"FriendlyName"="Default Pixel Format Converter"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{05EC7C2B-F1E6-4961-AD46-E1CC810A87D2}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{3CC4A650-A527-4D37-A916-3142C7EBEDBA}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90D}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{D98C6B95-3EFE-47D6-BB25-EB1748AB0CF1}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}\\PixelFormats\\{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1AB78400-B5A3-4D91-8ACE-33FCD1499BE6}] 0
+#time=0
+@="WIC Png tIME Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Png tIME Metadata Writer"
+"MetadataFormat"="{6B00AE2D-E24B-460A-98B6-878BD03072FD}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1AB78400-B5A3-4D91-8ACE-33FCD1499BE6}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}] 0
+#time=0
+@="WIC PNG Encoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}"
+"FileExtensions"=".png"
+"FriendlyName"="PNG Encoder"
+"MimeTypes"="image/png"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{27949969-876A-41D7-9447-568F6A35A4DC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{05EC7C2B-F1E6-4961-AD46-E1CC810A87D2}] 0
+#time=0
+"CLSID"="{05EC7C2B-F1E6-4961-AD46-E1CC810A87D2}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{3CC4A650-A527-4D37-A916-3142C7EBEDBA}] 0
+#time=0
+"CLSID"="{3CC4A650-A527-4D37-A916-3142C7EBEDBA}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC901}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC902}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC903}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC904}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC905}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC906}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC907}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC908}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC909}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90A}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90C}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90D}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90D}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90E}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC90F}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC910}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC911}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC915}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC916}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC917}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC919}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC91A}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC91A}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC91B}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC91B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC91C}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{6FDDC324-4E03-4BFE-B185-3D77768DC91F}] 0
+#time=0
+"CLSID"="{6FDDC324-4E03-4BFE-B185-3D77768DC91F}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{D98C6B95-3EFE-47D6-BB25-EB1748AB0CF1}] 0
+#time=0
+"CLSID"="{D98C6B95-3EFE-47D6-BB25-EB1748AB0CF1}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}] 0
+#time=0
+"CLSID"="{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}\\Instance\\{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}] 0
+#time=0
+"CLSID"="{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}] 0
+#time=0
+@="WIC Imaging Factory 2"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{32557D3B-69DC-4F95-836E-F5972B2F6159}] 0
+#time=0
+@="WIC Comment Extension Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Comment Extension Reader"
+"MetadataFormat"="{C4B6E0E0-CFB4-4AD3-AB33-9AAD2355A34A}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{32557D3B-69DC-4F95-836E-F5972B2F6159}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\0] 0
+#time=0
+"Mask"=hex:ff,ff
+"Pattern"=hex:21,fe
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{32557D3B-69DC-4F95-836E-F5972B2F6159}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3692CA39-E082-4350-9E1F-3704CB083CD5}] 0
+#time=0
+@="WIC Png gAMA Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk gAMA Reader"
+"MetadataFormat"="{F00935A5-1D5D-4CD1-81B2-9324D7ECA781}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3692CA39-E082-4350-9E1F-3704CB083CD5}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:67,41,4d,41
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3692CA39-E082-4350-9E1F-3704CB083CD5}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3697790B-223B-484E-9925-C4869218F17A}] 0
+#time=0
+@="WIC Gps Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Gps Reader"
+"MetadataFormat"="{7134AB8A-9351-44AD-AF62-448DB6B502EC}"
+"RequiresFullStream"=dword:00000001
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3697790B-223B-484E-9925-C4869218F17A}\\Containers\\{537396C6-2D8A-4BB6-9BF8-2F0A8E2A3ADF}\\0] 0
+#time=0
+"Mask"=hex:00
+"Pattern"=hex:00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3697790B-223B-484E-9925-C4869218F17A}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}] 0
+#time=0
+@="WIC GIF Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}"
+"FileExtensions"=".gif"
+"FriendlyName"="GIF Decoder"
+"MimeTypes"="image/gif"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000006
+"Mask"=hex:ff,ff,ff,ff,ff,ff
+"Pattern"=hex:47,49,46,38,37,61
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}\\Patterns\\1] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000006
+"Mask"=hex:ff,ff,ff,ff,ff,ff
+"Pattern"=hex:47,49,46,38,39,61
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}] 0
+#time=0
+@="WIC PNG Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}"
+"FileExtensions"=".png"
+"FriendlyName"="PNG Decoder"
+"MimeTypes"="image/png"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{389EA17B-5078-4CDE-B6EF-25C15175C751}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000008
+"Mask"=hex:ff,ff,ff,ff,ff,ff,ff,ff
+"Pattern"=hex:89,50,4e,47,0d,0a,1a,0a
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3CC4A650-A527-4D37-A916-3142C7EBEDBA}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000004
+"FriendlyName"="32bpp PRGBA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3CC4A650-A527-4D37-A916-3142C7EBEDBA}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+"3"=hex:00,00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}] 0
+#time=0
+@="WIC LSD Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Logical Screen Descriptor Reader"
+"MetadataFormat"="{E256031E-6299-4929-B98D-5AC884AFBA92}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\0] 0
+#time=0
+"Mask"=hex:ff,ff,ff,ff,ff,ff
+"Pattern"=hex:47,49,46,38,37,61
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\1] 0
+#time=0
+"Mask"=hex:ff,ff,ff,ff,ff,ff
+"Pattern"=hex:47,49,46,38,39,61
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{4B59AFCC-B8C3-408A-B670-89E5FAB6FDA7}] 0
+#time=0
+@="WIC Png tEXt Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk tEXt Reader"
+"MetadataFormat"="{568D8936-C0A9-4923-905D-DF2B38238FBC}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{4B59AFCC-B8C3-408A-B670-89E5FAB6FDA7}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:74,45,58,74
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{4B59AFCC-B8C3-408A-B670-89E5FAB6FDA7}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{68E3F2FD-31AE-4441-BB6A-FD7047525F90}] 0
+#time=0
+@="WIC Png bKGD Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Png bKGD Metadata Writer"
+"MetadataFormat"="{E14D3571-6B47-4DEA-B60A-87CE0A78DFB7}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{68E3F2FD-31AE-4441-BB6A-FD7047525F90}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{699745C2-5066-4B82-A8E3-D40478DBEC8C}] 0
+#time=0
+@="WIC Unknown Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Unknown Metadata Reader"
+"MetadataFormat"="{A45E592F-9078-4A7C-ADB5-4EDC4FD61B1F}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{699745C2-5066-4B82-A8E3-D40478DBEC8C}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}] 0
+#time=0
+@="WIC BMP Encoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{0AF1D87E-FCFE-4188-BDEB-A7906471CBE3}"
+"FileExtensions"=".bmp,.dib,.rle"
+"FriendlyName"="BMP Encoder"
+"MimeTypes"="image/bmp"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{69BE8BB4-D66D-47C8-865A-ED1589433782}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Apartment"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}] 0
+#time=0
+@="WIC BMP Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{0AF1D87E-FCFE-4188-BDEB-A7906471CBE3}"
+"FileExtensions"=".bmp,.dib,.rle"
+"FriendlyName"="BMP Decoder"
+"MimeTypes"="image/bmp"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6B462062-7CBF-400D-9FDB-813DD10F2778}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000002
+"Mask"=hex:ff,ff
+"Pattern"=hex:42,4d
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000001
+"ChannelCount"=dword:00000001
+"FriendlyName"="1bpp Indexed"
+"NumericRepresentation"=dword:00000001
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}\\ChannelMasks] 0
+#time=0
+"0"=hex:01
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000002
+"ChannelCount"=dword:00000001
+"FriendlyName"="2bpp Indexed"
+"NumericRepresentation"=dword:00000001
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}\\ChannelMasks] 0
+#time=0
+"0"=hex:03
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000004
+"ChannelCount"=dword:00000001
+"FriendlyName"="4bpp Indexed"
+"NumericRepresentation"=dword:00000001
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}\\ChannelMasks] 0
+#time=0
+"0"=hex:0f
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000008
+"ChannelCount"=dword:00000001
+"FriendlyName"="8bpp Indexed"
+"NumericRepresentation"=dword:00000001
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000001
+"ChannelCount"=dword:00000001
+"FriendlyName"="Black and White"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}\\ChannelMasks] 0
+#time=0
+"0"=hex:01
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000002
+"ChannelCount"=dword:00000001
+"FriendlyName"="2bpp Grayscale"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC906}\\ChannelMasks] 0
+#time=0
+"0"=hex:03
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000004
+"ChannelCount"=dword:00000001
+"FriendlyName"="4bpp Grayscale"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}\\ChannelMasks] 0
+#time=0
+"0"=hex:0f
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000008
+"ChannelCount"=dword:00000001
+"FriendlyName"="8bpp Grayscale"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000010
+"ChannelCount"=dword:00000003
+"FriendlyName"="16bpp BGR555"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}\\ChannelMasks] 0
+#time=0
+"0"=hex:1f,00
+"1"=hex:e0,03
+"2"=hex:00,7c
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000010
+"ChannelCount"=dword:00000003
+"FriendlyName"="16bpp BGR565"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}\\ChannelMasks] 0
+#time=0
+"0"=hex:1f,00
+"1"=hex:e0,07
+"2"=hex:00,f8
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000010
+"ChannelCount"=dword:00000001
+"FriendlyName"="16bpp Grayscale"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000018
+"ChannelCount"=dword:00000003
+"FriendlyName"="24bpp BGR"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00
+"1"=hex:00,ff,00
+"2"=hex:00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90D}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000018
+"ChannelCount"=dword:00000003
+"FriendlyName"="24bpp RGB"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90D}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00
+"1"=hex:00,ff,00
+"2"=hex:00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000003
+"FriendlyName"="32bpp BGR"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000004
+"FriendlyName"="32bpp BGRA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+"3"=hex:00,00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000004
+"FriendlyName"="32bpp PBGRA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+"3"=hex:00,00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000001
+"FriendlyName"="32bpp GrayFloat"
+"NumericRepresentation"=dword:00000005
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000030
+"ChannelCount"=dword:00000003
+"FriendlyName"="48bpp RGB"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,00,00,00,00
+"1"=hex:00,00,ff,ff,00,00
+"2"=hex:00,00,00,00,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000040
+"ChannelCount"=dword:00000004
+"FriendlyName"="64bpp RGBA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,00,00,00,00,00,00
+"1"=hex:00,00,ff,ff,00,00,00,00
+"2"=hex:00,00,00,00,ff,ff,00,00
+"3"=hex:00,00,00,00,00,00,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000040
+"ChannelCount"=dword:00000004
+"FriendlyName"="64bpp PRGBA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,00,00,00,00,00,00
+"1"=hex:00,00,ff,ff,00,00,00,00
+"2"=hex:00,00,00,00,ff,ff,00,00
+"3"=hex:00,00,00,00,00,00,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000080
+"ChannelCount"=dword:00000004
+"FriendlyName"="128bpp RGBAFloat"
+"NumericRepresentation"=dword:00000005
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,ff,ff,00,00,00,00,00,00,00,00,00,00,00,00
+"1"=hex:00,00,00,00,ff,ff,ff,ff,00,00,00,00,00,00,00,00
+"2"=hex:00,00,00,00,00,00,00,00,ff,ff,ff,ff,00,00,00,00
+"3"=hex:00,00,00,00,00,00,00,00,00,00,00,00,ff,ff,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91A}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000080
+"ChannelCount"=dword:00000004
+"FriendlyName"="128bpp PRGBAFloat"
+"NumericRepresentation"=dword:00000005
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91A}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,ff,ff,00,00,00,00,00,00,00,00,00,00,00,00
+"1"=hex:00,00,00,00,ff,ff,ff,ff,00,00,00,00,00,00,00,00
+"2"=hex:00,00,00,00,00,00,00,00,ff,ff,ff,ff,00,00,00,00
+"3"=hex:00,00,00,00,00,00,00,00,00,00,00,00,ff,ff,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91B}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000080
+"ChannelCount"=dword:00000003
+"FriendlyName"="128bpp RGBFloat"
+"NumericRepresentation"=dword:00000005
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91B}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,ff,ff,00,00,00,00,00,00,00,00,00,00,00,00
+"1"=hex:00,00,00,00,ff,ff,ff,ff,00,00,00,00,00,00,00,00
+"2"=hex:00,00,00,00,00,00,00,00,ff,ff,ff,ff,00,00,00,00
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000004
+"FriendlyName"="32bpp CMYK"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+"3"=hex:00,00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91F}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000040
+"ChannelCount"=dword:00000004
+"FriendlyName"="64bpp CMYK"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6FDDC324-4E03-4BFE-B185-3D77768DC91F}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,00,00,00,00,00,00
+"1"=hex:00,00,ff,ff,00,00,00,00
+"2"=hex:00,00,00,00,ff,ff,00,00
+"3"=hex:00,00,00,00,00,00,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7447A267-0015-42C8-A8F1-FB3B94C68361}] 0
+#time=0
+@="WIC IMD Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Image Descriptor Reader"
+"MetadataFormat"="{BD2BB086-4D52-48DD-9677-DB483E85AE8F}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7447A267-0015-42C8-A8F1-FB3B94C68361}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\0] 0
+#time=0
+"DataOffset"=dword:00000001
+"Mask"=hex:ff
+"Pattern"=hex:2c
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7447A267-0015-42C8-A8F1-FB3B94C68361}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7835EAE8-BF14-49D1-93CE-533A407B2248}\\Instance\\{1A3F11DC-B514-4B17-8C5F-2154513852F1}] 0
+#time=0
+"CLSID"="{1A3F11DC-B514-4B17-8C5F-2154513852F1}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}] 0
+#time=0
+"CLSID"="{381DDA3C-9CE9-4834-A23E-1F98F8FC52BE}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{389EA17B-5078-4CDE-B6EF-25C15175C751}] 0
+#time=0
+"CLSID"="{389EA17B-5078-4CDE-B6EF-25C15175C751}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{6B462062-7CBF-400D-9FDB-813DD10F2778}] 0
+#time=0
+"CLSID"="{6B462062-7CBF-400D-9FDB-813DD10F2778}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{9053699F-A341-429D-9E90-EE437CF80C73}] 0
+#time=0
+"CLSID"="{9053699F-A341-429D-9E90-EE437CF80C73}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}] 0
+#time=0
+"CLSID"="{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}] 0
+#time=0
+"CLSID"="{A26CEC36-234C-4950-AE16-E34AACE71D0D}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}] 0
+#time=0
+"CLSID"="{B54E85D9-FE23-499F-8B88-6ACEA713752B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{7ED96837-96F0-4812-B211-F13C24117ED3}\\Instance\\{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}] 0
+#time=0
+"CLSID"="{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{877A0BB7-A313-4491-87B5-2E6D0594F520}] 0
+#time=0
+@="WIC Png hIST Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk hIST Reader"
+"MetadataFormat"="{C59A82DA-DB74-48A4-BD6A-B69C4931EF95}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{877A0BB7-A313-4491-87B5-2E6D0594F520}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:68,49,53,54
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{877A0BB7-A313-4491-87B5-2E6D0594F520}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{8F914656-9D0A-4EB2-9019-0BF96D8A9EE6}] 0
+#time=0
+@="WIC Ifd Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Ifd Reader"
+"MetadataFormat"="{537396C6-2D8A-4BB6-9BF8-2F0A8E2A3ADF}"
+"RequiresFullStream"=dword:00000001
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{8F914656-9D0A-4EB2-9019-0BF96D8A9EE6}\\Containers\\{163BCC30-E2E9-4F0B-961D-A3E9FDB788A3}\\0] 0
+#time=0
+"Mask"=hex:00
+"Pattern"=hex:00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{8F914656-9D0A-4EB2-9019-0BF96D8A9EE6}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9053699F-A341-429D-9E90-EE437CF80C73}] 0
+#time=0
+@="WIC DDS Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{9967CB95-2E85-4AC8-8CA2-83D7CCD425C9}"
+"FileExtensions"=".dds"
+"FriendlyName"="DDS Decoder"
+"MimeTypes"="image/vnd.ms-dds"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9053699F-A341-429D-9E90-EE437CF80C73}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9053699F-A341-429D-9E90-EE437CF80C73}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9053699F-A341-429D-9E90-EE437CF80C73}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:44,44,53,20
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}] 0
+#time=0
+@="WIC JPEG Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{19E4A5AA-5662-4FC5-A0C0-1758028E1057}"
+"FileExtensions"=".jpeg,.jpe,.jpg,.jfif,.exif"
+"FriendlyName"="JPEG Decoder"
+"MimeTypes"="image/jpeg,image/jpe,image/jpg"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{9456A480-E88B-43EA-9E73-0B2D9B71B1CA}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000002
+"Mask"=hex:ff,ff
+"Pattern"=hex:ff,d8
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A09CCA86-27BA-4F39-9053-121FA4DC08FC}] 0
+#time=0
+@="WIC Unknown Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Unknown Metadata Writer"
+"MetadataFormat"="{A45E592F-9078-4A7C-ADB5-4EDC4FD61B1F}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A09CCA86-27BA-4F39-9053-121FA4DC08FC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}] 0
+#time=0
+"Author"="The Wine Project"
+"ContainerFormat"="{57A37CAA-367A-4540-916B-F183C5093A4B}"
+"FileExtensions"=".jxr;.hdp;.wdp"
+"FriendlyName"="JPEG-XR Decoder"
+"MimeTypes"="image/jxr"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC909}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90D}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC912}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC913}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC914}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC918}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91D}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC92C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC92D}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93D}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC93F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:49,49,bc,00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A26CEC36-234C-4950-AE16-E34AACE71D0D}\\Patterns\\1] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:49,49,bc,01
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A61DDE94-66CE-4AC1-881B-71680588895E}] 0
+#time=0
+@="WIC DDS Encoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A61DDE94-66CE-4AC1-881B-71680588895E}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{1AB78400-B5A3-4D91-8ACE-33FCD1499BE6}] 0
+#time=0
+"CLSID"="{1AB78400-B5A3-4D91-8ACE-33FCD1499BE6}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{68E3F2FD-31AE-4441-BB6A-FD7047525F90}] 0
+#time=0
+"CLSID"="{68E3F2FD-31AE-4441-BB6A-FD7047525F90}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{A09CCA86-27BA-4F39-9053-121FA4DC08FC}] 0
+#time=0
+"CLSID"="{A09CCA86-27BA-4F39-9053-121FA4DC08FC}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{B1EBFC28-C9BD-47A2-8D33-B948769777A7}] 0
+#time=0
+"CLSID"="{B1EBFC28-C9BD-47A2-8D33-B948769777A7}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{C9A14CDA-C339-460B-9078-D4DEBCFABE91}] 0
+#time=0
+"CLSID"="{C9A14CDA-C339-460B-9078-D4DEBCFABE91}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{CB8C13E4-62B5-4C96-A48B-6BA6ACE39C76}] 0
+#time=0
+"CLSID"="{CB8C13E4-62B5-4C96-A48B-6BA6ACE39C76}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{ABE3B9A4-257D-4B97-BD1A-294AF496222E}\\Instance\\{EE366069-1832-420F-B381-0479AD066F19}] 0
+#time=0
+"CLSID"="{EE366069-1832-420F-B381-0479AD066F19}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{AC757296-3522-4E11-9862-C17BE5A1767E}\\Instance\\{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}] 0
+#time=0
+"CLSID"="{0131BE10-2001-4C5F-A9B0-CC88FAB64CE8}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{AC757296-3522-4E11-9862-C17BE5A1767E}\\Instance\\{114F5598-0B22-40A0-86A1-C83EA495ADBD}] 0
+#time=0
+"CLSID"="{114F5598-0B22-40A0-86A1-C83EA495ADBD}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{AC757296-3522-4E11-9862-C17BE5A1767E}\\Instance\\{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}] 0
+#time=0
+"CLSID"="{1A34F5C1-4A5A-46DC-B644-1F4567E7A676}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{AC757296-3522-4E11-9862-C17BE5A1767E}\\Instance\\{27949969-876A-41D7-9447-568F6A35A4DC}] 0
+#time=0
+"CLSID"="{27949969-876A-41D7-9447-568F6A35A4DC}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{AC757296-3522-4E11-9862-C17BE5A1767E}\\Instance\\{69BE8BB4-D66D-47C8-865A-ED1589433782}] 0
+#time=0
+"CLSID"="{69BE8BB4-D66D-47C8-865A-ED1589433782}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B1EBFC28-C9BD-47A2-8D33-B948769777A7}] 0
+#time=0
+@="WIC Ifd Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Ifd Metadata Writer"
+"MetadataFormat"="{537396C6-2D8A-4BB6-9BF8-2F0A8E2A3ADF}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B1EBFC28-C9BD-47A2-8D33-B948769777A7}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}] 0
+#time=0
+@="WIC TIFF Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{163BCC30-E2E9-4F0B-961D-A3E9FDB788A3}"
+"FileExtensions"=".tiff,.tif"
+"FriendlyName"="TIFF Decoder"
+"MimeTypes"="image/tiff,image/tif"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC901}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC902}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC903}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC904}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC905}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC907}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC908}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90B}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90E}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC910}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC911}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC915}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC916}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC917}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC919}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91A}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91C}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC91F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Formats\\{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:49,49,2a,00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B54E85D9-FE23-499F-8B88-6ACEA713752B}\\Patterns\\1] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:4d,4d,00,2a
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B92E345D-F52D-41F3-B562-081BC772E3B9}] 0
+#time=0
+@="WIC GCE Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Graphic Control Extension Reader"
+"MetadataFormat"="{2A25CAD8-DEEB-4C69-A788-0EC2266DCAFD}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B92E345D-F52D-41F3-B562-081BC772E3B9}\\Containers\\{1F8A5601-7D4D-4CBD-9C82-1BC8D4EEB9A5}\\0] 0
+#time=0
+"DataOffset"=dword:00000003
+"Mask"=hex:ff,ff,ff
+"Pattern"=hex:21,f9,04
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{B92E345D-F52D-41F3-B562-081BC772E3B9}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}] 0
+#time=0
+@="WIC ICO Decoder"
+"Author"="The Wine Project"
+"ContainerFormat"="{A3A860C4-338F-4C17-919A-FBA4B5628F21}"
+"FileExtensions"=".ico,.icon"
+"FriendlyName"="ICO Decoder"
+"MimeTypes"="image/ico,image/x-icon"
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}\\Formats\\{6FDDC324-4E03-4BFE-B185-3D77768DC90F}] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C61BFCDF-2E0F-4AAD-A8D7-E06BAFEBCDFE}\\Patterns\\0] 0
+#time=0
+"EndOfStream"=dword:00000000
+"Length"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:00,00,01,00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C9A14CDA-C339-460B-9078-D4DEBCFABE91}] 0
+#time=0
+@="WIC Exif Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Exif Metadata Writer"
+"MetadataFormat"="{1C3C4F9D-B84A-467D-9493-36CFBD59EA57}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C9A14CDA-C339-460B-9078-D4DEBCFABE91}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{CACAF262-9370-4615-A13B-9F5539DA4C0A}] 0
+#time=0
+@="WIC Imaging Factory"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{CACAF262-9370-4615-A13B-9F5539DA4C0A}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{CB8C13E4-62B5-4C96-A48B-6BA6ACE39C76}] 0
+#time=0
+@="WIC Gps Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="Gps Metadata Writer"
+"MetadataFormat"="{7134AB8A-9351-44AD-AF62-448DB6B502EC}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{CB8C13E4-62B5-4C96-A48B-6BA6ACE39C76}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D9403860-297F-4A49-BF9B-77898150A442}] 0
+#time=0
+@="WIC Exif Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Exif Reader"
+"MetadataFormat"="{1C3C4F9D-B84A-467D-9493-36CFBD59EA57}"
+"RequiresFullStream"=dword:00000001
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D9403860-297F-4A49-BF9B-77898150A442}\\Containers\\{537396C6-2D8A-4BB6-9BF8-2F0A8E2A3ADF}\\0] 0
+#time=0
+"Mask"=hex:00
+"Pattern"=hex:00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D9403860-297F-4A49-BF9B-77898150A442}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D94EDF02-EFE5-4F0D-85C8-F5A68B3000B1}] 0
+#time=0
+@="WIC Png tIME Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk tIME Reader"
+"MetadataFormat"="{6B00AE2D-E24B-460A-98B6-878BD03072FD}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D94EDF02-EFE5-4F0D-85C8-F5A68B3000B1}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:74,49,4d,45
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D94EDF02-EFE5-4F0D-85C8-F5A68B3000B1}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D98C6B95-3EFE-47D6-BB25-EB1748AB0CF1}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000003
+"FriendlyName"="32bpp RGB"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{D98C6B95-3EFE-47D6-BB25-EB1748AB0CF1}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{DDE33513-774E-4BCD-AE79-02F4ADFE62FC}] 0
+#time=0
+@="WIC App1 Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="App1 Reader"
+"MetadataFormat"="{8FD3DFC3-F951-492B-817F-69C2E6D9A5B0}"
+"RequiresFullStream"=dword:00000001
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{DDE33513-774E-4BCD-AE79-02F4ADFE62FC}\\Containers\\{19E4A5AA-5662-4FC5-A0C0-1758028E1057}\\0] 0
+#time=0
+"Mask"=hex:00
+"Pattern"=hex:00
+"Position"=dword:00000000
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{DDE33513-774E-4BCD-AE79-02F4ADFE62FC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000060
+"ChannelCount"=dword:00000003
+"FriendlyName"="96bpp RGBFloat"
+"NumericRepresentation"=dword:00000005
+"SupportsTransparency"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{E3FED78F-E8DB-4ACF-84C1-E97F6136B327}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,ff,ff,ff,00,00,00,00,00,00,00,00
+"1"=hex:00,00,00,00,ff,ff,ff,ff,00,00,00,00
+"2"=hex:00,00,00,00,00,00,00,00,ff,ff,ff,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{EE366069-1832-420F-B381-0479AD066F19}] 0
+#time=0
+@="WIC App1 Metadata Writer"
+"Author"="The Wine Project"
+"FriendlyName"="App1 Metadata Writer"
+"MetadataFormat"="{8FD3DFC3-F951-492B-817F-69C2E6D9A5B0}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{EE366069-1832-420F-B381-0479AD066F19}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}] 0
+#time=0
+"Author"="The Wine Project"
+"BitLength"=dword:00000020
+"ChannelCount"=dword:00000004
+"FriendlyName"="32bpp RGBA"
+"NumericRepresentation"=dword:00000002
+"SupportsTransparency"=dword:00000001
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F5C7AD2D-6A8D-43DD-A7A8-A29935261AE9}\\ChannelMasks] 0
+#time=0
+"0"=hex:ff,00,00,00
+"1"=hex:00,ff,00,00
+"2"=hex:00,00,ff,00
+"3"=hex:00,00,00,ff
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F90B5F36-367B-402A-9DD1-BC0FD59D8F62}] 0
+#time=0
+@="WIC Png cHRM Metadata Reader"
+"Author"="The Wine Project"
+"FriendlyName"="Chunk cHRM Reader"
+"MetadataFormat"="{9DB3655B-2842-44B3-8067-12E9B375556A}"
+"RequiresFullStream"=dword:00000000
+"SpecVersion"="1.0.0.0"
+"SupportsPadding"=dword:00000000
+"Vendor"="{F0E749CA-EDEF-4589-A73A-EE0E626A2A2B}"
+"Version"="1.0.0.0"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F90B5F36-367B-402A-9DD1-BC0FD59D8F62}\\Containers\\{1B7CFAF4-713F-473C-BBCD-6137425FAEAF}\\0] 0
+#time=0
+"DataOffset"=dword:00000004
+"Mask"=hex:ff,ff,ff,ff
+"Pattern"=hex:63,48,52,4d
+"Position"=dword:00000004
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F90B5F36-367B-402A-9DD1-BC0FD59D8F62}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\\Instance\\{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}] 0
+#time=0
+"CLSID"="{05AF94D8-7174-4CD2-BE4A-4124B80EE4B8}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\\Instance\\{2B46E70F-CDA7-473E-89F6-DC9630A2390B}] 0
+#time=0
+"CLSID"="{2B46E70F-CDA7-473E-89F6-DC9630A2390B}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\\Instance\\{7835EAE8-BF14-49D1-93CE-533A407B2248}] 0
+#time=0
+"CLSID"="{7835EAE8-BF14-49D1-93CE-533A407B2248}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\\Instance\\{7ED96837-96F0-4812-B211-F13C24117ED3}] 0
+#time=0
+"CLSID"="{7ED96837-96F0-4812-B211-F13C24117ED3}"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{FAE3D380-FEA4-4623-8C75-C6B61110B681}\\Instance\\{AC757296-3522-4E11-9862-C17BE5A1767E}] 0
+#time=0
+"CLSID"="{AC757296-3522-4E11-9862-C17BE5A1767E}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000040-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICPalette"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000040-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="13"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000040-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000103-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmapEncoder"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000103-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="13"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000103-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000105-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmapFrameEncode"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000105-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="14"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000105-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000120-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmapSource"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000120-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="8"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000120-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000121-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmap"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000121-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="11"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000121-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000123-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmapLock"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000123-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="7"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000123-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000301-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICFormatConverter"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000301-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="10"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000301-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000302-A8F2-4877-BA0A-FD2B6645FB94}] 0
+#time=0
+@="IWICBitmapScaler"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000302-A8F2-4877-BA0A-FD2B6645FB94}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{00000302-A8F2-4877-BA0A-FD2B6645FB94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{135FF860-22B7-4DDF-B0F6-218F4F299A43}] 0
+#time=0
+@="IWICStream"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{135FF860-22B7-4DDF-B0F6-218F4F299A43}\\NumMethods] 0
+#time=0
+@="18"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{135FF860-22B7-4DDF-B0F6-218F4F299A43}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{23BC3F0A-698B-4357-886B-F24D50671334}] 0
+#time=0
+@="IWICComponentInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{23BC3F0A-698B-4357-886B-F24D50671334}\\NumMethods] 0
+#time=0
+@="11"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{23BC3F0A-698B-4357-886B-F24D50671334}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{30989668-E1C9-4597-B395-458EEDB808DF}] 0
+#time=0
+@="IWICMetadataQueryReader"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{30989668-E1C9-4597-B395-458EEDB808DF}\\NumMethods] 0
+#time=0
+@="7"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{30989668-E1C9-4597-B395-458EEDB808DF}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3B16811B-6A43-4EC9-A813-3D930C13B940}] 0
+#time=0
+@="IWICBitmapFrameDecode"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3B16811B-6A43-4EC9-A813-3D930C13B940}\\NumMethods] 0
+#time=0
+@="11"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3B16811B-6A43-4EC9-A813-3D930C13B940}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3C613A02-34B2-44EA-9A7C-45AEA9C6FD6D}] 0
+#time=0
+@="IWICColorContext"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3C613A02-34B2-44EA-9A7C-45AEA9C6FD6D}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3C613A02-34B2-44EA-9A7C-45AEA9C6FD6D}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3D4C0C61-18A4-41E4-BD80-481A4FC9F464}] 0
+#time=0
+@="IWICDdsFrameDecode"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3D4C0C61-18A4-41E4-BD80-481A4FC9F464}\\NumMethods] 0
+#time=0
+@="6"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{3D4C0C61-18A4-41E4-BD80-481A4FC9F464}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{409CD537-8532-40CB-9774-E2FEB2DF4E9C}] 0
+#time=0
+@="IWICDdsDecoder"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{409CD537-8532-40CB-9774-E2FEB2DF4E9C}\\NumMethods] 0
+#time=0
+@="5"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{409CD537-8532-40CB-9774-E2FEB2DF4E9C}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5009834F-2D6A-41CE-9E1B-17C5AFF7A782}] 0
+#time=0
+@="IWICBitmapFlipRotator"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5009834F-2D6A-41CE-9E1B-17C5AFF7A782}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5009834F-2D6A-41CE-9E1B-17C5AFF7A782}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5CACDB4C-407E-41B3-B936-D0F010CD6732}] 0
+#time=0
+@="IWICDdsEncoder"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5CACDB4C-407E-41B3-B936-D0F010CD6732}\\NumMethods] 0
+#time=0
+@="6"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{5CACDB4C-407E-41B3-B936-D0F010CD6732}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{94C9B4EE-A09F-4F92-8A1E-4A9BCE7E76FB}] 0
+#time=0
+@="IWICBitmapEncoderInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{94C9B4EE-A09F-4F92-8A1E-4A9BCE7E76FB}\\NumMethods] 0
+#time=0
+@="24"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{94C9B4EE-A09F-4F92-8A1E-4A9BCE7E76FB}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9EDDE9E7-8DEE-47EA-99DF-E6FAF2ED44BF}] 0
+#time=0
+@="IWICBitmapDecoder"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9EDDE9E7-8DEE-47EA-99DF-E6FAF2ED44BF}\\NumMethods] 0
+#time=0
+@="14"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9EDDE9E7-8DEE-47EA-99DF-E6FAF2ED44BF}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9F34FB65-13F4-4F15-BC57-3726B5E53D9F}] 0
+#time=0
+@="IWICFormatConverterInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9F34FB65-13F4-4F15-BC57-3726B5E53D9F}\\NumMethods] 0
+#time=0
+@="13"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{9F34FB65-13F4-4F15-BC57-3726B5E53D9F}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A721791A-0DEF-4D06-BD91-2118BF1DB10B}] 0
+#time=0
+@="IWICMetadataQueryWriter"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A721791A-0DEF-4D06-BD91-2118BF1DB10B}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A721791A-0DEF-4D06-BD91-2118BF1DB10B}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A9DB33A2-AF5F-43C7-B679-74F5984B5AA4}] 0
+#time=0
+@="IWICPixelFormatInfo2"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A9DB33A2-AF5F-43C7-B679-74F5984B5AA4}\\NumMethods] 0
+#time=0
+@="18"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{A9DB33A2-AF5F-43C7-B679-74F5984B5AA4}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B66F034F-D0E2-40AB-B436-6DE39E321A94}] 0
+#time=0
+@="IWICColorTransform"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B66F034F-D0E2-40AB-B436-6DE39E321A94}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B66F034F-D0E2-40AB-B436-6DE39E321A94}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B84E2C09-78C9-4AC4-8BD3-524AE1663A2F}] 0
+#time=0
+@="IWICFastMetadataEncoder"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B84E2C09-78C9-4AC4-8BD3-524AE1663A2F}\\NumMethods] 0
+#time=0
+@="5"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{B84E2C09-78C9-4AC4-8BD3-524AE1663A2F}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{D8CD007F-D08F-4191-9BFC-236EA7F0E4B5}] 0
+#time=0
+@="IWICBitmapDecoderInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{D8CD007F-D08F-4191-9BFC-236EA7F0E4B5}\\NumMethods] 0
+#time=0
+@="26"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{D8CD007F-D08F-4191-9BFC-236EA7F0E4B5}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E4FBCF03-223D-4E81-9333-D635556DD1B5}] 0
+#time=0
+@="IWICBitmapClipper"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E4FBCF03-223D-4E81-9333-D635556DD1B5}\\NumMethods] 0
+#time=0
+@="9"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E4FBCF03-223D-4E81-9333-D635556DD1B5}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E87A44C4-B76E-4C47-8B09-298EB12A2714}] 0
+#time=0
+@="IWICBitmapCodecInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E87A44C4-B76E-4C47-8B09-298EB12A2714}\\NumMethods] 0
+#time=0
+@="23"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E87A44C4-B76E-4C47-8B09-298EB12A2714}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E8EDA601-3D48-431A-AB44-69059BE88BBE}] 0
+#time=0
+@="IWICPixelFormatInfo"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E8EDA601-3D48-431A-AB44-69059BE88BBE}\\NumMethods] 0
+#time=0
+@="16"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{E8EDA601-3D48-431A-AB44-69059BE88BBE}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{EC5EC8A9-C395-4314-9C77-54D7A935FF70}] 0
+#time=0
+@="IWICImagingFactory"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{EC5EC8A9-C395-4314-9C77-54D7A935FF70}\\NumMethods] 0
+#time=0
+@="28"
+
+[Software\\Wow6432Node\\Classes\\Interface\\{EC5EC8A9-C395-4314-9C77-54D7A935FF70}\\ProxyStubClsid32] 0
+#time=0
+@="{00000301-A8F2-4877-BA0A-FD2B6645FB94}"

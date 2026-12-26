@@ -40,6 +40,8 @@ struct process
     struct object       *sync;            /* sync object for wait/signal */
     struct list          entry;           /* entry in system-wide process list */
     process_id_t         parent_id;       /* parent process id (at the time of creation) */
+    int                  igx_inproc_child;
+    int                  igx_shares_host;
     struct list          thread_list;     /* thread list */
     struct debug_obj    *debug_obj;       /* debug object debugging this process */
     struct debug_event  *debug_event;     /* debug event being sent to debugger */
@@ -120,6 +122,9 @@ extern void remove_process_thread( struct process *process,
                                    struct thread *thread );
 extern void suspend_process( struct process *process );
 extern void resume_process( struct process *process );
+extern int igamecx_p6206_suspend_trace_enabled( void );
+extern int igamecx_p6206_is_javaw( const struct process *process );
+extern void igamecx_p6206_suspend_log( const char *format, ... ) __attribute__((format(printf,1,2)));
 extern void kill_process( struct process *process, int violent_death );
 extern void kill_console_processes( struct thread *renderer, int exit_code );
 extern void detach_debugged_processes( struct debug_obj *debug_obj, int exit_code );
@@ -131,10 +136,13 @@ extern struct thread *console_get_renderer( struct console *console );
 
 /* process tracing mechanism to use */
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && (!TARGET_OS_IPHONE || TARGET_OS_SIMULATOR)
 #define USE_MACH
 #elif defined(__sun)
 #define USE_PROCFS
-#else
+#elif !defined(__APPLE__)
 #define USE_PTRACE
 #endif
 
@@ -146,6 +154,7 @@ extern int write_process_memory( struct process *process, client_ptr_t ptr, data
                                  data_size_t *written );
 
 static inline process_id_t get_process_id( struct process *process ) { return process->id; }
+extern process_id_t get_process_object_id( const struct object *obj );
 
 static inline int is_process_init_done( struct process *process )
 {

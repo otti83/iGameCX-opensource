@@ -26,6 +26,10 @@
 
 #include <pthread.h>
 #include <assert.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <unistd.h>
+#endif
 #include "ntstatus.h"
 #include "win32u_private.h"
 #include "ntuser_private.h"
@@ -34,6 +38,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(class);
 WINE_DECLARE_DEBUG_CHANNEL(win);
+WINE_DECLARE_DEBUG_CHANNEL(igxbuiltin);
 
 SYSTEM_BASIC_INFORMATION system_info;
 
@@ -471,7 +476,7 @@ static NTSTATUS get_shared_class( CLASS *class, struct object_lock *lock, const 
     {
         shared_object_acquire_seqlock( object, &lock->seq );
         *class_shm = &object->shm.class;
-        lock->id = object->id;
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         return STATUS_PENDING;
     }
 
@@ -1093,27 +1098,64 @@ static void register_builtin( enum ntuser_client_procs proc )
     if (class.hCursor) NtUserDestroyCursor( class.hCursor, 0 );
 }
 
+static void trace_builtin_phase( unsigned int phase )
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    static unsigned int count;
+    uint64_t host_tid;
+    unsigned int seen;
+    if (!TRACE_ON(igxbuiltin)) return;
+    seen = __atomic_load_n( &count, __ATOMIC_RELAXED );
+    do { if (seen >= 64) return; }
+    while (!__atomic_compare_exchange_n( &count, &seen, seen + 1, FALSE,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED ));
+    if (pthread_threadid_np( NULL, &host_tid )) return;
+    TRACE_(igxbuiltin)( "phase=%u host-pid=%u host-tid=%llu wine-tid=%lu\n", phase,
+                       (unsigned int)getpid(), (unsigned long long)host_tid,
+                       (unsigned long)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread) );
+#endif
+}
+
 static void register_builtins(void)
 {
     struct builtin_class_descr *edit_class = builtin_classes + NTUSER_WNDPROC_EDIT;
-    ULONG ret_len, i;
-    void *ret_ptr;
+    ULONG i;
 
     /* 64-bit Windows use sizeof(UINT64) for all processes, while 32-bit Windows use 6 for extra
      * bytes size. Civilization II depends on the size being 6, so we use that even in wow64. */
     if (sizeof(void *) == 4 || NtCurrentTeb()->WowTebOffset) edit_class->extra = 6;
 
+    trace_builtin_phase( 1 );
     for (i = 0; i < ARRAY_SIZE(builtin_classes); i++) if (builtin_classes[i].name) register_builtin( i );
-    KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len );
+    trace_builtin_phase( 2 );
+    trace_builtin_phase( 3 );
 }
 
 /***********************************************************************
  *           register_builtin_classes
  */
-void register_builtin_classes(void)
+BOOL register_builtin_classes_locked(void)
 {
     static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+    unsigned int i;
+
     pthread_once( &init_once, register_builtins );
+    for (i = 0; i < ARRAY_SIZE(builtin_classes); i++)
+        if (builtin_classes[i].name && !builtin_classes[i].atom) return FALSE;
+    return TRUE;
+}
+
+BOOL register_builtin_classes(void)
+{
+    void *ret_ptr;
+    ULONG ret_len;
+    NTSTATUS status;
+
+    trace_builtin_phase( 0 );
+    status = KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len );
+    trace_builtin_phase( 4 );
+    if (status) RtlSetLastWin32Error( RtlNtStatusToDosError( status ));
+    return !status;
 }
 
 /***********************************************************************

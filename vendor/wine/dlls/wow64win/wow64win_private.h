@@ -47,14 +47,36 @@ typedef struct
     ULONG SecurityQualityOfService;
 } OBJECT_ATTRIBUTES32;
 
+extern ULONG64 __cdecl igamecx_wow64_get_guest_base(void);
+
+static inline ULONG64 igamecx_guest_base(void)
+{
+    static ULONG64 base;
+    static BOOL known;
+    if (!known) { base = igamecx_wow64_get_guest_base(); known = TRUE; }
+    return base;
+}
+
+static inline void *guest_to_host( ULONG addr )
+{
+    return addr ? (void *)(ULONG_PTR)(igamecx_guest_base() + addr) : NULL;
+}
+
+static inline void *guest_to_host_atom( ULONG addr )
+{
+    if (!(addr >> 16)) return (void *)(ULONG_PTR)addr;
+    return guest_to_host( addr );
+}
+
 static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
 static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
-static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+static inline void *get_ptr( UINT **args ) { return guest_to_host( *(*args)++ ); }
+static inline void *get_atom_or_ptr( UINT **args ) { return guest_to_host_atom( *(*args)++ ); }
 
 static inline void **addr_32to64( void **addr, ULONG *addr32 )
 {
     if (!addr32) return NULL;
-    *addr = ULongToPtr( *addr32 );
+    *addr = guest_to_host( *addr32 );
     return addr;
 }
 
@@ -65,9 +87,24 @@ static inline SIZE_T *size_32to64( SIZE_T *size, ULONG *size32 )
     return size;
 }
 
-static inline void put_addr( ULONG *addr32, void *addr )
+extern ULONG __cdecl igamecx_host_to_guest32( void *addr, const char *site );
+
+#define put_addr( addr32, addr ) put_addr_at( (addr32), (addr), __func__ )
+
+static inline void put_addr_at( ULONG *addr32, void *addr, const char *site )
 {
-    if (addr32) *addr32 = PtrToUlong( addr );
+    if (addr32) *addr32 = igamecx_host_to_guest32( addr, site );
+}
+
+#define host_to_guest_ptr32( addr ) igamecx_host_to_guest32( (addr), __func__ )
+
+#define host_to_guest_atom32( addr ) host_to_guest_atom32_at( (addr), __func__ )
+
+static inline ULONG host_to_guest_atom32_at( void *addr, const char *site )
+{
+    if (!((ULONG_PTR)addr >> 16)) return (ULONG)(ULONG_PTR)addr;
+    if ((ULONG_PTR)addr == 0xffffffffu) return 0xffffffffu;
+    return igamecx_host_to_guest32( addr, site );
 }
 
 static inline void put_size( ULONG *size32, SIZE_T size )
@@ -80,7 +117,16 @@ static inline UNICODE_STRING *unicode_str_32to64( UNICODE_STRING *str, const UNI
     if (!str32) return NULL;
     str->Length = str32->Length;
     str->MaximumLength = str32->MaximumLength;
-    str->Buffer = ULongToPtr( str32->Buffer );
+    str->Buffer = guest_to_host( str32->Buffer );
+    return str;
+}
+
+static inline UNICODE_STRING *class_str_32to64( UNICODE_STRING *str, const UNICODE_STRING32 *str32 )
+{
+    if (!str32) return NULL;
+    str->Length = str32->Length;
+    str->MaximumLength = str32->MaximumLength;
+    str->Buffer = guest_to_host_atom( str32->Buffer );
     return str;
 }
 
@@ -102,10 +148,10 @@ static inline SECURITY_DESCRIPTOR *secdesc_32to64( SECURITY_DESCRIPTOR *out, con
     }
     else
     {
-        out->Owner = ULongToPtr( sd->Owner );
-        out->Group = ULongToPtr( sd->Group );
-        if (sd->Control & SE_SACL_PRESENT) out->Sacl = ULongToPtr( sd->Sacl );
-        if (sd->Control & SE_DACL_PRESENT) out->Dacl = ULongToPtr( sd->Dacl );
+        out->Owner = guest_to_host( sd->Owner );
+        out->Group = guest_to_host( sd->Group );
+        if (sd->Control & SE_SACL_PRESENT) out->Sacl = guest_to_host( sd->Sacl );
+        if (sd->Control & SE_DACL_PRESENT) out->Dacl = guest_to_host( sd->Dacl );
     }
     return out;
 }
@@ -119,9 +165,9 @@ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, cons
     out->attr.Length = sizeof(out->attr);
     out->attr.RootDirectory = LongToHandle( in->RootDirectory );
     out->attr.Attributes = in->Attributes;
-    out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( in->ObjectName ));
-    out->attr.SecurityQualityOfService = ULongToPtr( in->SecurityQualityOfService );
-    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( in->SecurityDescriptor ));
+    out->attr.ObjectName = unicode_str_32to64( &out->str, guest_to_host( in->ObjectName ));
+    out->attr.SecurityQualityOfService = guest_to_host( in->SecurityQualityOfService );
+    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, guest_to_host( in->SecurityDescriptor ));
     return &out->attr;
 }
 

@@ -340,6 +340,13 @@ static void shrink_handle_table( struct handle_table *table )
     table->entries = new_entries;
 }
 
+static int igamecx_mojo_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_MOJO_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+
 static void inherit_handle( struct process *parent, const obj_handle_t handle, struct handle_table *table )
 {
     struct handle_entry *dst, *src;
@@ -379,6 +386,16 @@ struct handle_table *copy_handle_table( struct process *process, struct process 
         for (i = 0; i < handle_count; i++)
         {
             inherit_handle( parent, handles[i], table );
+            if (igamecx_mojo_trace())
+            {
+                struct handle_entry *s = get_handle( parent, handles[i] );
+                int idx = handle_to_index( handles[i] );
+                fprintf( stderr, "[iGameCX mojo] child p%04x inherit list[%d/%u] handle=0x%x "
+                         "parent_found=%d parent_inherit=%d child_has=%d\n",
+                         get_process_id( process ), i, handle_count, handles[i],
+                         s != NULL, s ? ((s->access & RESERVED_INHERIT) != 0) : 0,
+                         (idx >= 0 && idx < table->count && table->entries[idx].ptr != NULL) );
+            }
         }
 
         for (i = 0; i < 3; i++)

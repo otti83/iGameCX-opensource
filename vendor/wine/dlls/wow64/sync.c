@@ -1469,7 +1469,7 @@ NTSTATUS WINAPI wow64_NtSetInformationJobObject( UINT *args )
             JOBOBJECT_ASSOCIATE_COMPLETION_PORT32 *info32 = ptr;
             JOBOBJECT_ASSOCIATE_COMPLETION_PORT info;
 
-            info.CompletionKey  = ULongToPtr( info32->CompletionKey );
+            info.CompletionKey  = guest_to_host( info32->CompletionKey );
             info.CompletionPort = LongToHandle( info32->CompletionPort );
             return NtSetInformationJobObject( handle, class, &info, sizeof(info) );
         }

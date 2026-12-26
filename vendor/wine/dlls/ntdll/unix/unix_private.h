@@ -22,6 +22,8 @@
 #define __NTDLL_UNIX_PRIVATE_H
 
 #include <pthread.h>
+#include <setjmp.h>
+#include <stdio.h>
 #include <signal.h>
 #include "unixlib.h"
 #include "wine/unixlib.h"
@@ -97,8 +99,12 @@ static inline BOOL is_old_wow64(void)
 
 static inline BOOL is_arm64ec(void)
 {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    return FALSE;
+#else
     return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
+#endif
 }
 
 static inline ULONG_PTR get_system_affinity_mask(void)
@@ -107,6 +113,14 @@ static inline ULONG_PTR get_system_affinity_mask(void)
     return ((ULONG_PTR)1 << cpu_count) - 1;
 }
 
+
+#define IGX_PEND_CTX_SIZE 0x800
+struct igx_hook_zone
+{
+    jmp_buf     jb;
+    ULONG_PTR   fault_pc;
+    ULONG_PTR   fault_addr;
+};
 
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
@@ -125,6 +139,21 @@ struct thread_data
     void        *jmp_buf;           /* setjmp buffer for exception handling */
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
+    volatile int igx_quit_pending;
+    void        *igx_pend;
+    volatile int igx_susp_pending;
+    int          igx_susp_exact;
+    volatile int igx_safe_wait;
+    void        *igx_fex_th;
+    void        *igx_alt_region;
+    void        *igx_frame_region;
+    char        *igx_stack_low;
+    char        *igx_stack_high;
+    int          igx_l2_bypass;
+    int          igx_killed;
+    struct igx_hook_zone * volatile igx_hook_zone;
+    ULONG        igx_wow_stack_low;
+    ULONG        igx_wow_stack_high;
     struct list  entry;             /* entry in TEB list */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
@@ -136,6 +165,38 @@ extern pthread_key_t thread_data_key;
 static inline struct thread_data *get_thread_data(void)
 {
     return pthread_getspecific( thread_data_key );
+}
+
+extern void igx_quit_warm_tls(void);
+extern void igx_quit_unregister(void);
+extern void igx_fex_thread_exiting( void *fex_th );
+extern void DECLSPEC_NORETURN igx_slot_exit_thread( int status );
+extern void igx_wow64_thread_prepare(void);
+extern volatile int *igx_quit_attach( void *th, void **prev );
+
+extern int igx_exitdbg_on;
+extern void igx_exitdbg_event( const char *what, uint64_t a, uint64_t b );
+#define IGX_EXITDBG(what, a, b) do { if (__builtin_expect( igx_exitdbg_on, 0 )) igx_exitdbg_event( (what), (uint64_t)(a), (uint64_t)(b) ); } while (0)
+
+extern void DECLSPEC_NORETURN igx_quit_abort_here(void);
+static inline void igx_quit_poll(void)
+{
+    if (__builtin_expect( get_thread_data()->igx_quit_pending, 0 )) igx_quit_abort_here();
+}
+static inline void igx_safe_wait_begin(void)
+{
+    struct thread_data *data = get_thread_data();
+    data->igx_safe_wait = 1;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (__builtin_expect( data->igx_quit_pending, 0 )) igx_quit_abort_here();
+}
+static inline void igx_safe_wait_end(void)
+{
+    struct thread_data *data = get_thread_data();
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    data->igx_safe_wait = 0;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (__builtin_expect( data->igx_quit_pending, 0 )) igx_quit_abort_here();
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -232,6 +293,8 @@ extern int inproc_device_fd;
 extern timeout_t server_start_time;
 extern sigset_t server_block_set;
 extern pthread_mutex_t fd_cache_mutex;
+extern int (*g_igx_fex_capture_ctx_fn)(void *);
+extern int (*g_igx_fex_capture_host_ctx_fn)(void *, uint64_t, uint64_t, const uint64_t *, const void *);
 extern struct _KUSER_SHARED_DATA *user_shared_data;
 extern ULONG process_cookie;
 
@@ -253,6 +316,7 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
 extern void start_server( BOOL debug );
 
 extern unsigned int server_call_unlocked( void *req_ptr );
+extern void igx_release_held_sections(void);
 extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
@@ -268,7 +332,18 @@ extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern void server_init_process( struct thread_data *data );
 extern void server_init_process_done(void);
+extern void igx_role_census_child_started(void);
+extern FILE *igx_role_census_private_stream(void);
+extern FILE *igx_role_census_private_terminal_stream(void);
+extern BOOL igx_role_census_is_java(void);
+extern BOOL igx_role_current_stdin_handle(HANDLE *handle);
+#include "wine/igamecx_wait_snapshot.h"
+extern void igx_wait_snapshot_init(void);
+extern void igx_wait_census_init(void);
+extern struct igx_wait_scope igx_wait_snapshot_begin( unsigned int api, const void *timeout );
+extern void igx_wait_snapshot_end( struct igx_wait_scope scope, NTSTATUS status );
 extern void server_init_thread( struct thread_data *data );
+extern void igamecx_start_thread( struct thread_data *data );
 extern int server_pipe( int fd[2] );
 
 extern void fpux_to_fpu( I386_FLOATING_SAVE_AREA *fpu, const XSAVE_FORMAT *fpux );
@@ -296,6 +371,10 @@ extern void DECLSPEC_NORETURN abort_thread( int status );
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );
 extern void wait_suspend( CONTEXT *context );
+extern void igamecx_replay_deferred_suspend(void);
+#ifdef __APPLE__
+extern BOOL igamecx_memory_limit( ULONGLONG *limit, ULONGLONG *available );
+#endif
 extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
                                   CONTEXT *context, BOOL first_chance );
 extern NTSTATUS set_thread_context( HANDLE handle, const void *context, BOOL *self, USHORT machine );
@@ -306,6 +385,7 @@ extern NTSTATUS system_time_precise( void *args );
 
 extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *anon_mmap_alloc( size_t size, int prot );
+extern ULONG igamecx_host_to_guest32( const void *ptr, const char *site );
 extern void virtual_init(void);
 extern ULONG_PTR get_system_affinity_mask(void);
 extern UINT_PTR get_host_page_size(void);
@@ -322,12 +402,17 @@ extern void virtual_alloc_first_teb(void);
 extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
+extern void igx_virtual_free_killed_thread_data( struct thread_data *data );
+extern NTSTATUS igx_virtual_alloc_wow_stack_hole( INITIAL_TEB *stack, ULONG_PTR limit_high, SIZE_T reserve_size, SIZE_T commit_size );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+extern NTSTATUS igamecx_prepare_unaligned_write( UINT64 base, UINT64 size, EXCEPTION_RECORD *rec, void *stack );
+extern int igamecx_unaligned_write_policy( UINT64 base, UINT64 size, UINT64 *fault_addr, UINT32 *status );
+extern int igamecx_unaligned_write_policy32( UINT64 base, UINT64 size, UINT64 *fault_addr, UINT32 *status );
 extern unsigned int virtual_locked_server_call( void *req_ptr );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
@@ -357,6 +442,20 @@ extern void signal_disable_syscall_dispatch(void);
 extern void signal_init_process( TEB *teb );
 extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg, TEB *teb );
 extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
+
+enum ntdll_syscall_semantic
+{
+    NTDLL_SYSCALL_NT_CONTINUE,
+    NTDLL_SYSCALL_NT_CONTINUE_EX,
+    NTDLL_SYSCALL_NT_RAISE_EXCEPTION,
+    NTDLL_SYSCALL_NT_GET_CONTEXT_THREAD,
+    NTDLL_SYSCALL_NT_SET_CONTEXT_THREAD,
+    NTDLL_SYSCALL_NT_CREATE_NAMED_PIPE_FILE,
+};
+
+extern BOOL ntdll_syscall_is( const void *func, enum ntdll_syscall_semantic semantic );
+extern NTSTATUS igx_send_debug_event_amd64( EXCEPTION_RECORD *rec, AMD64_CONTEXT *context,
+                                           BOOL first_chance, UINT64 *ymm );
 extern void __wine_syscall_dispatcher(void);
 extern void __wine_syscall_dispatcher_return(void);
 extern void __wine_unix_call_dispatcher(void);
@@ -482,6 +581,9 @@ static inline BOOL is_inside_signal_stack( struct thread_data *data, void *ptr )
 static inline BOOL is_inside_syscall( struct thread_data *data, ULONG_PTR sp )
 {
     if (!data->teb) return TRUE;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64) return FALSE;
+#endif
     return ((char *)sp >= (char *)get_kernel_stack( data ) &&
             (char *)sp <= (char *)get_syscall_frame( data ));
 }
@@ -492,15 +594,8 @@ static inline CLIENT_ID make_client_id( ULONG pid, ULONG tid )
     return id;
 }
 
-static inline void mutex_lock( pthread_mutex_t *mutex )
-{
-    if (!process_exiting) pthread_mutex_lock( mutex );
-}
-
-static inline void mutex_unlock( pthread_mutex_t *mutex )
-{
-    if (!process_exiting) pthread_mutex_unlock( mutex );
-}
+extern void mutex_lock( pthread_mutex_t *mutex );
+extern void mutex_unlock( pthread_mutex_t *mutex );
 
 static inline struct async_data server_async( HANDLE handle, struct async_fileio *user, HANDLE event,
                                               PIO_APC_ROUTINE apc, void *apc_context, client_ptr_t iosb )
@@ -633,6 +728,20 @@ static inline void init_unicode_string( UNICODE_STRING *str, const WCHAR *data )
     str->Buffer = (WCHAR *)data;
 }
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+extern NTSTATUS WINAPI igamecx_NtMapViewOfSection_real(
+    HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+    SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
+    SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect );
+
+static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, ULONG protect )
+{
+    *ptr = NULL;
+    *size = 0;
+    return igamecx_NtMapViewOfSection_real( mapping, NtCurrentProcess(), ptr, user_space_wow_limit,
+                                            0, NULL, size, ViewShare, 0, protect );
+}
+#else
 static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, ULONG protect )
 {
     *ptr = NULL;
@@ -640,6 +749,14 @@ static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, UL
     return NtMapViewOfSection( mapping, NtCurrentProcess(), ptr, user_space_wow_limit,
                                0, NULL, size, ViewShare, 0, protect );
 }
+#endif
+
+struct igx_obj_sec { HANDLE h; char name[96]; };
+extern struct igx_obj_sec igx_obj_secs[64];
+extern int igx_obj_nsecs;
+extern int igx_obj_trace_mode(void);
+extern void igx_obj_log( const char *op, const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access,
+                         unsigned int status, HANDLE h, int is_section );
 
 static const ULONG cpsr_user_mask = 0xf0200000;
 

@@ -82,6 +82,7 @@
 #include "wsipx.h"
 #include "af_irda.h"
 #include "wine/afd.h"
+#include "wine/igamecx_guest_ptr.h"
 
 #include "unix_private.h"
 
@@ -645,7 +646,7 @@ static size_t cmsg_align_32( size_t len )
  * true for all messages */
 static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_32 *control32 )
 {
-    char *const buf32 = ULongToPtr(control32->buf);
+    char *const buf32 = igamecx_guest_to_host32(control32->buf);
     const ULONG max_len = control32->len;
     const char *ptr64 = control64->buf;
     char *ptr32 = buf32;
@@ -920,7 +921,7 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
     hdr.msg_control = control_buffer;
     hdr.msg_controllen = sizeof(control_buffer);
 
-    while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR);
+    while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR) igx_quit_poll();
 
     if (ret < 0)
     {
@@ -1109,7 +1110,7 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = ULongToPtr( buffers[i].buf );
+            async->iov[i].iov_base = igamecx_guest_to_host32( buffers[i].buf );
             async->iov[i].iov_len = buffers[i].len;
         }
     }
@@ -1274,6 +1275,7 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 
     while ((ret = sendmsg( fd, &hdr, async->unix_flags )) == -1)
     {
+        if (errno == EINTR) igx_quit_poll();
         if (errno == EISCONN)
         {
             hdr.msg_name = NULL;
@@ -1494,7 +1496,7 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = ULongToPtr( wsabuf32[i].buf );
+            async->iov[i].iov_base = igamecx_guest_to_host32( wsabuf32[i].buf ) ;
             async->iov[i].iov_len = wsabuf32[i].len;
         }
         if ((wsabuf32 = control_ptr))
@@ -1506,7 +1508,7 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
                 return STATUS_BUFFER_OVERFLOW;
             }
             async->control.len = wsabuf32->len;
-            memcpy( async->control.buf, ULongToPtr( wsabuf32->buf ), async->control.len );
+            memcpy( async->control.buf, igamecx_guest_to_host32( wsabuf32->buf ) , async->control.len );
         }
     }
     else
@@ -1569,7 +1571,7 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
 static ssize_t do_send( int fd, const void *buffer, size_t len, int flags )
 {
     ssize_t ret;
-    while ((ret = send( fd, buffer, len, flags )) < 0 && errno == EINTR);
+    while ((ret = send( fd, buffer, len, flags )) < 0 && errno == EINTR) igx_quit_poll();
     if (ret < 0 && errno != EWOULDBLOCK) WARN( "send: %s\n", strerror( errno ) );
     return ret;
 }
@@ -1613,6 +1615,7 @@ static NTSTATUS try_transmit( int sock_fd, int file_fd, struct async_transmit_io
                 ret = read( file_fd, async->buffer, read_size );
             else
                 ret = pread( file_fd, async->buffer, read_size, async->offset.QuadPart );
+            if (ret < 0 && errno == EINTR) igx_quit_poll();
         } while (ret < 0 && errno == EINTR);
         if (ret < 0) return errno_to_status( errno );
         TRACE( "read returned %zd\n", ret );
@@ -2013,7 +2016,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
                 params.recv_flags = params32->recv_flags;
                 params.msg_flags = params32->msg_flags;
-                params.buffers = ULongToPtr( params32->buffers );
+                params.buffers = igamecx_guest_to_host32( params32->buffers );
                 params.count = params32->count;
             }
             else
@@ -2054,7 +2057,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_WINE_RECVMSG:
         {
             struct afd_recvmsg_params *params = in_buffer;
-            unsigned int *ws_flags = u64_to_user_ptr(params->ws_flags_ptr);
+            const void *buffers_ptr;
+            WSABUF *control_ptr;
+            struct WS_sockaddr *addr_ptr;
+            int *addr_len_ptr;
+            unsigned int *ws_flags;
             int unix_flags = 0;
 
             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
@@ -2064,6 +2071,30 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             {
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
+            }
+
+            if (in_wow64_call())
+            {
+                if ((params->buffers_ptr >> 32) || (params->control_ptr >> 32) ||
+                    (params->addr_ptr >> 32) || (params->addr_len_ptr >> 32) ||
+                    (params->ws_flags_ptr >> 32))
+                {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                buffers_ptr = igamecx_guest_to_host32( params->buffers_ptr );
+                control_ptr = igamecx_guest_to_host32( params->control_ptr );
+                addr_ptr = igamecx_guest_to_host32( params->addr_ptr );
+                addr_len_ptr = igamecx_guest_to_host32( params->addr_len_ptr );
+                ws_flags = igamecx_guest_to_host32( params->ws_flags_ptr );
+            }
+            else
+            {
+                buffers_ptr = u64_to_user_ptr( params->buffers_ptr );
+                control_ptr = u64_to_user_ptr( params->control_ptr );
+                addr_ptr = u64_to_user_ptr( params->addr_ptr );
+                addr_len_ptr = u64_to_user_ptr( params->addr_len_ptr );
+                ws_flags = u64_to_user_ptr( params->ws_flags_ptr );
             }
 
             if (*ws_flags & WS_MSG_OOB)
@@ -2072,9 +2103,8 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 unix_flags |= MSG_PEEK;
             if (*ws_flags & WS_MSG_WAITALL)
                 FIXME( "MSG_WAITALL is not supported\n" );
-            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, u64_to_user_ptr(params->buffers_ptr),
-                                      params->count, u64_to_user_ptr(params->control_ptr),
-                                      u64_to_user_ptr(params->addr_ptr), u64_to_user_ptr(params->addr_len_ptr),
+            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, buffers_ptr,
+                                      params->count, control_ptr, addr_ptr, addr_len_ptr,
                                       ws_flags, unix_flags, params->force_async );
             if (needs_close) close( fd );
             return status;
@@ -2083,6 +2113,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_WINE_SENDMSG:
         {
             const struct afd_sendmsg_params *params = in_buffer;
+            const void *buffers_ptr;
+            const void *control_ptr;
+            const struct WS_sockaddr *addr_ptr;
             int unix_flags = 0;
 
             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
@@ -2094,15 +2127,32 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 break;
             }
 
+            if (in_wow64_call())
+            {
+                if ((params->buffers_ptr >> 32) || (params->control_ptr >> 32) || (params->addr_ptr >> 32))
+                {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                buffers_ptr = igamecx_guest_to_host32( params->buffers_ptr );
+                control_ptr = igamecx_guest_to_host32( params->control_ptr );
+                addr_ptr = igamecx_guest_to_host32( params->addr_ptr );
+            }
+            else
+            {
+                buffers_ptr = u64_to_user_ptr( params->buffers_ptr );
+                control_ptr = u64_to_user_ptr( params->control_ptr );
+                addr_ptr = u64_to_user_ptr( params->addr_ptr );
+            }
+
             if (params->ws_flags & WS_MSG_OOB)
                 unix_flags |= MSG_OOB;
             if (params->ws_flags & WS_MSG_PARTIAL)
                 WARN( "ignoring MSG_PARTIAL\n" );
             if (params->ws_flags & ~(WS_MSG_OOB | WS_MSG_PARTIAL))
                 FIXME( "unknown flags %#x\n", params->ws_flags );
-            status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, u64_to_user_ptr( params->buffers_ptr ),
-                                      u64_to_user_ptr( params->control_ptr ),
-                                      params->count, u64_to_user_ptr( params->addr_ptr ), params->addr_len,
+            status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, buffers_ptr, control_ptr,
+                                      params->count, addr_ptr, params->addr_len,
                                       unix_flags, params->force_async );
             if (needs_close) close( fd );
             return status;

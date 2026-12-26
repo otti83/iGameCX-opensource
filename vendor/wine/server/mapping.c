@@ -1771,7 +1771,10 @@ DECL_HANDLER(map_image_view)
         {
             /* on 32-bit, the native 64-bit machine is allowed */
             if (is_machine_64bit( current->process->machine ) || req->machine != native_machine)
-                set_error( STATUS_IMAGE_MACHINE_TYPE_MISMATCH );
+            {
+                if (req->machine != native_machine || !is_machine_64bit( current->process->machine ))
+                    set_error( STATUS_IMAGE_MACHINE_TYPE_MISMATCH );
+            }
         }
     }
 

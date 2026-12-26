@@ -111,6 +111,12 @@ struct wine_driver *get_driver( const WCHAR *name )
     return NULL;
 }
 
+extern void wine_igamecx_module_trace( const char *, const char * );
+extern void wine_igamecx_trace_kv( const char *, const char *,
+                                   const char *, unsigned long long,
+                                   const char *, unsigned long long,
+                                   const char *, unsigned long long );
+
 static HANDLE get_device_manager(void)
 {
     static HANDLE device_manager;
@@ -125,12 +131,17 @@ static HANDLE get_device_manager(void)
         if (NtOpenFile( &handle, SYNCHRONIZE, &attr, &io, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT ))
         {
             ERR( "failed to create the device manager\n" );
+            wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                "[pnpman-trace] get_device_manager: create_device_manager FAILED -> 0\n" );
             return 0;
         }
         if (!(ret = InterlockedCompareExchangePointer( &device_manager, handle, 0 )))
             ret = handle;
         else
             NtClose( handle );  /* somebody beat us to it */
+        wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+            "[pnpman-trace] get_device_manager: device manager created",
+            "handle", (unsigned long long)(ULONG_PTR)ret, NULL, 0, NULL, 0 );
     }
     return ret;
 }
@@ -989,38 +1000,128 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
 
 PEPROCESS PsInitialSystemProcess = NULL;
 
-/***********************************************************************
- *           wine_ntoskrnl_main_loop   (Not a Windows API)
- */
-NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+LONG wine_igamecx_loop_ready = 0;
+
+LONG wine_igamecx_nsi_loop_ready = 0;
+static LONG wine_igamecx_request_loop_active;
+
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+struct igamecx_loop_test_receipt
 {
-    HANDLE manager = get_device_manager();
+    LONG status, ready_after, allocs, frees, irp_frees, irp_completes;
+    LONG async_before_teardown, active_after, steps;
+};
+static struct
+{
+    LONG scenario, step, allocs, frees, irp_frees, irp_completes;
+    struct irp_data *async_irp;
+} *igamecx_loop_test;
+#endif
+
+static void *igamecx_loop_alloc( SIZE_T size )
+{
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+    if (igamecx_loop_test)
+    {
+        if (igamecx_loop_test->scenario == 2) return NULL;
+        ++igamecx_loop_test->allocs;
+    }
+#endif
+    return HeapAlloc( GetProcessHeap(), 0, size );
+}
+
+static void igamecx_loop_free( void *ptr )
+{
+    if (!ptr) return;
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+    if (igamecx_loop_test) ++igamecx_loop_test->frees;
+#endif
+    HeapFree( GetProcessHeap(), 0, ptr );
+}
+
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+static NTSTATUS igamecx_loop_test_next( struct dispatch_context *context )
+{
+    NTSTATUS status;
+    ++igamecx_loop_test->step;
+    switch (igamecx_loop_test->scenario)
+    {
+    case 4:
+        if (igamecx_loop_test->step == 1) { context->in_size = 8192; return STATUS_BUFFER_OVERFLOW; }
+        return STATUS_PENDING;
+    case 5:
+    case 6:
+        if (igamecx_loop_test->step != 1) return STATUS_PENDING;
+        context->irp_data = calloc( 1, sizeof(*context->irp_data) );
+        context->irp_data->irp = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(IRP) + sizeof(IO_STACK_LOCATION) );
+        context->irp_data->complete = igamecx_loop_test->scenario == 5;
+        status = STATUS_PENDING;
+        return status;
+    default:
+        return STATUS_PENDING;
+    }
+}
+#endif
+
+static NTSTATUS wine_ntoskrnl_request_loop( HANDLE stop_event, BOOL start_pnp,
+                                            volatile LONG *ready )
+{
+    HANDLE manager;
     struct dispatch_context context = {.in_size = 4096};
     NTSTATUS status = STATUS_SUCCESS;
     struct wine_driver *driver;
     HANDLE handles[2];
 
-    /* Set the system process global before setting up the request thread trickery  */
+    if (InterlockedCompareExchange( &wine_igamecx_request_loop_active, 1, 0 ))
+        return STATUS_DEVICE_BUSY;
+    InterlockedExchange( ready, 0 );
+    manager =
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+        igamecx_loop_test ? (igamecx_loop_test->scenario == 1 ? 0 : (HANDLE)1) :
+#endif
+        get_device_manager();
+
+    if (!manager && !start_pnp)
+    {
+        status = STATUS_UNSUCCESSFUL;
+        goto release_active;
+    }
+
     PsInitialSystemProcess = IoGetCurrentProcess();
     request_thread = GetCurrentThreadId();
 
-    pnp_manager_start();
+    if (start_pnp)
+        wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+            "[pnpman-trace] wine_ntoskrnl_main_loop: entered",
+            "device_manager", (unsigned long long)(ULONG_PTR)manager,
+            "request_thread", (unsigned long long)request_thread, NULL, 0 );
+
+    if (start_pnp) pnp_manager_start();
 
     handles[0] = stop_event;
     handles[1] = manager;
 
+    InterlockedExchange( ready, 1 );
+
     for (;;)
     {
         NtCurrentTeb()->Instrumentation[1] = NULL;
-        if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
+        if (!context.in_buff && !(context.in_buff = igamecx_loop_alloc( context.in_size )))
         {
             ERR( "failed to allocate buffer\n" );
             status = STATUS_NO_MEMORY;
             goto done;
         }
 
-        EnterCriticalSection( &irp_completion_cs );
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+        if (!igamecx_loop_test)
+#endif
+            EnterCriticalSection( &irp_completion_cs );
 
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+        if (igamecx_loop_test) status = igamecx_loop_test_next( &context );
+        else
+#endif
         SERVER_START_REQ( get_next_device_request )
         {
             req->manager  = wine_server_obj_handle( manager );
@@ -1035,7 +1136,6 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
 
                 if (context.irp_data->complete)
                 {
-                    /* IRP completed even before we got here; we can report completion now */
                     unsigned int out_size = get_irp_output_size( irp );
 
                     req->prev        = wine_server_obj_handle( context.irp_data->handle );
@@ -1044,10 +1144,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
                     req->result      = irp->IoStatus.Information;
                     if (out_size) wine_server_add_data( req, irp->UserBuffer, out_size );
                 }
-                else
-                {
-                    req->pending     = 1;
-                }
+                else req->pending = 1;
             }
             else
             {
@@ -1070,9 +1167,8 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
             }
             else
             {
-                context.handle = 0; /* no previous irp */
-                if (status == STATUS_BUFFER_OVERFLOW)
-                    context.in_size = reply->in_size;
+                context.handle = 0;
+                if (status == STATUS_BUFFER_OVERFLOW) context.in_size = reply->in_size;
             }
         }
         SERVER_END_REQ;
@@ -1082,12 +1178,27 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
             if (context.irp_data->complete)
             {
                 IRP *irp = context.irp_data->irp;
-                free_dispatch_irp( context.irp_data );
-                IoCompleteRequest( irp, IO_NO_INCREMENT );
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+                if (igamecx_loop_test)
+                {
+                    ++igamecx_loop_test->irp_frees;
+                    free( context.irp_data );
+                    ++igamecx_loop_test->irp_completes;
+                    HeapFree( GetProcessHeap(), 0, irp );
+                }
+                else
+#endif
+                {
+                    free_dispatch_irp( context.irp_data );
+                    IoCompleteRequest( irp, IO_NO_INCREMENT );
+                }
             }
             else
             {
                 context.irp_data->async = TRUE;
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+                if (igamecx_loop_test) igamecx_loop_test->async_irp = context.irp_data;
+#endif
             }
         }
         else
@@ -1097,8 +1208,10 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
             context.out_size = 0;
         }
 
-        LeaveCriticalSection( &irp_completion_cs );
-
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+        if (!igamecx_loop_test)
+#endif
+            LeaveCriticalSection( &irp_completion_cs );
         context.irp_data = NULL;
 
         switch (status)
@@ -1109,17 +1222,21 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
             if (!context.in_buff) context.in_size = 4096;
             break;
         case STATUS_BUFFER_OVERFLOW:
-            HeapFree( GetProcessHeap(), 0, context.in_buff );
+            igamecx_loop_free( context.in_buff );
             context.in_buff = NULL;
-            /* restart with larger buffer */
             break;
         case STATUS_PENDING:
             for (;;)
             {
-                DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
+                DWORD ret =
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+                    igamecx_loop_test ? WAIT_OBJECT_0 :
+#endif
+                    WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
                 if (ret == WAIT_OBJECT_0)
                 {
-                    HeapFree( GetProcessHeap(), 0, context.in_buff );
+                    igamecx_loop_free( context.in_buff );
+                    context.in_buff = NULL;
                     status = STATUS_SUCCESS;
                     goto done;
                 }
@@ -1130,15 +1247,71 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
     }
 
 done:
-    /* Native PnP drivers expect that all of their devices will be removed when
-     * their unload routine is called. Moreover, we cannot unload a module
-     * until we have removed devices for all lower drivers, so we have to stop
-     * all devices first, and then unload all drivers. */
-    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
-        pnp_manager_stop_driver( driver );
-    wine_rb_destroy( &wine_drivers, unload_driver, NULL );
-    pnp_manager_stop();
+    InterlockedExchange( ready, 0 );
+    igamecx_loop_free( context.in_buff );
+    free( context.out_buff );
+
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+    if (!igamecx_loop_test)
+#endif
+    {
+        WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+            pnp_manager_stop_driver( driver );
+        wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+        if (start_pnp) pnp_manager_stop();
+    }
+release_active:
+    InterlockedExchange( ready, 0 );
+    InterlockedExchange( &wine_igamecx_request_loop_active, 0 );
     return status;
+}
+
+#ifdef IGAMECX_REQUEST_LOOP_TEST
+NTSTATUS CDECL wine_igamecx_test_request_loop( LONG scenario, struct igamecx_loop_test_receipt *receipt )
+{
+    static struct { LONG scenario, step, allocs, frees, irp_frees, irp_completes; struct irp_data *async_irp; } state;
+    HANDLE stop = (HANDLE)2;
+    NTSTATUS status;
+    memset( &state, 0, sizeof(state) );
+    memset( receipt, 0, sizeof(*receipt) );
+    state.scenario = scenario;
+    igamecx_loop_test = (void *)&state;
+    status = wine_ntoskrnl_request_loop( stop, FALSE, &wine_igamecx_nsi_loop_ready );
+    receipt->status = status;
+    receipt->ready_after = wine_igamecx_nsi_loop_ready;
+    receipt->allocs = state.allocs;
+    receipt->frees = state.frees;
+    receipt->irp_frees = state.irp_frees;
+    receipt->irp_completes = state.irp_completes;
+    receipt->async_before_teardown = state.async_irp && state.async_irp->async;
+    receipt->steps = state.step;
+    if (state.async_irp)
+    {
+        HeapFree( GetProcessHeap(), 0, state.async_irp->irp );
+        free( state.async_irp );
+    }
+    igamecx_loop_test = NULL;
+    receipt->active_after = wine_igamecx_request_loop_active;
+    return status;
+}
+#endif
+
+/***********************************************************************
+ *           wine_ntoskrnl_main_loop   (Not a Windows API)
+ */
+NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+{
+    NTSTATUS status;
+
+    status = wine_ntoskrnl_request_loop( stop_event, TRUE, &wine_igamecx_loop_ready );
+    wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] wine_ntoskrnl_main_loop: request loop returned\n" );
+    return status;
+}
+
+NTSTATUS CDECL wine_igamecx_nsi_main_loop( HANDLE stop_event )
+{
+    return wine_ntoskrnl_request_loop( stop_event, FALSE, &wine_igamecx_nsi_loop_ready );
 }
 
 /***********************************************************************
@@ -1715,6 +1888,16 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
     TRACE( "(%p, %lu, %s, %lu, %lx, %u, %p)\n",
            driver, ext_size, debugstr_us(name), type, characteristics, exclusive, ret_device );
 
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] IoCreateDevice enter",
+        "driver", (unsigned long long)(ULONG_PTR)driver,
+        "manager", (unsigned long long)(ULONG_PTR)manager,
+        "type", (unsigned long long)type );
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] IoCreateDevice enter+",
+        "char", (unsigned long long)characteristics,
+        "ext_size", (unsigned long long)ext_size, NULL, 0 );
+
     if (!(wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(struct wine_device) + ext_size, 1 )))
         return STATUS_NO_MEMORY;
     device = &wine_device->device_obj;
@@ -1738,6 +1921,32 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
                 req->manager    = wine_server_obj_handle( manager );
                 req->user_ptr   = wine_server_client_ptr( device );
                 wine_server_add_data( req, autoW, lstrlenW(autoW) * sizeof(WCHAR) );
+                {
+                    struct __server_request_info *igx_info = (struct __server_request_info *)req;
+                    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                        "[reqlayout-trace] PE-side create_device layout",
+                        "req_base", (unsigned long long)(ULONG_PTR)igx_info,
+                        "sizeof_info", (unsigned long long)sizeof(struct __server_request_info),
+                        "off_data", (unsigned long long)offsetof(struct __server_request_info, data) );
+                    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                        "[reqlayout-trace] PE-side create_device data[0] written",
+                        "data0_addr", (unsigned long long)(ULONG_PTR)&igx_info->data[0],
+                        "data0_ptr", (unsigned long long)(ULONG_PTR)igx_info->data[0].ptr,
+                        "data0_size", (unsigned long long)igx_info->data[0].size );
+                    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                        "[reqlayout-trace] PE-side create_device autoW/data_count",
+                        "autoW_addr", (unsigned long long)(ULONG_PTR)autoW,
+                        "data_count", (unsigned long long)igx_info->data_count,
+                        "off_data_count",
+                        (unsigned long long)offsetof(struct __server_request_info, data_count) );
+                    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                        "[reqlayout-trace] PE-side create_device reply_data",
+                        "reply_data", (unsigned long long)(ULONG_PTR)igx_info->reply_data,
+                        "off_reply_data",
+                        (unsigned long long)offsetof(struct __server_request_info, reply_data),
+                        "req_size",
+                        (unsigned long long)igx_info->u.req.request_header.request_size );
+                }
                 status = wine_server_call( req );
             }
             SERVER_END_REQ;
@@ -1759,6 +1968,9 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
     if (status)
     {
         free_kernel_object( device );
+        wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+            "[pnpman-trace] IoCreateDevice FAILED (create_device server call)",
+            "status", (unsigned long long)(ULONG)status, NULL, 0, NULL, 0 );
         return status;
     }
 
@@ -1766,6 +1978,9 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
     driver->DeviceObject = device;
 
     *ret_device = device;
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] IoCreateDevice OK",
+        "device", (unsigned long long)(ULONG_PTR)device, NULL, 0, NULL, 0 );
     return STATUS_SUCCESS;
 }
 
@@ -4387,6 +4602,7 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
     RegCloseKey( driver_hkey );
 
     TRACE( "loading driver %s\n", wine_dbgstr_w(str) );
+    TRACE( "driver image attributes %#lx error %lu\n", GetFileAttributesW( str ), GetLastError() );
 
     module = LoadLibraryExW( str, 0, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS );
 
@@ -4528,6 +4744,25 @@ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
 error:
     set_service_status( service_handle, SERVICE_STOPPED, 0 );
     CloseServiceHandle( (void *)service_handle );
+    return status;
+}
+
+NTSTATUS CDECL wine_igamecx_load_driver_no_scm( const UNICODE_STRING *service_name )
+{
+    UNICODE_STRING drv_name;
+    NTSTATUS status;
+
+    if (!get_drv_name( &drv_name, service_name ))
+        return STATUS_NO_MEMORY;
+
+    if (wine_rb_get( &wine_drivers, &drv_name ))
+    {
+        RtlFreeUnicodeString( &drv_name );
+        return STATUS_IMAGE_ALREADY_LOADED;
+    }
+
+    status = IoCreateDriver( &drv_name, init_driver );
+    RtlFreeUnicodeString( &drv_name );
     return status;
 }
 

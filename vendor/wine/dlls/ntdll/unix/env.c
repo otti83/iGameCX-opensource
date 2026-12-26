@@ -42,6 +42,7 @@
 # include <pwd.h>
 #endif
 #ifdef __APPLE__
+# include <TargetConditionals.h>
 # include <CoreFoundation/CFLocale.h>
 # include <CoreFoundation/CFString.h>
 # include <crt_externs.h>
@@ -115,6 +116,14 @@ static char *get_nls_file_path( UINT type, UINT id )
         break;
     }
     if (!name) return NULL;
+    {
+        const char *nlsdir = getenv( "WINE_NLS_DIR" );
+        if (nlsdir && nlsdir[0])
+        {
+            if (asprintf( &path, "%s/%s.nls", nlsdir, name ) == -1) return NULL;
+            return path;
+        }
+    }
     if (asprintf( &path, "%s/nls/%s.nls", dir, name ) == -1) return NULL;
     return path;
 }
@@ -127,7 +136,12 @@ static void *read_nls_file( const char *name )
     void *data, *ret = NULL;
     int fd;
 
-    if (asprintf( &path, "%s/nls/%s", dir, name ) == -1) return NULL;
+    const char *nlsdir = getenv( "WINE_NLS_DIR" );
+    if (nlsdir && nlsdir[0])
+    {
+        if (asprintf( &path, "%s/%s", nlsdir, name ) == -1) return NULL;
+    }
+    else if (asprintf( &path, "%s/nls/%s", dir, name ) == -1) return NULL;
 
     if ((fd = open( path, O_RDONLY )) != -1)
     {
@@ -1398,6 +1412,14 @@ static WCHAR *get_initial_directory(void)
     int size;
     WCHAR *ret = NULL;
 
+    {
+        const char *gcwd = getenv( "IGAMECX_GUEST_CWD" );
+        if (gcwd && *gcwd && chdir( gcwd ) == 0)
+            fprintf( stderr, "[iGameCX P6-128] guest CWD set to %s\n", gcwd );
+        else if (gcwd && *gcwd)
+            fprintf( stderr, "[iGameCX P6-128] IGAMECX_GUEST_CWD chdir(%s) failed errno=%d\n", gcwd, errno );
+    }
+
     /* try to get it from the Unix cwd */
 
     for (size = 1024; ; size *= 2)
@@ -1541,6 +1563,21 @@ static WCHAR *build_command_line( WCHAR **wargv )
  */
 static void run_wineboot( WCHAR *env, SIZE_T size )
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    virtual_init_user_shared_data();
+    (void)env; (void)size;
+    return;
+#else
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && defined(IGAMECX_MACOS_NATIVE)
+    if (getenv( "IGAMECX_SKIP_WINEBOOT" )
+            && !strcmp( getenv( "IGAMECX_SKIP_WINEBOOT" ), "1" ))
+    {
+        ERR( "iGameCX diagnostic: IGAMECX_SKIP_WINEBOOT=1; prefix initialization was not run and is unverified.\n" );
+        virtual_init_user_shared_data();
+        (void)env; (void)size;
+        return;
+    }
+#endif
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
     static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
@@ -1610,6 +1647,7 @@ wait:
     if (NtWaitForMultipleObjects( count, handles, WaitAny, FALSE, &timeout ) == WAIT_TIMEOUT)
         ERR( "boot event wait timed out\n" );
     while (count) NtClose( handles[--count] );
+#endif
 }
 
 
@@ -1675,7 +1713,7 @@ static inline void dup_unicode_string( const UNICODE_STRING *src, WCHAR **dst, U
 #endif
 {
     if (!src->Buffer) return;
-    str->Buffer = PtrToUlong( *dst );
+    str->Buffer = igamecx_host_to_guest32( *dst, "wow64 UNICODE_STRING.Buffer" );
     str->Length = src->Length;
     str->MaximumLength = src->MaximumLength;
     memcpy( *dst, src->Buffer, src->MaximumLength );
@@ -1872,7 +1910,7 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
     dup_unicode_string( &params->ShellInfo, &dst, &wow64_params->ShellInfo );
     dup_unicode_string( &params->RuntimeInfo, &dst, &wow64_params->RuntimeInfo );
 
-    wow64_params->Environment = PtrToUlong( dst );
+    wow64_params->Environment = igamecx_host_to_guest32( dst, "wow64_params->Environment" );
     wow64_params->EnvironmentSize = params->EnvironmentSize;
     memcpy( dst, params->Environment, params->EnvironmentSize );
     return wow64_params;
@@ -1900,8 +1938,8 @@ static void init_peb( RTL_USER_PROCESS_PARAMETERS *params )
     {
         void *wow64_params = build_wow64_parameters( params );
 
-        wow_peb->ImageBaseAddress                = PtrToUlong( peb->ImageBaseAddress );
-        wow_peb->ProcessParameters               = PtrToUlong( wow64_params );
+        wow_peb->ImageBaseAddress                = igamecx_host_to_guest32( peb->ImageBaseAddress, "wow_peb->ImageBaseAddress" );
+        wow_peb->ProcessParameters               = igamecx_host_to_guest32( wow64_params, "wow_peb->ProcessParameters" );
         wow_peb->NumberOfProcessors              = peb->NumberOfProcessors;
         wow_peb->NtGlobalFlag                    = peb->NtGlobalFlag;
         wow_peb->CriticalSectionTimeout.QuadPart = peb->CriticalSectionTimeout.QuadPart;
@@ -1973,6 +2011,10 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
         MESSAGE( "wine: failed to open %s\n", debugstr_a(main_argv[1]) );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    fprintf( stderr, "[iGameCX P6-148 EXELOAD] load_main_exe status=0x%x machine=0x%x characteristics=0x%x\n",
+             (unsigned)status, (unsigned)main_image_info.Machine, (unsigned)main_image_info.ImageCharacteristics );
+#endif
 
     if (NT_SUCCESS(status))
     {
@@ -1986,6 +2028,18 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
             status = STATUS_INVALID_IMAGE_FORMAT;
         }
     }
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    {
+        static int no_alt = -1;
+        if (no_alt < 0) { const char *e = getenv( "IGAMECX_ALT_WINELOADER" ); no_alt = (e && *e && *e != '0') ? 0 : 1; }
+        if (no_alt && (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ||
+                       main_image_info.Machine == IMAGE_FILE_MACHINE_I386) &&
+            !(main_image_info.ImageCharacteristics & IMAGE_FILE_DLL))
+            status = STATUS_SUCCESS;
+    }
+    fprintf( stderr, "[iGameCX P6-148 EXELOAD] decision: status=0x%x -> %s\n",
+             (unsigned)status, status ? "start.exe (fallback)" : "in-process" );
+#endif
 
     if (status)  /* try launching it through start.exe */
     {
@@ -2070,6 +2124,8 @@ void init_startup_info(void)
 
     if (!startup_info_size)
     {
+        if (getenv( "IGAMECX_STARTUP_CMDLINE_DIAG" ))
+            fprintf( stderr, "[IGX-CMDLINE] startup_info=0 xint_pos=-1\n" );
         params = build_initial_params();
         init_peb( params );
         return;
@@ -2158,6 +2214,24 @@ void init_startup_info(void)
 
     if (info->dllpath_len) copy_unicode_string( &src, &dst, &params->DllPath, info->dllpath_len );
     copy_unicode_string( &src, &dst, &params->CommandLine, info->cmdline_len );
+    {
+        static const WCHAR xintW[] = {'-','X','i','n','t'};
+        static const WCHAR chorosW[] = {'c','h','o','r','o','s','.','j','a','r'};
+        const unsigned int chars = params->CommandLine.Length / sizeof(WCHAR);
+        int xint_pos = -1;
+        int choros_pos = -1;
+        unsigned int i;
+        for (i = 0; i < chars; ++i)
+        {
+            if (xint_pos < 0 && i + ARRAY_SIZE(xintW) <= chars &&
+                !memcmp( params->CommandLine.Buffer + i, xintW, sizeof(xintW) )) xint_pos = i;
+            if (choros_pos < 0 && i + ARRAY_SIZE(chorosW) <= chars &&
+                !memcmp( params->CommandLine.Buffer + i, chorosW, sizeof(chorosW) )) choros_pos = i;
+        }
+        if (choros_pos >= 0 || xint_pos >= 0)
+            fprintf( stderr, "[IGX-CMDLINE] startup_info=1 cmdline_chars=%u choros_pos=%d xint_pos=%d\n",
+                     chars, choros_pos, xint_pos );
+    }
     copy_unicode_string( &src, &dst, &params->WindowTitle, info->title_len );
     copy_unicode_string( &src, &dst, &params->Desktop, info->desktop_len );
     copy_unicode_string( &src, &dst, &params->ShellInfo, info->shellinfo_len );
@@ -2196,6 +2270,20 @@ static BOOL is_console_handle( HANDLE handle )
     return sync_ioctl( handle, IOCTL_CONDRV_GET_MODE, NULL, 0, &mode, sizeof(mode) ) == STATUS_SUCCESS;
 }
 
+static BOOL unicode_equals_ascii_ci( const UNICODE_STRING *str, const char *ascii )
+{
+    unsigned int i, len = str->Length / sizeof(WCHAR);
+    for (i = 0; i < len && ascii[i]; ++i)
+    {
+        WCHAR wc = str->Buffer[i];
+        char ac = ascii[i];
+        if (wc >= 'A' && wc <= 'Z') wc += 'a' - 'A';
+        if (ac >= 'A' && ac <= 'Z') ac += 'a' - 'A';
+        if (wc != (unsigned char)ac) return FALSE;
+    }
+    return i == len && !ascii[i];
+}
+
 /***********************************************************************
  *           create_startup_info
  */
@@ -2206,12 +2294,41 @@ void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
     struct startup_info_data *info;
     DWORD size;
     void *ptr;
+    const WCHAR *cmd_buffer = get_params_string( params, &params->CommandLine );
+    DWORD cmd_len = params->CommandLine.Length;
+    DWORD insert_pos = 0;
+    BOOL add_xint = FALSE;
+    static const WCHAR jarW[] = {'-','j','a','r',' ','c','h','o','r','o','s','.','j','a','r'};
+    static const WCHAR xintW[] = {'-','X','i','n','t',' '};
+    unsigned int i;
+
+    if (getenv( "IGAMECX_CHOROS_XINT" ) && !strcmp( getenv( "IGAMECX_CHOROS_XINT" ), "1" ) &&
+        unicode_equals_ascii_ci( nt_image,
+          "\\??\\C:\\SteamW64\\steamapps\\common\\3DMark Demo\\bin\\x64\\jre\\bin\\javaw.exe" ))
+    {
+        unsigned int matches = 0, xint_matches = 0, chars = cmd_len / sizeof(WCHAR);
+        for (i = 0; i + ARRAY_SIZE(jarW) <= chars; ++i)
+        {
+            if (!memcmp( cmd_buffer + i, xintW, (ARRAY_SIZE(xintW) - 1) * sizeof(WCHAR) ))
+                xint_matches++;
+            if (!memcmp( cmd_buffer + i, jarW, sizeof(jarW) ) &&
+                (i == 0 || cmd_buffer[i - 1] == ' ') &&
+                (i + ARRAY_SIZE(jarW) == chars || cmd_buffer[i + ARRAY_SIZE(jarW)] == ' '))
+            {
+                insert_pos = i * sizeof(WCHAR);
+                matches++;
+            }
+        }
+        if (matches == 1 && xint_matches == 0 && cmd_len <= MAXDWORD - sizeof(xintW)) add_xint = TRUE;
+        else fprintf( stderr, "[IGX-XINT-SERIALIZE] qualified=0 jar_matches=%u xint_matches=%u\n",
+                      matches, xint_matches );
+    }
 
     size = sizeof(*info);
     size += params->CurrentDirectory.DosPath.Length;
     size += params->DllPath.Length;
     size += nt_image->Length;
-    size += params->CommandLine.Length;
+    size += cmd_len + (add_xint ? sizeof(xintW) : 0);
     size += params->WindowTitle.Length;
     size += params->Desktop.Length;
     size += params->ShellInfo.Length;
@@ -2250,7 +2367,18 @@ void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
     info->imagepath_len = append_string( &ptr, params, nt_image );
     info->curdir_len = append_string( &ptr, params, &params->CurrentDirectory.DosPath );
     info->dllpath_len = append_string( &ptr, params, &params->DllPath );
-    info->cmdline_len = append_string( &ptr, params, &params->CommandLine );
+    if (add_xint)
+    {
+        memcpy( ptr, cmd_buffer, insert_pos );
+        memcpy( (char *)ptr + insert_pos, xintW, sizeof(xintW) );
+        memcpy( (char *)ptr + insert_pos + sizeof(xintW), (const char *)cmd_buffer + insert_pos,
+                cmd_len - insert_pos );
+        info->cmdline_len = cmd_len + sizeof(xintW);
+        ptr = (char *)ptr + info->cmdline_len;
+        fprintf( stderr, "[IGX-XINT-SERIALIZE] qualified=1 insert_chars=%u cmdline_chars=%u\n",
+                 insert_pos / (unsigned int)sizeof(WCHAR), info->cmdline_len / (unsigned int)sizeof(WCHAR) );
+    }
+    else info->cmdline_len = append_string( &ptr, params, &params->CommandLine );
     info->title_len = append_string( &ptr, params, &params->WindowTitle );
     info->desktop_len = append_string( &ptr, params, &params->Desktop );
     info->shellinfo_len = append_string( &ptr, params, &params->ShellInfo );
@@ -2310,7 +2438,14 @@ NTSTATUS WINAPI NtInitializeNlsFiles( void **ptr, LCID *lcid, LARGE_INTEGER *siz
     SIZE_T mapsize;
     NTSTATUS status;
 
-    if (asprintf( &path, "%s/nls/locale.nls", dir ) == -1) return STATUS_NO_MEMORY;
+    {
+        const char *nlsdir = getenv( "WINE_NLS_DIR" );
+        if (nlsdir && nlsdir[0])
+        {
+            if (asprintf( &path, "%s/locale.nls", nlsdir ) == -1) return STATUS_NO_MEMORY;
+        }
+        else if (asprintf( &path, "%s/nls/locale.nls", dir ) == -1) return STATUS_NO_MEMORY;
+    }
     status = open_nls_data_file( path, system_dir, &file );
     free( path );
     if (!status)

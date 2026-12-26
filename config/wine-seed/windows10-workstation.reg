@@ -1,0 +1,32 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[Software\\Microsoft\\Windows NT\\CurrentVersion] 0
+#time=0
+"CurrentVersion"="6.3"
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+"CurrentMajorVersionNumber"=dword:0000000a
+"CurrentMinorVersionNumber"=dword:00000000
+"ProductName"="Windows 10 Pro"
+"CSDVersion"=""
+
+[Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion] 0
+#time=0
+"CurrentVersion"="6.3"
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+"CurrentMajorVersionNumber"=dword:0000000a
+"CurrentMinorVersionNumber"=dword:00000000
+"ProductName"="Windows 10 Pro"
+"CSDVersion"=""
+
+[System\\CurrentControlSet\\Control\\ProductOptions] 0
+#time=0
+"ProductType"="WinNT"
+
+[System\\CurrentControlSet\\Control\\Windows] 0
+#time=0
+"CSDVersion"=dword:00000000

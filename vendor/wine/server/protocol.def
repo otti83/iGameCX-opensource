@@ -4375,3 +4375,66 @@ struct fd_desc
 @REPLY
     obj_handle_t        handle;         /* handle to the ALPC port */
 @END
+
+
+@REQ(igamecx_shared_device_register)
+@REPLY
+    unsigned __int64    device_id;
+@END
+
+@REQ(igamecx_shared_device_unregister)
+    unsigned __int64    device_id;
+@END
+
+@REQ(igamecx_shared_surface_prepare)
+    unsigned int        token;
+    unsigned int        width;
+    unsigned int        height;
+    unsigned int        format;
+    unsigned int        misc_flags;
+    unsigned __int64    device_id;
+@REPLY
+    unsigned int        token;
+    unsigned __int64    lease;
+    unsigned int        width;
+    unsigned int        height;
+    unsigned int        format;
+    unsigned int        misc_flags;
+    unsigned __int64    broker_id;
+    unsigned __int64    generation;
+@END
+
+@REQ(igamecx_shared_surface_commit)
+    unsigned __int64    lease;
+@REPLY
+    obj_handle_t        handle;
+    unsigned int        token;
+@END
+
+@REQ(igamecx_shared_surface_abort)
+    unsigned __int64    lease;
+@END
+
+@REQ(igamecx_shared_keyed_wait)
+    obj_handle_t        view;
+    unsigned __int64    key;
+@REPLY
+    obj_handle_t        wait_handle;
+@END
+
+@REQ(igamecx_shared_keyed_release_begin)
+    obj_handle_t        view;
+    unsigned __int64    key;
+@REPLY
+    unsigned __int64    nonce;
+@END
+
+@REQ(igamecx_shared_keyed_release_commit)
+    obj_handle_t        view;
+    unsigned __int64    nonce;
+@END
+
+@REQ(igamecx_shared_keyed_release_abort)
+    obj_handle_t        view;
+    unsigned __int64    nonce;
+@END

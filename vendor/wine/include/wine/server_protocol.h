@@ -6269,6 +6269,124 @@ struct alpc_create_port_reply
 };
 
 
+struct igamecx_shared_device_register_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct igamecx_shared_device_register_reply
+{
+    struct reply_header __header;
+    unsigned __int64    device_id;
+};
+
+struct igamecx_shared_device_unregister_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+    unsigned __int64    device_id;
+};
+struct igamecx_shared_device_unregister_reply
+{
+    struct reply_header __header;
+};
+
+struct igamecx_shared_surface_prepare_request
+{
+    struct request_header __header;
+    unsigned int        token;
+    unsigned int        width;
+    unsigned int        height;
+    unsigned int        format;
+    unsigned int        misc_flags;
+    unsigned __int64    device_id;
+};
+struct igamecx_shared_surface_prepare_reply
+{
+    struct reply_header __header;
+    unsigned int        token;
+    char __pad_12[4];
+    unsigned __int64    lease;
+    unsigned int        width;
+    unsigned int        height;
+    unsigned int        format;
+    unsigned int        misc_flags;
+    unsigned __int64    broker_id;
+    unsigned __int64    generation;
+};
+
+struct igamecx_shared_surface_commit_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+    unsigned __int64    lease;
+};
+struct igamecx_shared_surface_commit_reply
+{
+    struct reply_header __header;
+    obj_handle_t        handle;
+    unsigned int        token;
+};
+
+struct igamecx_shared_surface_abort_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+    unsigned __int64    lease;
+};
+struct igamecx_shared_surface_abort_reply
+{
+    struct reply_header __header;
+};
+
+struct igamecx_shared_keyed_wait_request
+{
+    struct request_header __header;
+    obj_handle_t        view;
+    unsigned __int64    key;
+};
+struct igamecx_shared_keyed_wait_reply
+{
+    struct reply_header __header;
+    obj_handle_t        wait_handle;
+    char __pad_12[4];
+};
+
+struct igamecx_shared_keyed_release_begin_request
+{
+    struct request_header __header;
+    obj_handle_t        view;
+    unsigned __int64    key;
+};
+struct igamecx_shared_keyed_release_begin_reply
+{
+    struct reply_header __header;
+    unsigned __int64    nonce;
+};
+
+struct igamecx_shared_keyed_release_commit_request
+{
+    struct request_header __header;
+    obj_handle_t        view;
+    unsigned __int64    nonce;
+};
+struct igamecx_shared_keyed_release_commit_reply
+{
+    struct reply_header __header;
+};
+
+struct igamecx_shared_keyed_release_abort_request
+{
+    struct request_header __header;
+    obj_handle_t        view;
+    unsigned __int64    nonce;
+};
+struct igamecx_shared_keyed_release_abort_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6578,6 +6696,15 @@ enum request
     REQ_d3dkmt_sync_wait,
     REQ_d3dkmt_sync_signal,
     REQ_alpc_create_port,
+    REQ_igamecx_shared_device_register,
+    REQ_igamecx_shared_device_unregister,
+    REQ_igamecx_shared_surface_prepare,
+    REQ_igamecx_shared_surface_commit,
+    REQ_igamecx_shared_surface_abort,
+    REQ_igamecx_shared_keyed_wait,
+    REQ_igamecx_shared_keyed_release_begin,
+    REQ_igamecx_shared_keyed_release_commit,
+    REQ_igamecx_shared_keyed_release_abort,
     REQ_NB_REQUESTS
 };
 
@@ -6892,6 +7019,15 @@ union generic_request
     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
     struct alpc_create_port_request alpc_create_port_request;
+    struct igamecx_shared_device_register_request igamecx_shared_device_register_request;
+    struct igamecx_shared_device_unregister_request igamecx_shared_device_unregister_request;
+    struct igamecx_shared_surface_prepare_request igamecx_shared_surface_prepare_request;
+    struct igamecx_shared_surface_commit_request igamecx_shared_surface_commit_request;
+    struct igamecx_shared_surface_abort_request igamecx_shared_surface_abort_request;
+    struct igamecx_shared_keyed_wait_request igamecx_shared_keyed_wait_request;
+    struct igamecx_shared_keyed_release_begin_request igamecx_shared_keyed_release_begin_request;
+    struct igamecx_shared_keyed_release_commit_request igamecx_shared_keyed_release_commit_request;
+    struct igamecx_shared_keyed_release_abort_request igamecx_shared_keyed_release_abort_request;
 };
 union generic_reply
 {
@@ -7204,6 +7340,15 @@ union generic_reply
     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
     struct alpc_create_port_reply alpc_create_port_reply;
+    struct igamecx_shared_device_register_reply igamecx_shared_device_register_reply;
+    struct igamecx_shared_device_unregister_reply igamecx_shared_device_unregister_reply;
+    struct igamecx_shared_surface_prepare_reply igamecx_shared_surface_prepare_reply;
+    struct igamecx_shared_surface_commit_reply igamecx_shared_surface_commit_reply;
+    struct igamecx_shared_surface_abort_reply igamecx_shared_surface_abort_reply;
+    struct igamecx_shared_keyed_wait_reply igamecx_shared_keyed_wait_reply;
+    struct igamecx_shared_keyed_release_begin_reply igamecx_shared_keyed_release_begin_reply;
+    struct igamecx_shared_keyed_release_commit_reply igamecx_shared_keyed_release_commit_reply;
+    struct igamecx_shared_keyed_release_abort_reply igamecx_shared_keyed_release_abort_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 993

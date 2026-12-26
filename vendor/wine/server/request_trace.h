@@ -3530,6 +3530,92 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_igamecx_shared_device_register_request( const struct igamecx_shared_device_register_request *req )
+{
+}
+
+static void dump_igamecx_shared_device_register_reply( const struct igamecx_shared_device_register_reply *req )
+{
+    dump_uint64( " device_id=", &req->device_id );
+}
+
+static void dump_igamecx_shared_device_unregister_request( const struct igamecx_shared_device_unregister_request *req )
+{
+    dump_uint64( " device_id=", &req->device_id );
+}
+
+static void dump_igamecx_shared_surface_prepare_request( const struct igamecx_shared_surface_prepare_request *req )
+{
+    fprintf( stderr, " token=%08x", req->token );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
+    fprintf( stderr, ", format=%08x", req->format );
+    fprintf( stderr, ", misc_flags=%08x", req->misc_flags );
+    dump_uint64( ", device_id=", &req->device_id );
+}
+
+static void dump_igamecx_shared_surface_prepare_reply( const struct igamecx_shared_surface_prepare_reply *req )
+{
+    fprintf( stderr, " token=%08x", req->token );
+    dump_uint64( ", lease=", &req->lease );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
+    fprintf( stderr, ", format=%08x", req->format );
+    fprintf( stderr, ", misc_flags=%08x", req->misc_flags );
+    dump_uint64( ", broker_id=", &req->broker_id );
+    dump_uint64( ", generation=", &req->generation );
+}
+
+static void dump_igamecx_shared_surface_commit_request( const struct igamecx_shared_surface_commit_request *req )
+{
+    dump_uint64( " lease=", &req->lease );
+}
+
+static void dump_igamecx_shared_surface_commit_reply( const struct igamecx_shared_surface_commit_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", token=%08x", req->token );
+}
+
+static void dump_igamecx_shared_surface_abort_request( const struct igamecx_shared_surface_abort_request *req )
+{
+    dump_uint64( " lease=", &req->lease );
+}
+
+static void dump_igamecx_shared_keyed_wait_request( const struct igamecx_shared_keyed_wait_request *req )
+{
+    fprintf( stderr, " view=%04x", req->view );
+    dump_uint64( ", key=", &req->key );
+}
+
+static void dump_igamecx_shared_keyed_wait_reply( const struct igamecx_shared_keyed_wait_reply *req )
+{
+    fprintf( stderr, " wait_handle=%04x", req->wait_handle );
+}
+
+static void dump_igamecx_shared_keyed_release_begin_request( const struct igamecx_shared_keyed_release_begin_request *req )
+{
+    fprintf( stderr, " view=%04x", req->view );
+    dump_uint64( ", key=", &req->key );
+}
+
+static void dump_igamecx_shared_keyed_release_begin_reply( const struct igamecx_shared_keyed_release_begin_reply *req )
+{
+    dump_uint64( " nonce=", &req->nonce );
+}
+
+static void dump_igamecx_shared_keyed_release_commit_request( const struct igamecx_shared_keyed_release_commit_request *req )
+{
+    fprintf( stderr, " view=%04x", req->view );
+    dump_uint64( ", nonce=", &req->nonce );
+}
+
+static void dump_igamecx_shared_keyed_release_abort_request( const struct igamecx_shared_keyed_release_abort_request *req )
+{
+    fprintf( stderr, " view=%04x", req->view );
+    dump_uint64( ", nonce=", &req->nonce );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3841,6 +3927,15 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_request,
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
+    (dump_func)dump_igamecx_shared_device_register_request,
+    (dump_func)dump_igamecx_shared_device_unregister_request,
+    (dump_func)dump_igamecx_shared_surface_prepare_request,
+    (dump_func)dump_igamecx_shared_surface_commit_request,
+    (dump_func)dump_igamecx_shared_surface_abort_request,
+    (dump_func)dump_igamecx_shared_keyed_wait_request,
+    (dump_func)dump_igamecx_shared_keyed_release_begin_request,
+    (dump_func)dump_igamecx_shared_keyed_release_commit_request,
+    (dump_func)dump_igamecx_shared_keyed_release_abort_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4152,6 +4247,15 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_reply,
     NULL,
     (dump_func)dump_alpc_create_port_reply,
+    (dump_func)dump_igamecx_shared_device_register_reply,
+    NULL,
+    (dump_func)dump_igamecx_shared_surface_prepare_reply,
+    (dump_func)dump_igamecx_shared_surface_commit_reply,
+    NULL,
+    (dump_func)dump_igamecx_shared_keyed_wait_reply,
+    (dump_func)dump_igamecx_shared_keyed_release_begin_reply,
+    NULL,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4463,6 +4567,15 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_wait",
     "d3dkmt_sync_signal",
     "alpc_create_port",
+    "igamecx_shared_device_register",
+    "igamecx_shared_device_unregister",
+    "igamecx_shared_surface_prepare",
+    "igamecx_shared_surface_commit",
+    "igamecx_shared_surface_abort",
+    "igamecx_shared_keyed_wait",
+    "igamecx_shared_keyed_release_begin",
+    "igamecx_shared_keyed_release_commit",
+    "igamecx_shared_keyed_release_abort",
 };
 
 static const struct
@@ -4527,6 +4640,7 @@ static const struct
     { "INVALID_CID",                 STATUS_INVALID_CID },
     { "INVALID_CONNECTION",          STATUS_INVALID_CONNECTION },
     { "INVALID_DEVICE_REQUEST",      STATUS_INVALID_DEVICE_REQUEST },
+    { "INVALID_DEVICE_STATE",        STATUS_INVALID_DEVICE_STATE },
     { "INVALID_FILE_FOR_SECTION",    STATUS_INVALID_FILE_FOR_SECTION },
     { "INVALID_HANDLE",              STATUS_INVALID_HANDLE },
     { "INVALID_IMAGE_FORMAT",        STATUS_INVALID_IMAGE_FORMAT },
@@ -4599,6 +4713,7 @@ static const struct
     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
+    { "RETRY",                       STATUS_RETRY },
     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
     { "SEMAPHORE_LIMIT_EXCEEDED",    STATUS_SEMAPHORE_LIMIT_EXCEEDED },
     { "SHARING_VIOLATION",           STATUS_SHARING_VIOLATION },

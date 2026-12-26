@@ -31,6 +31,9 @@
 #include "ntgdi.h"
 
 #include "wine/opengl_driver.h"
+#ifdef WINE_UNIX_LIB
+#include "wine/igamecx_guest_ptr.h"
+#endif
 #include "unix_thunks.h"
 
 extern struct opengl_funcs null_opengl_funcs;
@@ -65,19 +68,35 @@ static inline GLsync get_unix_sync( GLsync sync )
 
 #ifdef _WIN64
 
-static inline void *copy_wow64_ptr32s( UINT_PTR address, ULONG count )
+#define WOW64_VALUES   0
+#define WOW64_POINTERS 1
+
+extern void *wow64_buffer_pointer( TEB *teb, GLenum binding, PTR32 ptr );
+
+static inline void *copy_wow64_ptr32s( TEB *teb, GLenum kind, PTR32 address, ULONG count )
 {
-    ULONG *ptrs = (ULONG *)address;
+    ULONG *ptrs = igamecx_guest_to_host32( address );
     void **tmp;
 
     if (!ptrs || !(tmp = calloc( count, sizeof(*tmp) ))) return NULL;
-    while (count--) tmp[count] = ULongToPtr(ptrs[count]);
+    while (count--)
+    {
+        if (kind == WOW64_VALUES) tmp[count] = ULongToPtr(ptrs[count]);
+        else if (kind == WOW64_POINTERS) tmp[count] = igamecx_guest_to_host32( ptrs[count] );
+        else tmp[count] = wow64_buffer_pointer( teb, kind, ptrs[count] );
+    }
     return tmp;
 }
 
 static inline TEB *get_teb64( ULONG teb32 )
 {
-    TEB32 *teb32_ptr = ULongToPtr( teb32 );
+    TEB32 *teb32_ptr;
+
+#ifdef WINE_UNIX_LIB
+    teb32_ptr = igamecx_guest_to_host32( teb32 );
+#else
+    teb32_ptr = ULongToPtr( teb32 );
+#endif
     return (TEB *)((char *)teb32_ptr + teb32_ptr->WowTebOffset);
 }
 

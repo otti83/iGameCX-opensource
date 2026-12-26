@@ -1270,6 +1270,14 @@ PVOID WINAPI DECLSPEC_HOTPATCH FlsGetValue( DWORD index )
     return data;
 }
 
+PVOID WINAPI DECLSPEC_HOTPATCH FlsGetValue2( DWORD index )
+{
+    void *data = NULL;
+
+    RtlFlsGetValue( index, &data );
+    return data;
+}
+
 
 /***********************************************************************
  *           FlsSetValue   (kernelbase.@)

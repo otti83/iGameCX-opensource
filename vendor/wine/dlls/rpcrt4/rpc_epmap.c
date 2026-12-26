@@ -21,6 +21,7 @@
  */
 
 #include <stdarg.h>
+#include <stdio.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -81,8 +82,20 @@ static BOOL start_rpcss(void)
     SC_HANDLE scm, service;
     SERVICE_STATUS_PROCESS status;
     BOOL ret = FALSE;
+    char igx_buf[8];
+    DWORD igx_len;
 
     TRACE("\n");
+
+    igx_len = GetEnvironmentVariableA( "IGAMECX_RPCSS_INPROC_BOOTSTRAPPING",
+                                        igx_buf, sizeof(igx_buf) );
+    if (igx_len > 0 && igx_len < sizeof(igx_buf) && igx_buf[0] == '1')
+    {
+        fprintf( stderr,
+                 "[iGameCX rpcrt4] in-process rpcss bootstrap active, "
+                 "skip recursive SCM start (= would have opened \\??\\pipe\\svcctl)\n" );
+        return FALSE;
+    }
 
     if (!(scm = OpenSCManagerW( NULL, NULL, 0 )))
     {

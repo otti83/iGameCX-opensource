@@ -32,10 +32,20 @@
 #include "ddk/hidtypes.h"
 
 #include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(hid);
 #include "wine/list.h"
 #include "wine/unixlib.h"
 
 #include "unix_private.h"
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include "igamecx_pad_shm.h"
+#include "wine/igamecx_shared_map.h"
 
 struct mouse_device
 {
@@ -114,6 +124,103 @@ static const struct device_desc mouse_device_desc =
     .product = {'W','i','n','e',' ','H','I','D',' ','m','o','u','s','e',0},
     .serialnumber = {'0','0','0','0',0},
 };
+
+struct gamepad_device
+{
+    struct unix_device unix_device;
+};
+
+static void gamepad_destroy(struct unix_device *iface)
+{
+}
+
+static NTSTATUS gamepad_start(struct unix_device *iface)
+{
+    return STATUS_SUCCESS;
+}
+
+static void gamepad_stop(struct unix_device *iface)
+{
+}
+
+static NTSTATUS gamepad_haptics_start(struct unix_device *iface, UINT duration_ms,
+                                      USHORT rumble_intensity, USHORT buzz_intensity,
+                                      USHORT left_intensity, USHORT right_intensity)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gamepad_haptics_stop(struct unix_device *iface)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gamepad_physical_device_control(struct unix_device *iface, USAGE control)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gamepad_physical_device_set_gain(struct unix_device *iface, BYTE percent)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gamepad_physical_effect_control(struct unix_device *iface, BYTE index,
+                                                USAGE control, BYTE iterations)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gamepad_physical_effect_update(struct unix_device *iface, BYTE index,
+                                               struct effect_params *params)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+static const struct hid_device_vtbl gamepad_vtbl =
+{
+    gamepad_destroy,
+    gamepad_start,
+    gamepad_stop,
+    gamepad_haptics_start,
+    gamepad_haptics_stop,
+    gamepad_physical_device_control,
+    gamepad_physical_device_set_gain,
+    gamepad_physical_effect_control,
+    gamepad_physical_effect_update,
+};
+
+static const struct device_desc gamepad_device_desc =
+{
+    .vid = 0x845e,
+    .pid = 0x0003,
+    .interface = -1,
+    .bus_id = -1,
+    .is_gamepad = TRUE,
+    .manufacturer = {'T','h','e',' ','W','i','n','e',' ','P','r','o','j','e','c','t',0},
+    .product = {'i','G','a','m','e','C','X',' ','v','i','r','t','u','a','l',' ','p','a','d',0},
+    .serialnumber = {'0','0','0','0',0},
+};
+
+static NTSTATUS gamepad_device_create(void *args)
+{
+    const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
+    struct device_create_params *params = args;
+    struct unix_device *iface;
+
+    if (!(iface = hid_device_create(&gamepad_vtbl, sizeof(struct gamepad_device))))
+        return STATUS_NO_MEMORY;
+    if (!hid_device_begin_report_descriptor(iface, &device_usage))
+        return STATUS_NO_MEMORY;
+    if (!hid_device_add_gamepad(iface))
+        return STATUS_NO_MEMORY;
+    if (!hid_device_end_report_descriptor(iface))
+        return STATUS_NO_MEMORY;
+
+    params->desc = gamepad_device_desc;
+    params->device = (UINT_PTR)iface;
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS mouse_device_create(void *args)
 {
@@ -305,6 +412,119 @@ static NTSTATUS unix_device_set_feature_report(void *args)
     return STATUS_SUCCESS;
 }
 
+
+static struct igamecx_pad_state *igx_pad_shm;
+static UINT32 igx_pad_last_seq;
+static int igx_pad_attach_failed;
+
+static void igx_pad_shm_attach(void)
+{
+    void *p;
+
+    if (igx_pad_shm || igx_pad_attach_failed) return;
+    p = igamecx_shared_map_impl(IGX_PAD_SHM_NAME, IGX_PAD_SHM_LEAF,
+                               sizeof(struct igamecx_pad_state), NULL);
+
+    if (p == MAP_FAILED || !p)
+    {
+        igx_pad_attach_failed = 1;
+        ERR( "iGameCX virtual pad: could not map the pad state -- the device is "
+             "created but WILL NEVER REPORT. This is a failure, not a quiet default.\n" );
+        return;
+    }
+    igx_pad_shm = p;
+}
+
+static void igx_pad_apply( struct unix_device *iface, const struct igamecx_pad_state *st )
+{
+    unsigned i;
+
+    hid_device_set_abs_axis( iface, 0, st->lx );
+    hid_device_set_abs_axis( iface, 1, st->ly );
+    hid_device_set_abs_axis( iface, 2, st->rx );
+    hid_device_set_abs_axis( iface, 3, st->ry );
+    hid_device_set_abs_axis( iface, 4, st->lt );
+    hid_device_set_abs_axis( iface, 5, st->rt );
+
+    hid_device_set_hatswitch_x( iface, 0, st->hat_x );
+    hid_device_set_hatswitch_y( iface, 0, st->hat_y );
+
+    for (i = 0; i < 14; i++)
+        hid_device_set_button( iface, i, (st->buttons >> i) & 1 );
+    for (i = 0; i < 8; i++)
+        hid_device_set_button( iface, 14 + i, (st->vendor_buttons >> i) & 1 );
+}
+
+static NTSTATUS gamepad_poll_state(void *args)
+{
+    struct gamepad_poll_params *params = args;
+    struct unix_device *iface = (struct unix_device *)(UINT_PTR)params->device;
+    struct igamecx_pad_state snapshot;
+    UINT32 seq;
+
+    params->changed = 0;
+    params->report_len = 0;
+
+    if (!iface) return STATUS_INVALID_PARAMETER;
+
+    igx_pad_shm_attach();
+    if (!igx_pad_shm) return STATUS_DEVICE_NOT_READY;
+
+    if (igx_pad_shm->magic != IGX_PAD_SHM_MAGIC) return STATUS_SUCCESS;
+    if (igx_pad_shm->version != IGX_PAD_SHM_VERSION ||
+        igx_pad_shm->size != sizeof(struct igamecx_pad_state))
+    {
+        static int warned;
+        if (!warned)
+        {
+            warned = 1;
+            ERR( "iGameCX virtual pad: shared state layout mismatch -- writer says "
+                 "version %u size %u, this build expects version %u size %u. REFUSING to "
+                 "read it; a guess here shows up as the wrong axis moving.\n",
+                 (unsigned)igx_pad_shm->version, (unsigned)igx_pad_shm->size,
+                 (unsigned)IGX_PAD_SHM_VERSION, (unsigned)sizeof(struct igamecx_pad_state) );
+        }
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    seq = igx_pad_shm->seq;
+    if (seq == igx_pad_last_seq) return STATUS_SUCCESS;
+
+    memcpy( &snapshot, (const void *)igx_pad_shm, sizeof(snapshot) );
+    if (igx_pad_shm->seq != seq) return STATUS_SUCCESS;
+
+    if (!iface->hid_device_state.report_buf || !iface->hid_device_state.report_len)
+    {
+        static int said;
+        if (!said)
+        {
+            said = 1;
+            ERR( "iGameCX virtual pad: refusing to apply a snapshot -- iface %p has "
+                 "report_buf %p report_len %u. The device is not the one the feed "
+                 "thread thinks it is, or it has been torn down.\n",
+                 iface, iface->hid_device_state.report_buf,
+                 (unsigned)iface->hid_device_state.report_len );
+        }
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    igx_pad_last_seq = seq;
+    igx_pad_apply( iface, &snapshot );
+
+    if (iface->hid_device_state.report_len > sizeof(params->report))
+    {
+        ERR( "iGameCX virtual pad: report_len %u exceeds the %u-byte transfer buffer\n",
+             (unsigned)iface->hid_device_state.report_len, (unsigned)sizeof(params->report) );
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    memcpy( params->report, iface->hid_device_state.report_buf,
+            iface->hid_device_state.report_len );
+    params->report_len = iface->hid_device_state.report_len;
+    params->changed = 1;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     sdl_bus_init,
@@ -318,6 +538,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     iohid_bus_stop,
     mouse_device_create,
     keyboard_device_create,
+    gamepad_device_create,
+    gamepad_poll_state,
     unix_device_remove,
     unix_device_start,
     unix_device_get_report_descriptor,

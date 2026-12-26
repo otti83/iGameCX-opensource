@@ -20,6 +20,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -102,6 +103,25 @@ static void init_reserved_areas(void)
 }
 
 #endif
+
+struct igx_exec_diag_record
+{
+    char phase;
+    int error;
+    unsigned int status;
+};
+
+static int igx_exec_diag_fd(void)
+{
+    const char *value = getenv( "IGAMECX_EXEC_DIAG_FD" );
+    return value && *value ? atoi( value ) : -1;
+}
+
+static void igx_exec_diag_write( int fd, char phase )
+{
+    struct igx_exec_diag_record record = { phase, errno, 0 };
+    if (fd != -1) write( fd, &record, sizeof(record) );
+}
 
 /* canonicalize path and return its directory name */
 static char *realpath_dirname( const char *name )
@@ -196,6 +216,25 @@ static void *try_dlopen( const char *argv0 )
 int main( int argc, char *argv[] )
 {
     void *handle;
+#ifdef __APPLE__
+    unsigned char input_random[16];
+    char input_incarnation[33];
+    unsigned int input_i;
+    arc4random_buf( input_random, sizeof(input_random) );
+    for (input_i = 0; input_i < sizeof(input_random); ++input_i)
+        snprintf( input_incarnation + 2 * input_i, 3, "%02x", input_random[input_i] );
+    if (setenv( "IGAMECX_INPUT_INCARNATION", input_incarnation, 1 )) return 1;
+#endif
+    int diag_fd = igx_exec_diag_fd();
+    const char *p6206_trace = getenv( "IGAMECX_P6_119_REQ_TRACE" );
+
+    igx_exec_diag_write( diag_fd, 'M' );
+
+    if (p6206_trace && *p6206_trace == '1')
+    {
+        static const char marker[] = "[iGameCX P6-206 loader] main reached\n";
+        write( 2, marker, sizeof(marker) - 1 );
+    }
 
     init_reserved_areas();
 
@@ -203,11 +242,24 @@ int main( int argc, char *argv[] )
         (handle = try_dlopen( argv[0] )))
     {
         void (*init_func)(int, char **) = dlsym( handle, "__wine_main" );
-        if (init_func) init_func( argc, argv );
+        igx_exec_diag_write( diag_fd, 'D' );
+        if (p6206_trace && *p6206_trace == '1')
+        {
+            static const char marker[] = "[iGameCX P6-206 loader] ntdll loaded\n";
+            write( 2, marker, sizeof(marker) - 1 );
+        }
+        if (init_func)
+        {
+            igx_exec_diag_write( diag_fd, 'I' );
+            if (diag_fd != -1) close( diag_fd );
+            init_func( argc, argv );
+        }
         fprintf( stderr, "wine: __wine_main function not found in ntdll.so\n" );
         exit(1);
     }
 
+    igx_exec_diag_write( diag_fd, 'E' );
+    if (diag_fd != -1) close( diag_fd );
     fprintf( stderr, "wine: could not load ntdll.so: %s\n", dlerror() );
     pthread_detach( pthread_self() );  /* force importing libpthread for OpenGL */
     exit(1);

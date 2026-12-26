@@ -681,10 +681,39 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
     status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
                          iosb_32to64( &io, io32 ), buffer, len, offset, key );
     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, TRUE, status );
+    if (status && status != STATUS_PENDING && status != STATUS_END_OF_FILE)
+    {
+        static LONG bad_reads;
+        if (InterlockedIncrement( &bad_reads ) <= 24)
+            ERR( "iGameCX P6-155 READ-FAILED #%d: handle %p len %u -> %#x (a title that does not "
+                 "check its reads will deserialise the buffer it never received)\n",
+                 (int)bad_reads, handle, (unsigned)len, (unsigned)status );
+    }
+    else if (!status && io.Information < len)
+    {
+        static LONG short_reads;
+        if (InterlockedIncrement( &short_reads ) <= 24)
+            ERR( "iGameCX P6-155 SHORT-READ #%d: handle %p asked %u got %u\n",
+                 (int)short_reads, handle, (unsigned)len, (unsigned)io.Information );
+    }
     put_iosb( io32, &io );
     return status;
 }
 
+
+static FILE_SEGMENT_ELEMENT *segments_32to64( FILE_SEGMENT_ELEMENT *segments, ULONG len )
+{
+    FILE_SEGMENT_ELEMENT *host;
+    ULONG max, i;
+
+    if (!segments) return NULL;
+    max = len / 4096 + 2;
+    if (!(host = Wow64AllocateTemp( max * sizeof(*host) ))) return NULL;
+    for (i = 0; i + 1 < max && segments[i].Buffer; i++)
+        host[i].Buffer = guest_to_host( (ULONG)(ULONG_PTR)segments[i].Buffer );
+    host[i].Buffer = NULL;
+    return host;
+}
 
 /**********************************************************************
  *           wow64_NtReadFileScatter
@@ -702,10 +731,13 @@ NTSTATUS WINAPI wow64_NtReadFileScatter( UINT *args )
     ULONG *key = get_ptr( &args );
 
     IO_STATUS_BLOCK io;
+    FILE_SEGMENT_ELEMENT *segments64 = NULL;
     NTSTATUS status;
 
+    if (segments && !(segments64 = segments_32to64( segments, len ))) return STATUS_NO_MEMORY;
+
     status = NtReadFileScatter( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments64, len, offset, key );
     put_iosb( io32, &io );
     return status;
 }
@@ -948,10 +980,13 @@ NTSTATUS WINAPI wow64_NtWriteFileGather( UINT *args )
     ULONG *key = get_ptr( &args );
 
     IO_STATUS_BLOCK io;
+    FILE_SEGMENT_ELEMENT *segments64 = NULL;
     NTSTATUS status;
 
+    if (segments && !(segments64 = segments_32to64( segments, len ))) return STATUS_NO_MEMORY;
+
     status = NtWriteFileGather( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments64, len, offset, key );
     put_iosb( io32, &io );
     return status;
 }

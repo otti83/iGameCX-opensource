@@ -26,6 +26,8 @@
 #endif
 
 #include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ntstatus.h"
@@ -65,6 +67,403 @@ NTSTATUS open_hkcu_key( const char *path, HANDLE *key )
     init_unicode_string( &name, bufferW );
     InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
     return NtCreateKey( key, KEY_ALL_ACCESS, &attr, 0, NULL, 0, NULL );
+}
+
+
+static void igamecx_reg_set_sz( HANDLE key, const char *name, const char *val )
+{
+    WCHAR nameW[128], valW[544];
+    UNICODE_STRING us;
+    size_t vl = strlen( val );
+    if (vl > 540) return;
+    ascii_to_unicode( nameW, name, strlen( name ) + 1 );
+    ascii_to_unicode( valW, val, vl + 1 );
+    init_unicode_string( &us, nameW );
+    NtSetValueKey( key, &us, 0, REG_SZ, valW, (vl + 1) * sizeof(WCHAR) );
+}
+
+static BOOL igamecx_reg_seed_sz( HANDLE key, const char *name, const char *val )
+{
+    WCHAR nameW[128], valW[544];
+    UNICODE_STRING us;
+    BYTE existing[32];
+    ULONG length;
+    size_t vl = strlen( val );
+    NTSTATUS status;
+
+    if (strlen( name ) >= ARRAY_SIZE(nameW) || vl > 540) return FALSE;
+    ascii_to_unicode( nameW, name, strlen( name ) + 1 );
+    init_unicode_string( &us, nameW );
+    status = NtQueryValueKey( key, &us, KeyValuePartialInformation, existing, sizeof(existing), &length );
+    if (status != STATUS_OBJECT_NAME_NOT_FOUND) return FALSE;
+    ascii_to_unicode( valW, val, vl + 1 );
+    return !NtSetValueKey( key, &us, 0, REG_SZ, valW, (vl + 1) * sizeof(WCHAR) );
+}
+
+static void igamecx_reg_set_dword( HANDLE key, const char *name, DWORD val )
+{
+    WCHAR nameW[128];
+    UNICODE_STRING us;
+    ascii_to_unicode( nameW, name, strlen( name ) + 1 );
+    init_unicode_string( &us, nameW );
+    NtSetValueKey( key, &us, 0, REG_DWORD, &val, sizeof(val) );
+}
+
+static NTSTATUS igamecx_hkcu_create( const char *path, HANDLE *key )
+{
+    NTSTATUS status = open_hkcu_key( path, key );
+    if (status) *key = 0;
+    return status;
+}
+
+static NTSTATUS igamecx_hklm_create( const char *subpath, HANDLE *key )
+{
+    char buffer[512];
+    WCHAR bufferW[512];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+    int len = snprintf( buffer, sizeof(buffer), "\\Registry\\Machine\\%s", subpath );
+
+    *key = 0;
+    if (len <= 0 || (size_t)len >= sizeof(buffer)) return STATUS_NAME_TOO_LONG;
+    ascii_to_unicode( bufferW, buffer, len + 1 );
+    init_unicode_string( &name, bufferW );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = NtCreateKey( key, KEY_ALL_ACCESS, &attr, 0, NULL, 0, NULL );
+    if (status) *key = 0;
+    return status;
+}
+
+static void igamecx_steam_fill_tree( NTSTATUS (*mk)( const char *, HANDLE * ),
+                                     const char *base, DWORD pid,
+                                     const char *spath, const char *cdll64,
+                                     const char *cdll32, NTSTATUS *st_steam,
+                                     NTSTATUS *st_active )
+{
+    char path[256];
+    HANDLE key = 0;
+
+    snprintf( path, sizeof(path), "%s\\Valve", base );
+    if (!mk( path, &key )) NtClose( key );
+
+    snprintf( path, sizeof(path), "%s\\Valve\\Steam", base );
+    *st_steam = mk( path, &key );
+    if (!*st_steam)
+    {
+        if (spath && spath[0])
+        {
+            char exe[560];
+            igamecx_reg_set_sz( key, "SteamPath", spath );
+            igamecx_reg_set_sz( key, "InstallPath", spath );
+            snprintf( exe, sizeof(exe), "%s\\Steam.exe", spath );
+            igamecx_reg_set_sz( key, "SteamExe", exe );
+        }
+        igamecx_reg_set_sz( key, "Language", "english" );
+        igamecx_reg_set_dword( key, "SteamPID", pid );
+        igamecx_reg_set_dword( key, "Universe", 1 );
+        NtClose( key );
+    }
+
+    snprintf( path, sizeof(path), "%s\\Valve\\Steam\\ActiveProcess", base );
+    *st_active = mk( path, &key );
+    if (!*st_active)
+    {
+        igamecx_reg_set_dword( key, "pid", pid );
+        igamecx_reg_set_dword( key, "ActiveUser", 1 );
+        igamecx_reg_set_dword( key, "Universe", 1 );
+        if (cdll64 && cdll64[0]) igamecx_reg_set_sz( key, "SteamClientDll64", cdll64 );
+        if (cdll32 && cdll32[0]) igamecx_reg_set_sz( key, "SteamClientDll", cdll32 );
+        NtClose( key );
+    }
+}
+
+void igamecx_crypto_provider_seed(void)
+{
+    static const struct { const char *name; DWORD type; } providers[] =
+    {
+        { "Microsoft Base Cryptographic Provider v1.0",                      1 },
+        { "Microsoft Enhanced Cryptographic Provider v1.0",                  1 },
+        { "Microsoft Enhanced RSA and AES Cryptographic Provider",          24 },
+        { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
+        { "Microsoft RSA SChannel Cryptographic Provider",                  12 },
+        { "Microsoft Strong Cryptographic Provider",                         1 },
+    };
+    static const struct { const char *key; const char *name; const char *type_name; } types[] =
+    {
+        { "Type 001", "Microsoft Enhanced Cryptographic Provider v1.0",
+                      "RSA Full (Signature and Key Exchange)" },
+        { "Type 012", "Microsoft RSA SChannel Cryptographic Provider", "RSA SChannel" },
+        { "Type 024", "Microsoft Enhanced RSA and AES Cryptographic Provider", "RSA Full and AES" },
+    };
+    static const char *const levels[] =
+    {
+        "Software",
+        "Software\\Microsoft",
+        "Software\\Microsoft\\Cryptography",
+        "Software\\Microsoft\\Cryptography\\Defaults",
+        "Software\\Microsoft\\Cryptography\\Defaults\\Provider",
+        "Software\\Microsoft\\Cryptography\\Defaults\\Provider Types",
+    };
+    const char *disable = getenv( "IGAMECX_CRYPTO_PROVIDER_SEED" );
+    unsigned int i, ok = 0, failed = 0;
+    char path[320];
+    HANDLE key = 0;
+
+    if (disable && disable[0] == '0') return;
+
+    for (i = 0; i < ARRAY_SIZE(levels); i++)
+        if (!igamecx_hklm_create( levels[i], &key )) NtClose( key );
+
+    for (i = 0; i < ARRAY_SIZE(providers); i++)
+    {
+        snprintf( path, sizeof(path),
+                  "Software\\Microsoft\\Cryptography\\Defaults\\Provider\\%s", providers[i].name );
+        if (!igamecx_hklm_create( path, &key ))
+        {
+            igamecx_reg_set_sz( key, "Image Path", "rsaenh.dll" );
+            igamecx_reg_set_dword( key, "Type", providers[i].type );
+            NtClose( key );
+            ok++;
+        }
+        else failed++;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(types); i++)
+    {
+        snprintf( path, sizeof(path),
+                  "Software\\Microsoft\\Cryptography\\Defaults\\Provider Types\\%s", types[i].key );
+        if (!igamecx_hklm_create( path, &key ))
+        {
+            igamecx_reg_set_sz( key, "Name", types[i].name );
+            igamecx_reg_set_sz( key, "TypeName", types[i].type_name );
+            NtClose( key );
+            ok++;
+        }
+        else failed++;
+    }
+
+    fprintf( stderr, "[iGameCX CRYPTO-SEED] CryptoAPI provider registry provisioned: "
+             "%u keys ok, %u failed (wineboot/regsvr32 never runs here)\n", ok, failed );
+}
+
+void igamecx_audio_com_seed(void)
+{
+    static const char *const levels[] =
+    {
+        "Software",
+        "Software\\Classes",
+        "Software\\Classes\\CLSID",
+    };
+    static const char clsid[] = "Software\\Classes\\CLSID\\{BCDE0395-E52F-467C-8E3D-C4579291692E}";
+    const char *disable = getenv( "IGAMECX_AUDIO_COM_SEED" );
+    unsigned int i, ok = 0, failed = 0;
+    char path[320];
+    HANDLE key = 0;
+
+    if (disable && disable[0] == '0') return;
+
+    for (i = 0; i < ARRAY_SIZE(levels); i++)
+        if (!igamecx_hklm_create( levels[i], &key )) NtClose( key );
+
+    if (!igamecx_hklm_create( clsid, &key ))
+    {
+        igamecx_reg_set_sz( key, "", "MMDeviceEnumerator class" );
+        NtClose( key );
+        ok++;
+    }
+    else failed++;
+
+    snprintf( path, sizeof(path), "%s\\InprocServer32", clsid );
+    if (!igamecx_hklm_create( path, &key ))
+    {
+        igamecx_reg_set_sz( key, "", "C:\\windows\\system32\\mmdevapi.dll" );
+        igamecx_reg_set_sz( key, "ThreadingModel", "Both" );
+        NtClose( key );
+        ok++;
+    }
+    else failed++;
+
+    fprintf( stderr, "[iGameCX AUDIO-SEED] MMDeviceEnumerator COM class registered: "
+             "%u keys ok, %u failed (wineboot/regsvr32 never runs here)\n", ok, failed );
+}
+
+void igamecx_msxml_com_seed(void)
+{
+    static const struct
+    {
+        const char *progid, *clsid, *module, *curver;
+    } classes[] =
+    {
+        { "Msxml2.DOMDocument", "{F5078F1B-C551-11D3-89B9-0000F81FE221}",
+          "msxml2.dll", "Msxml2.DOMDocument.2.6" },
+        { "MSXML.DOMDocument", "{2933BF90-7B36-11D2-B20E-00C04F983E60}",
+          "msxml.dll", "Microsoft.XMLDOM.1.0" },
+    };
+    static const char *const roots[] = { "Software\\Classes", "Software\\Wow6432Node\\Classes" };
+    static const char *const parents[] = { "Software", "Software\\Classes", "Software\\Classes\\CLSID",
+                                          "Software\\Wow6432Node", "Software\\Wow6432Node\\Classes",
+                                          "Software\\Wow6432Node\\Classes\\CLSID" };
+    const char *disable = getenv( "IGAMECX_MSXML_COM_SEED" );
+    unsigned int i, j, seeded = 0;
+    char path[320];
+    HANDLE key;
+
+    if (disable && disable[0] == '0') return;
+    for (i = 0; i < ARRAY_SIZE(parents); i++)
+        if (!igamecx_hklm_create( parents[i], &key )) NtClose( key );
+
+    for (i = 0; i < ARRAY_SIZE(roots); i++)
+        for (j = 0; j < ARRAY_SIZE(classes); j++)
+        {
+            snprintf( path, sizeof(path), "%s\\%s", roots[i], classes[j].progid );
+            if (!igamecx_hklm_create( path, &key ))
+            {
+                seeded += igamecx_reg_seed_sz( key, "", classes[j].progid );
+                seeded += igamecx_reg_seed_sz( key, "CurVer", classes[j].curver );
+                NtClose( key );
+            }
+            snprintf( path, sizeof(path), "%s\\%s\\CLSID", roots[i], classes[j].progid );
+            if (!igamecx_hklm_create( path, &key ))
+            {
+                seeded += igamecx_reg_seed_sz( key, "", classes[j].clsid );
+                NtClose( key );
+            }
+            snprintf( path, sizeof(path), "%s\\CLSID\\%s", roots[i], classes[j].clsid );
+            if (!igamecx_hklm_create( path, &key )) NtClose( key );
+            snprintf( path, sizeof(path), "%s\\CLSID\\%s\\InprocServer32", roots[i], classes[j].clsid );
+            if (!igamecx_hklm_create( path, &key ))
+            {
+                char module_path[80];
+                snprintf( module_path, sizeof(module_path), "C:\\windows\\system32\\%s", classes[j].module );
+                seeded += igamecx_reg_seed_sz( key, "", module_path );
+                seeded += igamecx_reg_seed_sz( key, "ThreadingModel", "Both" );
+                NtClose( key );
+            }
+        }
+    if (seeded) fprintf( stderr, "[iGameCX MSXML-SEED] provisioned %u missing COM values\n", seeded );
+}
+
+void igamecx_steam_client_emu_seed(void)
+{
+    const char *appid  = getenv( "IGAMECX_STEAM_EMU" );
+    const char *cdll64 = getenv( "IGAMECX_STEAM_CLIENTDLL64" );
+    const char *cdll32 = getenv( "IGAMECX_STEAM_CLIENTDLL" );
+    const char *spath  = getenv( "IGAMECX_STEAM_PATH" );
+    HANDLE key = 0;
+    NTSTATUS st_steam = STATUS_SUCCESS, st_active = STATUS_SUCCESS;
+    NTSTATUS st_steam32 = STATUS_SUCCESS, st_active32 = STATUS_SUCCESS;
+    NTSTATUS st_lm = STATUS_SUCCESS, st_lm32 = STATUS_SUCCESS;
+    NTSTATUS st_lm_active = STATUS_SUCCESS, st_lm_active32 = STATUS_SUCCESS;
+    DWORD pid;
+
+    {
+        const char *p = appid;
+        unsigned long long v = 0;
+        int digits = 0, bad = 0;
+
+        if (!p || !*p) bad = 1;
+        for (; !bad && *p; p++)
+        {
+            if (*p < '0' || *p > '9') { bad = 1; break; }
+            v = v * 10 + (unsigned)(*p - '0');
+            if (++digits > 10 || v > 0xffffffffull) { bad = 1; break; }
+        }
+        if (!bad && (digits == 0 || v == 0)) bad = 1;
+
+        if (bad)
+        {
+            if (!appid || !appid[0])
+                fprintf( stderr, "[iGameCX STEAM-EMU] disabled (IGAMECX_STEAM_EMU unset)\n" );
+            else
+                fprintf( stderr, "[iGameCX STEAM-EMU] disabled — IGAMECX_STEAM_EMU=\"%s\" is not a "
+                         "positive 32-bit appid, so it is treated exactly like unset "
+                         "(rules/env-change-policy.md R2). Nothing was seeded.\n", appid );
+            return;
+        }
+    }
+
+    if (!(cdll64 && cdll64[0]) && !(cdll32 && cdll32[0]))
+    {
+        fprintf( stderr, "[iGameCX STEAM-EMU] ERR( appid=%s but no IGAMECX_STEAM_CLIENTDLL64 / "
+                 "IGAMECX_STEAM_CLIENTDLL — refusing to seed a running-Steam registry with no "
+                 "client to load )\n", appid );
+        return;
+    }
+
+    if (main_wargv && main_wargv[0])
+    {
+        const WCHAR *leaf = main_wargv[0], *p;
+        static const WCHAR shellW[] = {'i','g','x','s','h','e','l','l','.','e','x','e',0};
+        for (p = main_wargv[0]; *p; p++) if (*p == '\\' || *p == '/') leaf = p + 1;
+        if (!wcsicmp( leaf, shellW ))
+        {
+            fprintf( stderr, "[iGameCX STEAM-EMU] not seeded by the session shell (appid=%s is the next game's)\n", appid );
+            return;
+        }
+    }
+
+    pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+
+    if (!igamecx_hkcu_create( "Software\\Valve\\Steam\\ActiveProcess", &key ))
+    {
+        char buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(DWORD)];
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        WCHAR nameW[] = {'p','i','d',0};
+        UNICODE_STRING us;
+        ULONG len;
+        DWORD old = 0;
+        init_unicode_string( &us, nameW );
+        if (!NtQueryValueKey( key, &us, KeyValuePartialInformation, buf, sizeof(buf), &len ) &&
+            info->Type == REG_DWORD && info->DataLength == sizeof(DWORD))
+            memcpy( &old, info->Data, sizeof(old) );
+        NtClose( key );
+        if (old && old != pid)
+        {
+            OBJECT_ATTRIBUTES attr;
+            CLIENT_ID cid;
+            HANDLE process;
+            InitializeObjectAttributes( &attr, NULL, 0, 0, NULL );
+            cid.UniqueProcess = ULongToHandle( old );
+            cid.UniqueThread = 0;
+            if (!NtOpenProcess( &process, PROCESS_QUERY_LIMITED_INFORMATION, &attr, &cid ))
+            {
+                PROCESS_BASIC_INFORMATION pbi;
+                NTSTATUS code = 0;
+                if (!NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ))
+                    code = pbi.ExitStatus;
+                NtClose( process );
+                if (code == STATUS_PENDING)
+                {
+                    fprintf( stderr, "[iGameCX STEAM-EMU] pid=%u keeps the seed of live pid=%u\n",
+                             (unsigned)pid, (unsigned)old );
+                    return;
+                }
+            }
+        }
+    }
+
+    if (!igamecx_hkcu_create( "Software", &key )) NtClose( key );
+    igamecx_steam_fill_tree( igamecx_hkcu_create, "Software", pid, spath,
+                             cdll64, cdll32, &st_steam, &st_active );
+    if (!igamecx_hkcu_create( "Software\\Wow6432Node", &key )) NtClose( key );
+    igamecx_steam_fill_tree( igamecx_hkcu_create, "Software\\Wow6432Node", pid, spath,
+                             cdll64, cdll32, &st_steam32, &st_active32 );
+
+    if (!igamecx_hklm_create( "Software", &key )) NtClose( key );
+    igamecx_steam_fill_tree( igamecx_hklm_create, "Software", pid, spath,
+                             cdll64, cdll32, &st_lm, &st_lm_active );
+    if (!igamecx_hklm_create( "Software\\Wow6432Node", &key )) NtClose( key );
+    igamecx_steam_fill_tree( igamecx_hklm_create, "Software\\Wow6432Node", pid, spath,
+                             cdll64, cdll32, &st_lm32, &st_lm_active32 );
+
+    fprintf( stderr, "[iGameCX STEAM-EMU] seed pid=%u appid=%s clientdll64=%s "
+             "(hkcu=%08x/%08x wow=%08x/%08x hklm=%08x/%08x hklm-wow=%08x/%08x)\n",
+             (unsigned)pid, appid, cdll64 ? cdll64 : "(none)",
+             (unsigned)st_steam, (unsigned)st_active,
+             (unsigned)st_steam32, (unsigned)st_active32,
+             (unsigned)st_lm, (unsigned)st_lm_active,
+             (unsigned)st_lm32, (unsigned)st_lm_active32 );
 }
 
 

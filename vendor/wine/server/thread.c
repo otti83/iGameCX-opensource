@@ -51,9 +51,11 @@
 #include "ddk/wdm.h"
 
 #include "file.h"
+#include "igx_exitdbg.h"
 #include "handle.h"
 #include "process.h"
 #include "thread.h"
+#include "shared_surface.h"
 #include "request.h"
 #include "user.h"
 #include "security.h"
@@ -74,7 +76,37 @@ struct thread_wait
     abstime_t               when;
     struct timeout_user    *user;
     int                     status;     /* status to return (unless STATUS_PENDING) */
+    unsigned int            igx_diag_seq;
+    timeout_t               igx_diag_start;
+    struct timeout_user    *igx_diag_timer;
+    obj_handle_t            igx_diag_handle;
+    process_id_t            igx_diag_target_pid;
+    thread_id_t             igx_diag_target_tid;
+    uintptr_t               igx_diag_object;
+    unsigned char           igx_diag_named;
+    unsigned char           igx_diag_enabled;
+    unsigned char           igx_diag_opened;
+    char                    igx_diag_type[32];
     struct wait_queue_entry queues[1];
+};
+
+#define IGX_WAIT_DIAG_THRESHOLD ((timeout_t)250 * 10000)
+#define IGX_WAIT_DIAG_CAP 64
+
+static unsigned int igx_diag_next;
+static int igx_diag_cap_reported;
+static int igx_diag_timer_fail_reported;
+static unsigned long long igx_diag_short_count[5];
+static timeout_t igx_diag_short_max[5];
+
+struct igx_wait_diag
+{
+    obj_handle_t handle;
+    process_id_t target_pid;
+    thread_id_t target_tid;
+    uintptr_t object;
+    unsigned char named;
+    char type[32];
 };
 
 /* asynchronous procedure calls */
@@ -346,6 +378,10 @@ static inline void init_thread_structure( struct thread *thread )
 
     thread->sync            = NULL;
     thread->alert_sync      = NULL;
+    thread->igx_dying       = 0;
+    thread->igx_dying_start = 0;
+    thread->igx_dying_polls = 0;
+    thread->igx_dying_timer = NULL;
     thread->unix_pid        = -1;  /* not known yet */
     thread->unix_tid        = -1;  /* not known yet */
     thread->context         = NULL;
@@ -396,6 +432,16 @@ static inline int is_thread_suspended( struct thread *thread )
     if (thread->context && thread->context->cooperative) return 0;
     if (thread->suspend) return 1;
     return !thread->bypass_proc_suspend && thread->process->suspend;
+}
+
+static inline int is_suspend_select_wait( struct thread *thread )
+{
+    struct thread_wait *wait = thread->wait;
+
+    return wait && !wait->count && wait->select == SELECT_NONE &&
+           (wait->flags & SELECT_INTERRUPTIBLE) && wait->cookie &&
+           thread->context && thread->context->status == STATUS_SUCCESS &&
+           thread->suspend_cookie == wait->cookie;
 }
 
 /* check if address looks valid for a client-side data structure (TEB etc.) */
@@ -925,6 +971,13 @@ void stop_thread( struct thread *thread )
     if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
 }
 
+static int igamecx_p6119_susp_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_P6_119_REQ_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+
 /* suspend a thread */
 int suspend_thread( struct thread *thread )
 {
@@ -935,6 +988,11 @@ int suspend_thread( struct thread *thread )
         thread->suspend++;
     }
     else set_error( STATUS_SUSPEND_COUNT_EXCEEDED );
+    if (igamecx_p6119_susp_trace())
+        fprintf( stderr, "[iGameCX P6-119 susp] SUSPEND t%04x p%04x by=t%04x p%04x count %d->%d\n",
+                 thread->id, get_process_id( thread->process ),
+                 current ? current->id : 0, (current && current->process) ? get_process_id( current->process ) : 0,
+                 old_count, thread->suspend );
     return old_count;
 }
 
@@ -945,8 +1003,20 @@ int resume_thread( struct thread *thread )
     if (thread->suspend > 0)
     {
         if (!(--thread->suspend)) resume_delayed_debug_events( thread );
-        if (!is_thread_suspended( thread )) wake_thread( thread );
+        if (!is_thread_suspended( thread ))
+        {
+            if (igamecx_p6206_is_javaw( thread->process ))
+                igamecx_p6206_suspend_log( "WAKE_REQUESTED path=generic actor=unknown target_p=%04x target_t=%04x thread=%d process=%d bypass=%d",
+                                           get_process_id( thread->process ), thread->id, thread->suspend,
+                                           thread->process->suspend, thread->bypass_proc_suspend );
+            wake_thread( thread );
+        }
     }
+    if (igamecx_p6119_susp_trace())
+        fprintf( stderr, "[iGameCX P6-119 susp] RESUME t%04x p%04x by=t%04x p%04x count %d->%d\n",
+                 thread->id, get_process_id( thread->process ),
+                 current ? current->id : 0, (current && current->process) ? get_process_id( current->process ) : 0,
+                 old_count, thread->suspend );
     return old_count;
 }
 
@@ -1031,6 +1101,79 @@ void reset_sync( struct object *obj )
     obj->ops->signal( obj, 0, 0 );
 }
 
+static unsigned int igx_diag_type_bucket( const char *type )
+{
+    if (!strcmp( type, "Mutant" )) return 0;
+    if (!strcmp( type, "Event" )) return 1;
+    if (!strcmp( type, "Process" )) return 2;
+    if (!strcmp( type, "Thread" )) return 3;
+    return 4;
+}
+
+static void igx_diag_print_identity( const char *tag, struct thread_wait *wait, timeout_t duration )
+{
+    fprintf( stderr, "[iGameCX P6-206 WAIT] %s seq=%u p%04x t%04x h=%04x type=%s named=%u obj=%llx target_p=%04x target_t=%04x dur100ns=%lld short_count=%llu/%llu/%llu/%llu/%llu short_max=%lld/%lld/%lld/%lld/%lld\n",
+             tag, wait->igx_diag_seq, get_process_id( wait->thread->process ), wait->thread->id,
+             wait->igx_diag_handle, wait->igx_diag_type, wait->igx_diag_named,
+             (unsigned long long)wait->igx_diag_object, wait->igx_diag_target_pid,
+             wait->igx_diag_target_tid, (long long)duration,
+             igx_diag_short_count[0], igx_diag_short_count[1], igx_diag_short_count[2],
+             igx_diag_short_count[3], igx_diag_short_count[4],
+             (long long)igx_diag_short_max[0], (long long)igx_diag_short_max[1],
+             (long long)igx_diag_short_max[2], (long long)igx_diag_short_max[3],
+             (long long)igx_diag_short_max[4] );
+}
+
+static int igx_diag_admit_long( struct thread_wait *wait, const char *tag, timeout_t duration )
+{
+    if (igx_diag_next >= IGX_WAIT_DIAG_CAP)
+    {
+        if (!igx_diag_cap_reported)
+        {
+            igx_diag_cap_reported = 1;
+            fprintf( stderr, "[iGameCX P6-206 WAIT] CAP long_limit=%u further_long_waits_unobserved=1\n",
+                     IGX_WAIT_DIAG_CAP );
+        }
+        return 0;
+    }
+    wait->igx_diag_seq = ++igx_diag_next;
+    igx_diag_print_identity( tag, wait, duration );
+    return 1;
+}
+
+static void igx_diag_open_timeout( void *private )
+{
+    struct thread_wait *wait = private;
+    timeout_t duration;
+
+    wait->igx_diag_timer = NULL;
+    duration = monotonic_counter() - wait->igx_diag_start;
+    if (igx_diag_admit_long( wait, "OPEN", duration )) wait->igx_diag_opened = 1;
+}
+
+static void igx_diag_arm_pending_wait( struct thread_wait *wait )
+{
+    timeout_t elapsed, remaining;
+    unsigned int saved_error;
+
+    if (!wait->igx_diag_enabled) return;
+    elapsed = monotonic_counter() - wait->igx_diag_start;
+    if (elapsed >= IGX_WAIT_DIAG_THRESHOLD)
+    {
+        igx_diag_open_timeout( wait );
+        return;
+    }
+    remaining = IGX_WAIT_DIAG_THRESHOLD - elapsed;
+    saved_error = get_error();
+    wait->igx_diag_timer = add_timeout_user( -remaining, igx_diag_open_timeout, wait );
+    if (!wait->igx_diag_timer && !igx_diag_timer_fail_reported)
+    {
+        igx_diag_timer_fail_reported = 1;
+        fprintf( stderr, "[iGameCX P6-206 WAIT] TIMER_FAIL error_preserved=%08x\n", saved_error );
+    }
+    set_error( saved_error );
+}
+
 /* finish waiting */
 static unsigned int end_wait( struct thread *thread, unsigned int status )
 {
@@ -1040,6 +1183,12 @@ static unsigned int end_wait( struct thread *thread, unsigned int status )
 
     assert( wait );
     thread->wait = wait->next;
+
+    if (wait->igx_diag_timer)
+    {
+        remove_timeout_user( wait->igx_diag_timer );
+        wait->igx_diag_timer = NULL;
+    }
 
     if (status < wait->count)  /* wait satisfied, tell it to the objects */
     {
@@ -1057,6 +1206,27 @@ static unsigned int end_wait( struct thread *thread, unsigned int status )
         status = wait->status;
         if (wait->abandoned) status += STATUS_ABANDONED_WAIT_0;
     }
+    if (wait->igx_diag_enabled)
+    {
+        timeout_t duration = monotonic_counter() - wait->igx_diag_start;
+        if (wait->igx_diag_opened)
+            fprintf( stderr, "[iGameCX P6-206 WAIT] RETURN seq=%u p%04x t%04x status=%08x dur100ns=%lld\n",
+                     wait->igx_diag_seq, get_process_id( thread->process ), thread->id, status,
+                     (long long)duration );
+        else if (duration >= IGX_WAIT_DIAG_THRESHOLD)
+        {
+            if (igx_diag_admit_long( wait, "COMPLETE_LONG", duration ))
+                fprintf( stderr, "[iGameCX P6-206 WAIT] RETURN seq=%u p%04x t%04x status=%08x dur100ns=%lld\n",
+                         wait->igx_diag_seq, get_process_id( thread->process ), thread->id, status,
+                         (long long)duration );
+        }
+        else
+        {
+            unsigned int bucket = igx_diag_type_bucket( wait->igx_diag_type );
+            igx_diag_short_count[bucket]++;
+            if (duration > igx_diag_short_max[bucket]) igx_diag_short_max[bucket] = duration;
+        }
+    }
     for (i = 0, entry = wait->queues; i < wait->count; i++, entry++)
     {
         object_sync_remove_queue( entry->obj, entry );
@@ -1070,7 +1240,7 @@ static unsigned int end_wait( struct thread *thread, unsigned int status )
 
 /* build the thread wait structure */
 static int wait_on( const union select_op *select_op, unsigned int count, struct object *objects[],
-                    int flags, abstime_t when )
+                    int flags, abstime_t when, const struct igx_wait_diag *diag )
 {
     struct thread_wait *wait;
     struct wait_queue_entry *entry;
@@ -1086,6 +1256,36 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     wait->user    = NULL;
     wait->when = when;
     wait->abandoned = 0;
+    wait->igx_diag_seq = 0;
+    wait->igx_diag_start = 0;
+    wait->igx_diag_timer = NULL;
+    wait->igx_diag_handle = 0;
+    wait->igx_diag_target_pid = 0;
+    wait->igx_diag_target_tid = 0;
+    wait->igx_diag_object = 0;
+    wait->igx_diag_named = 0;
+    wait->igx_diag_enabled = 0;
+    wait->igx_diag_opened = 0;
+    wait->igx_diag_type[0] = 0;
+    if (diag)
+    {
+        static int armed_reported;
+        wait->igx_diag_start = monotonic_counter();
+        wait->igx_diag_handle = diag->handle;
+        wait->igx_diag_target_pid = diag->target_pid;
+        wait->igx_diag_target_tid = diag->target_tid;
+        wait->igx_diag_object = diag->object;
+        wait->igx_diag_named = diag->named;
+        memcpy( wait->igx_diag_type, diag->type, sizeof(wait->igx_diag_type) );
+        if (!wait->igx_diag_type[0]) strcpy( wait->igx_diag_type, "unknown" );
+        wait->igx_diag_enabled = 1;
+        if (!armed_reported)
+        {
+            armed_reported = 1;
+            fprintf( stderr, "[iGameCX P6-206 WAIT] ARMED threshold_ms=250 duration_unit=100ns long_cap=%u\n",
+                     IGX_WAIT_DIAG_CAP );
+        }
+    }
     current->wait = wait;
 
     for (i = 0, entry = wait->queues; i < count; i++, entry++)
@@ -1105,6 +1305,40 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     return current->wait ? 1 : 0;
 }
 
+static int igx_wait_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_WAIT_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+static int igx_p6206_wait_trace(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_P6206_WAIT_TRACE" ); v = (e && *e == '1'); }
+    return v;
+}
+static void igx_ascii_from_wchar( char *dst, size_t dn, const WCHAR *s, data_size_t blen )
+{
+    size_t n = blen / sizeof(WCHAR), j = 0;
+    if (!s || !dn) { if (dn) dst[0] = 0; return; }
+    for (size_t k = 0; k < n && j < dn - 1; k++) { WCHAR c = s[k]; dst[j++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.'; }
+    dst[j] = 0;
+}
+
+static int igx_exact_3dmark_image( const struct process *process )
+{
+    static const WCHAR target[] = {'3','D','M','a','r','k','.','e','x','e'};
+    const WCHAR *image = process->image, *base;
+    data_size_t count = process->imagelen / sizeof(WCHAR), i;
+    if (!image) return 0;
+    base = image;
+    for (i = 0; i < count; i++) if (image[i] == '\\' || image[i] == '/') base = image + i + 1;
+    if ((size_t)(image + count - base) != sizeof(target) / sizeof(target[0])) return 0;
+    for (i = 0; i < sizeof(target) / sizeof(target[0]); i++)
+        if (base[i] != target[i]) return 0;
+    return 1;
+}
+
 static int wait_on_handles( const union select_op *select_op, unsigned int count, const obj_handle_t *handles,
                             int flags, abstime_t when )
 {
@@ -1118,7 +1352,51 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
 
-    if (i == count) ret = wait_on( select_op, count, objects, flags, when );
+    if (i == count && count == 1 && igx_wait_trace())
+    {
+        struct object *o = objects[0];
+        char img[80], tn[32], on[112]; const char *bn; data_size_t nl = 0;
+        const WCHAR *nm;
+        igx_ascii_from_wchar( img, sizeof img,
+                              current->process->image, current->process->imagelen );
+        bn = strrchr( img, '\\' ); bn = bn ? bn + 1 : (img[0] ? img : "?");
+        nm = get_object_name( o, &nl );
+        igx_ascii_from_wchar( tn, sizeof tn, o->ops->type ? o->ops->type->name.str : NULL,
+                              o->ops->type ? o->ops->type->name.len : 0 );
+        igx_ascii_from_wchar( on, sizeof on, nm, nl );
+        fprintf( stderr, "[iGameCX WAIT] t%04x p%04x %s h=%04x obj=%p type=%s name=%s flags=%x when=%lld\n",
+                 current->id, get_process_id( current->process ), bn, handles[0],
+                 (void *)o, tn, on, flags, (long long)when );
+    }
+
+    if (i == count)
+    {
+        struct igx_wait_diag diag, *diag_ptr = NULL;
+        memset( &diag, 0, sizeof(diag) );
+        if (count == 1 && igx_p6206_wait_trace() && igx_exact_3dmark_image( current->process ))
+        {
+            struct object *o = objects[0];
+            const WCHAR *type = o->ops->type ? o->ops->type->name.str : NULL;
+            data_size_t type_len = o->ops->type ? o->ops->type->name.len / sizeof(WCHAR) : 0;
+            data_size_t name_len = 0;
+            unsigned int j;
+            diag.handle = handles[0];
+            diag.object = (uintptr_t)o;
+            diag.named = get_object_name( o, &name_len ) && name_len;
+            for (j = 0; type && j < type_len && j < sizeof(diag.type) - 1; j++)
+                diag.type[j] = (type[j] >= 0x20 && type[j] < 0x7f) ? type[j] : '?';
+            diag.type[j] = 0;
+            diag.target_pid = get_process_object_id( o );
+            if (o->ops == &thread_ops)
+            {
+                struct thread *target = (struct thread *)o;
+                diag.target_pid = get_process_id( target->process );
+                diag.target_tid = target->id;
+            }
+            diag_ptr = &diag;
+        }
+        ret = wait_on( select_op, count, objects, flags, when, diag_ptr );
+    }
 
     while (i > 0) release_object( objects[--i] );
     return ret;
@@ -1143,7 +1421,36 @@ static int check_wait( struct thread *thread )
     }
 
     /* Suspended threads may not acquire locks, but they can run system APCs */
-    if (is_thread_suspended( thread )) return -1;
+    if (is_thread_suspended( thread ))
+    {
+        static process_id_t last_pid;
+        static thread_id_t last_tid;
+        static client_ptr_t last_cookie;
+        static int last_thread_count = -1, last_process_count = -1;
+        if (igamecx_p6206_is_javaw( thread->process ) &&
+            (last_pid != get_process_id( thread->process ) || last_tid != thread->id ||
+             last_cookie != wait->cookie || last_thread_count != thread->suspend ||
+             last_process_count != thread->process->suspend))
+        {
+            last_pid = get_process_id( thread->process );
+            last_tid = thread->id;
+            last_cookie = wait->cookie;
+            last_thread_count = thread->suspend;
+            last_process_count = thread->process->suspend;
+            igamecx_p6206_suspend_log( "BLOCKED target_p=%04x target_t=%04x cookie=%llx thread=%d process=%d bypass=%d",
+                                       last_pid, last_tid, (unsigned long long)last_cookie,
+                                       last_thread_count, last_process_count, thread->bypass_proc_suspend );
+        }
+        static int trc = -1;
+        if (trc < 0) { const char *e = getenv( "IGAMECX_P6_119_REQ_TRACE" ); trc = (e && *e == '1'); }
+        if (trc)
+            fprintf( stderr, "[iGameCX P6-119 wait] t%04x p%04x BLOCKED-BY-SUSPEND thread->suspend=%d process->suspend=%d bypass=%d\n",
+                     thread->id, get_process_id( thread->process ), thread->suspend,
+                     thread->process->suspend, thread->bypass_proc_suspend );
+        return -1;
+    }
+
+    if (is_suspend_select_wait( thread )) return STATUS_WAIT_0;
 
     if (wait->select == SELECT_WAIT_ALL)
     {
@@ -1291,7 +1598,7 @@ static int select_on( const union select_op *select_op, data_size_t op_size, cli
     switch (select_op->op)
     {
     case SELECT_NONE:
-        if (!wait_on( select_op, 0, NULL, flags, when )) return 1;
+        if (!wait_on( select_op, 0, NULL, flags, when, NULL )) return 1;
         break;
 
     case SELECT_WAIT:
@@ -1326,7 +1633,7 @@ static int select_on( const union select_op *select_op, data_size_t op_size, cli
         object = (struct object *)get_keyed_event_obj( current->process, select_op->keyed_event.handle,
                          select_op->op == SELECT_KEYED_EVENT_WAIT ? KEYEDEVENT_WAIT : KEYEDEVENT_WAKE );
         if (!object) return 1;
-        ret = wait_on( select_op, 1, &object, flags, when );
+        ret = wait_on( select_op, 1, &object, flags, when, NULL );
         release_object( object );
         if (!ret) return 1;
         current->wait->key = select_op->keyed_event.key;
@@ -1354,6 +1661,7 @@ static int select_on( const union select_op *select_op, data_size_t op_size, cli
             return 1;
         }
     }
+    igx_diag_arm_pending_wait( current->wait );
     current->wait->cookie = cookie;
     set_error( STATUS_PENDING );
     return 0;
@@ -1580,9 +1888,55 @@ int thread_get_inflight_fd( struct thread *thread, int client )
     return -1;
 }
 
+#define IGX_DYING_POLL  ((timeout_t)10000)
+#define IGX_DYING_LIMIT ((timeout_t)10000000)
+
+static int igx_defer_death;
+
+static int igx_exitfix_death_wait(void)
+{
+    static int mode = -1;
+    if (mode < 0)
+    {
+        const char *e = getenv( "IGAMECX_EXITFIX" );
+        mode = (e ? atoi( e ) : 3) & 1;
+    }
+    return mode;
+}
+
+static void igx_dying_finish( struct thread *thread )
+{
+    if (!thread->igx_dying) return;
+    thread->igx_dying = 0;
+    if (thread->igx_dying_timer)
+    {
+        remove_timeout_user( thread->igx_dying_timer );
+        thread->igx_dying_timer = NULL;
+    }
+    abandon_mutexes( thread );
+    signal_sync( thread->sync );
+    release_object( thread );
+}
+
+static void igx_dying_poll( void *private )
+{
+    struct thread *thread = private;
+
+    thread->igx_dying_timer = NULL;
+    if (!send_thread_signal( thread, ++thread->igx_dying_polls % 10 == 0 ? SIGQUIT : 0 ) || thread->process->is_terminating ||
+        monotonic_counter() - thread->igx_dying_start >= IGX_DYING_LIMIT ||
+        !(thread->igx_dying_timer = add_timeout_user( -IGX_DYING_POLL, igx_dying_poll, thread )))
+    {
+        igx_srv_dbg( "dying thread %04lx: waiters released", thread->id, 0 );
+        igx_dying_finish( thread );
+    }
+}
+
 /* kill a thread on the spot */
 void kill_thread( struct thread *thread, int violent_death )
 {
+    int defer_death = 0;
+
     if (thread->state == TERMINATED) return;  /* already killed */
     thread->state = TERMINATED;
     thread->exit_time = current_time;
@@ -1598,9 +1952,27 @@ void kill_thread( struct thread *thread, int violent_death )
         violent_death = 0;
     }
     kill_console_processes( thread, 0 );
-    abandon_mutexes( thread );
-    signal_sync( thread->sync );
-    if (violent_death) send_thread_signal( thread, SIGQUIT );
+    shared_surface_thread_exit( thread );
+    if (violent_death && igx_defer_death && !thread->process->is_terminating && igx_exitfix_death_wait())
+    {
+        igx_srv_dbg( "kill_thread: SIGQUIT -> thread %04lx (unix_tid %lx), waiters held", thread->id, (long)thread->unix_tid );
+        if (send_thread_signal( thread, SIGQUIT ))
+        {
+            grab_object( thread );
+            thread->igx_dying = 1;
+            thread->igx_dying_start = monotonic_counter();
+            thread->igx_dying_polls = 0;
+            if ((thread->igx_dying_timer = add_timeout_user( -IGX_DYING_POLL, igx_dying_poll, thread ))) defer_death = 1;
+            else { thread->igx_dying = 0; release_object( thread ); }
+        }
+        violent_death = 0;
+    }
+    if (!defer_death)
+    {
+        abandon_mutexes( thread );
+        signal_sync( thread->sync );
+    }
+    if (violent_death) { igx_srv_dbg( "kill_thread: SIGQUIT -> thread %04lx (unix_tid %lx)", thread->id, (long)thread->unix_tid ); send_thread_signal( thread, SIGQUIT ); }
     cleanup_thread( thread );
     remove_process_thread( thread->process, thread );
     release_object( thread );
@@ -1636,6 +2008,7 @@ DECL_HANDLER(new_thread)
     struct thread *thread;
     struct process *process;
     struct object_params params;
+    int initial;
     int request_fd = thread_get_inflight_fd( current, req->request_fd );
 
     if (!(process = get_process_from_handle( req->process, 0 )))
@@ -1677,9 +2050,12 @@ DECL_HANDLER(new_thread)
         goto done;
     }
     if (params.root) release_object( params.root );  /* unused */
+    initial = !process->running_threads;
 
     if ((thread = create_thread( request_fd, process, params.sd )))
     {
+        int suspend_before = thread->suspend;
+
         thread->system_regs = current->system_regs;
         if (req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) thread->suspend++;
         thread->is_system = req->is_system;
@@ -1690,9 +2066,20 @@ DECL_HANDLER(new_thread)
         if ((reply->handle = alloc_handle_no_access_check( current->process, thread,
                                                            req->access, params.attr )))
         {
+            if (igamecx_p6206_is_javaw( process ))
+                igamecx_p6206_suspend_log( "CREATE path=public-request requester_p=%04x requester_t=%04x target_p=%04x target_t=%04x initial=%d flags=%08x thread=%d->%d process=%d bypass=%d handle=%04x status=%08x",
+                                           get_process_id( current->process ), current->id, get_process_id( process ),
+                                           thread->id, initial, req->flags, suspend_before,
+                                           thread->suspend, process->suspend, thread->bypass_proc_suspend,
+                                           reply->handle, get_error() );
             /* thread object will be released when the thread gets killed */
             goto done;
         }
+        if (igamecx_p6206_is_javaw( process ))
+            igamecx_p6206_suspend_log( "CREATE path=public-request requester_p=%04x requester_t=%04x target_p=%04x target_t=%04x initial=%d flags=%08x thread=%d->%d process=%d bypass=%d handle=0000 status=%08x terminated=1",
+                                       get_process_id( current->process ), current->id, get_process_id( process ),
+                                       thread->id, initial, req->flags, suspend_before,
+                                       thread->suspend, process->suspend, thread->bypass_proc_suspend, get_error() );
         kill_thread( thread, 1 );
     }
 done:
@@ -1741,6 +2128,13 @@ DECL_HANDLER(init_first_thread)
 
     current->unix_pid = process->unix_pid = req->unix_pid;
     current->unix_tid = req->unix_tid;
+    if (igamecx_in_process_server && req->unix_pid == getpid())
+    {
+        static int root_seen;
+        if (root_seen) process->igx_inproc_child = 1;
+        root_seen = 1;
+        process->igx_shares_host = 1;
+    }
 
     if (!process->parent_id)
         process->affinity = current->affinity = get_thread_affinity( current );
@@ -1798,7 +2192,12 @@ DECL_HANDLER(terminate_thread)
     if ((thread = get_thread_from_handle( req->handle, THREAD_TERMINATE )))
     {
         thread->exit_code = req->exit_code;
-        if (thread != current) kill_thread( thread, 1 );
+        if (thread != current)
+        {
+            igx_defer_death = 1;
+            kill_thread( thread, 1 );
+            igx_defer_death = 0;
+        }
         else reply->self = 1;
         cancel_terminating_thread_asyncs( thread );
         release_object( thread );
@@ -1832,7 +2231,7 @@ DECL_HANDLER(get_thread_info)
         reply->tid            = get_thread_id( thread );
         reply->teb            = thread->teb;
         reply->entry_point    = thread->entry_point;
-        reply->exit_code      = (thread->state == TERMINATED) ? thread->exit_code : STATUS_PENDING;
+        reply->exit_code      = (thread->state == TERMINATED && !thread->igx_dying) ? thread->exit_code : STATUS_PENDING;
         reply->priority       = get_effective_thread_priority( thread );
         reply->base_priority  = thread->base_priority;
         reply->affinity       = thread->affinity;
@@ -1841,7 +2240,7 @@ DECL_HANDLER(get_thread_info)
         reply->flags          = 0;
         if (thread->dbg_hidden)
             reply->flags |= GET_THREAD_INFO_FLAG_DBG_HIDDEN;
-        if (thread->state == TERMINATED)
+        if (thread->state == TERMINATED && !thread->igx_dying)
             reply->flags |= GET_THREAD_INFO_FLAG_TERMINATED;
         if (thread->process->user_threads == 1)
             reply->flags |= GET_THREAD_INFO_FLAG_LAST;
@@ -1897,10 +2296,23 @@ DECL_HANDLER(suspend_thread)
 
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
+        int exact = igamecx_p6206_is_javaw( thread->process );
+        int before = thread->suspend, effective_before = is_thread_suspended( thread );
+        process_id_t pid = get_process_id( thread->process );
+        thread_id_t tid = thread->id;
+
         if (thread->state == TERMINATED) set_error( STATUS_ACCESS_DENIED );
         else reply->count = suspend_thread( thread );
+        if (exact)
+            igamecx_p6206_suspend_log( "THREAD path=public-request op=suspend requester_p=%04x requester_t=%04x target_p=%04x target_t=%04x thread=%d->%d process=%d effective=%d->%d state=%d status=%08x",
+                                       get_process_id( current->process ), current->id, pid, tid, before,
+                                       thread->suspend, thread->process->suspend, effective_before,
+                                       is_thread_suspended( thread ), thread->state, get_error() );
         release_object( thread );
     }
+    else if (igamecx_p6206_suspend_trace_enabled())
+        igamecx_p6206_suspend_log( "THREAD path=public-request op=suspend target=unattributed handle=%04x status=%08x",
+                                   req->handle, get_error() );
 }
 
 /* resume a thread */
@@ -1910,9 +2322,22 @@ DECL_HANDLER(resume_thread)
 
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
+        int exact = igamecx_p6206_is_javaw( thread->process );
+        int before = thread->suspend, effective_before = is_thread_suspended( thread );
+        process_id_t pid = get_process_id( thread->process );
+        thread_id_t tid = thread->id;
+
         reply->count = resume_thread( thread );
+        if (exact)
+            igamecx_p6206_suspend_log( "THREAD path=public-request op=resume requester_p=%04x requester_t=%04x target_p=%04x target_t=%04x thread=%d->%d process=%d effective=%d->%d state=%d status=%08x",
+                                       get_process_id( current->process ), current->id, pid, tid, before,
+                                       thread->suspend, thread->process->suspend, effective_before,
+                                       is_thread_suspended( thread ), thread->state, get_error() );
         release_object( thread );
     }
+    else if (igamecx_p6206_suspend_trace_enabled())
+        igamecx_p6206_suspend_log( "THREAD path=public-request op=resume target=unattributed handle=%04x status=%08x",
+                                   req->handle, get_error() );
 }
 
 /* select on a handle list */
@@ -1953,6 +2378,10 @@ DECL_HANDLER(select)
         if ((ctx = current->context))
         {
             if (ctx->status != STATUS_PENDING) goto invalid_param;
+            if (igamecx_p6119_susp_trace())
+                fprintf( stderr, "[iGameCX CTX-SRVDEP] t%04x pending pre-surgery natf=0x%x wowf=0x%x wowm=%04x has_wow_dep=%d\n",
+                         current->id, ctx->regs[CTX_NATIVE].flags, ctx->regs[CTX_WOW].flags,
+                         ctx->regs[CTX_WOW].machine, !!wow_context );
             /* if context was modified in pending state, discard irrelevant changes */
             if (wow_context) ctx->regs[CTX_NATIVE].flags &= ~ctx->regs[CTX_WOW].flags;
             else ctx->regs[CTX_WOW].flags = ctx->regs[CTX_WOW].machine = 0;
@@ -2002,7 +2431,13 @@ DECL_HANDLER(select)
         release_object( apc );
     }
 
-    reply->signaled = select_on( &select_op, op_size, req->cookie, req->flags, req->timeout );
+    if (!req->size && !is_thread_suspended( current ) &&
+        current->context && current->context->status == STATUS_SUCCESS &&
+        current->suspend_cookie == req->cookie && list_empty( &current->system_apc ))
+    {
+        reply->signaled = 1;
+    }
+    else reply->signaled = select_on( &select_op, op_size, req->cookie, req->flags, req->timeout );
 
     if (get_error() == STATUS_USER_APC && get_reply_max_size() >= sizeof(union apc_call))
     {
@@ -2033,6 +2468,12 @@ DECL_HANDLER(select)
             union apc_call *data;
             data_size_t size = sizeof(*data) + (ctx->regs[CTX_WOW].flags ? 2 : 1) * sizeof(struct context_data);
             unsigned int flags = system_flags & ctx->regs[CTX_NATIVE].flags;
+
+            if (igamecx_p6119_susp_trace())
+                fprintf( stderr, "[iGameCX CTX-SRVREPLY] t%04x natf=0x%x wowf=0x%x wowm=%04x natpc=%llx\n",
+                         current->id, ctx->regs[CTX_NATIVE].flags, ctx->regs[CTX_WOW].flags,
+                         ctx->regs[CTX_WOW].machine,
+                         (unsigned long long)ctx->regs[CTX_NATIVE].ctl.arm64_regs.pc );
 
             if (flags) set_thread_context( current, &ctx->regs[CTX_NATIVE], flags );
             size = min( size, get_reply_max_size() );
@@ -2249,6 +2690,10 @@ DECL_HANDLER(get_thread_context)
             native_flags = req->native_flags;
             wow_flags = req->flags & ~native_flags;
         }
+        if (igamecx_p6119_susp_trace())
+            fprintf( stderr, "[iGameCX CTX-SRVGET] by=t%04x reqm=%04x reqf=0x%x natf=0x%x wowf=0x%x storedm0=%04x storedm1=%04x\n",
+                     current ? current->id : 0, req->machine, req->flags, native_flags, wow_flags,
+                     thread_context->regs[CTX_NATIVE].machine, thread_context->regs[CTX_WOW].machine );
         if ((context = set_reply_data_size( (!!native_flags + !!wow_flags) * sizeof(struct context_data) )))
         {
             if (native_flags)
@@ -2293,6 +2738,15 @@ DECL_HANDLER(set_thread_context)
 
     if (!(thread = get_thread_from_handle( req->handle, THREAD_SET_CONTEXT ))) return;
     reply->self = (thread == current);
+
+    if (igamecx_p6119_susp_trace())
+        fprintf( stderr, "[iGameCX CTX-SRVSET] target=t%04x by=t%04x n=%u m0=%04x f0=0x%x m1=%04x f1=0x%x natf=0x%x pend=%d\n",
+                 thread->id, current ? current->id : 0, ctx_count,
+                 contexts[CTX_NATIVE].machine, contexts[CTX_NATIVE].flags,
+                 ctx_count == 2 ? contexts[CTX_WOW].machine : 0,
+                 ctx_count == 2 ? contexts[CTX_WOW].flags : 0,
+                 req->native_flags,
+                 thread->context ? (thread->context->status == STATUS_PENDING) : -1 );
 
     if (contexts[CTX_NATIVE].machine != native_machine ||
         (ctx_count == 2 && contexts[CTX_WOW].machine != thread->process->machine))

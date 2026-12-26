@@ -24,7 +24,12 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <stdarg.h>
+#include <errno.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -196,7 +201,7 @@ err:
     return ret;
 }
 
-#elif defined (HAVE_SYS_SYSCTL_H) && defined (HAVE_NET_IF_DL_H)
+#elif defined (HAVE_SYS_SYSCTL_H) && defined (HAVE_NET_IF_DL_H) && !TARGET_OS_IPHONE
 
 static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
 {
@@ -261,6 +266,16 @@ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRE
     free( buf );
     return STATUS_SUCCESS;
 }
+
+#else
+
+static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
+{
+    (void)name;
+    *type = MIB_IF_TYPE_OTHER;
+    memset( phys_addr, 0, sizeof(*phys_addr) );
+    return STATUS_NOT_SUPPORTED;
+}
 #endif
 
 static WCHAR *strdupAtoW( const char *str )
@@ -307,18 +322,26 @@ static struct if_entry *add_entry( UINT index, char *name )
     return entry;
 }
 
+static int igx_gaa_diag(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_GAA_DIAG" ); v = (e && *e == '1'); }
+    return v;
+}
+
 static unsigned int update_if_table( void )
 {
-    struct if_nameindex *indices, *entry;
+    struct if_nameindex *indices = if_nameindex(), *entry;
     unsigned int append_count = 0;
 
-    indices = if_nameindex();
-    if (!indices)
+    if (igx_gaa_diag())
     {
-        ERR( "if_nameindex failed, errno %d.\n", errno );
-        return 0;
+        if (!indices) fprintf( stderr, "[iGameCX GAA] if_nameindex() returned NULL (errno=%d)\n", errno );
+        else for (entry = indices; entry->if_index; entry++)
+            fprintf( stderr, "[iGameCX GAA] if_nameindex: idx=%u name=%s\n", entry->if_index, entry->if_name );
     }
 
+    if (!indices) return 0;
     for (entry = indices; entry->if_index; entry++)
     {
         if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
@@ -420,7 +443,7 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
             fclose( fp );
         }
     }
-#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_IFLIST)
+#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_IFLIST) && !TARGET_OS_IPHONE
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_IFLIST, entry->if_index };
         size_t needed;

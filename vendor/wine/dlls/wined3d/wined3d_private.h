@@ -1402,6 +1402,7 @@ extern const struct wined3d_shader_frontend sm1_shader_frontend;
 extern const struct wined3d_shader_frontend sm4_shader_frontend;
 
 HRESULT wined3d_shader_extract_from_dxbc(struct wined3d_shader *shader,
+        enum wined3d_shader_type shader_type, enum wined3d_feature_level feature_level,
         unsigned int max_shader_version, enum vkd3d_shader_source_type *source_type);
 BOOL shader_get_stream_output_register_info(const struct wined3d_shader *shader,
         const struct wined3d_stream_output_element *so_element, unsigned int *register_idx,

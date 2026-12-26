@@ -2380,7 +2380,8 @@ static HRESULT shader_set_function(struct wined3d_shader *shader, const struct w
         shader->byte_code_size = desc->byte_code_size;
 
         max_version = shader_max_version_from_feature_level(shader->device->cs->c.state->feature_level);
-        if (FAILED(hr = wined3d_shader_extract_from_dxbc(shader, max_version, &shader->source_type)))
+        if (FAILED(hr = wined3d_shader_extract_from_dxbc(shader, type,
+                shader->device->cs->c.state->feature_level, max_version, &shader->source_type)))
             return hr;
 
         if (!(shader->frontend = shader_select_frontend(shader->source_type)))

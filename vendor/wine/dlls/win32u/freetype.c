@@ -33,6 +33,11 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
 #include <sys/mman.h>
 #include <string.h>
 #include <dirent.h>
@@ -49,6 +54,7 @@
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
 #include FT_TYPES_H
+#include FT_SYSTEM_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_IDS_H
@@ -74,6 +80,45 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <malloc/malloc.h>
+static malloc_zone_t *igamecx_ft_zone;
+
+__attribute__((visibility("default"))) void igx_slot_image_teardown(void)
+{
+    if (igamecx_ft_zone) malloc_destroy_zone( igamecx_ft_zone );
+    igamecx_ft_zone = NULL;
+}
+
+malloc_zone_t *igamecx_win32u_freetype_zone(void)
+{
+#define zone igamecx_ft_zone
+    if (!zone)
+    {
+        malloc_zone_t *z = malloc_create_zone( 0, 0 );
+        if (z) {
+            malloc_set_zone_name( z, "iGameCX-win32u-freetype" );
+            zone = z;
+        }
+    }
+    return zone;
+}
+#undef zone
+static void *igamecx_ft_alloc( FT_Memory memory, long size )
+{
+    return malloc_zone_malloc( (malloc_zone_t *)memory->user, (size_t)size );
+}
+static void igamecx_ft_free( FT_Memory memory, void *block )
+{
+    malloc_zone_free( (malloc_zone_t *)memory->user, block );
+}
+static void *igamecx_ft_realloc( FT_Memory memory, long cur_size, long new_size, void *block )
+{
+    (void)cur_size;
+    return malloc_zone_realloc( (malloc_zone_t *)memory->user, block, (size_t)new_size );
+}
+#endif
+
 static FT_Library library = 0;
 typedef struct
 {
@@ -98,6 +143,10 @@ MAKE_FUNCPTR(FT_Get_Sfnt_Table);
 MAKE_FUNCPTR(FT_Get_TrueType_Engine_Type);
 MAKE_FUNCPTR(FT_Get_WinFNT_Header);
 MAKE_FUNCPTR(FT_Init_FreeType);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+MAKE_FUNCPTR(FT_New_Library);
+MAKE_FUNCPTR(FT_Add_Default_Modules);
+#endif
 MAKE_FUNCPTR(FT_Library_SetLcdFilter);
 MAKE_FUNCPTR(FT_Library_Version);
 MAKE_FUNCPTR(FT_Load_Glyph);
@@ -126,6 +175,7 @@ MAKE_FUNCPTR(FT_Vector_Unit);
 
 #ifdef SONAME_LIBFONTCONFIG
 #include <fontconfig/fontconfig.h>
+#include "igamecx_zone_win32u.h"
 MAKE_FUNCPTR(FcConfigSubstitute);
 MAKE_FUNCPTR(FcDefaultSubstitute);
 MAKE_FUNCPTR(FcFontList);
@@ -1369,6 +1419,106 @@ done:
 
 #elif defined(__APPLE__)
 
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+static void load_mac_font_callback(const void *value, void *context)
+{
+    CFURLRef url = value;
+    CFStringRef pathStr;
+    CFIndex len;
+    char* path;
+
+    pathStr = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+    if (!pathStr) return;
+
+    len = CFStringGetMaximumSizeOfFileSystemRepresentation(pathStr);
+    path = malloc( len );
+    if (path && CFStringGetFileSystemRepresentation(pathStr, path, len))
+    {
+        TRACE("font file %s\n", path);
+        AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
+    }
+    free( path );
+    CFRelease(pathStr);
+}
+
+static void load_mac_fonts(void)
+{
+    CFStringRef removeDupesKey;
+    CFBooleanRef removeDupesValue;
+
+    if (getenv( "IGAMECX_NO_MAC_FONTS" ))
+    {
+        fprintf( stderr, "wineios/freetype: IGAMECX_NO_MAC_FONTS set - skipping load_mac_fonts (device-faithful)\n" );
+        return;
+    }
+
+    CFDictionaryRef options;
+    CTFontCollectionRef col;
+    CFArrayRef descs;
+    CFMutableSetRef urls;
+    CFIndex i;
+
+    removeDupesKey = kCTFontCollectionRemoveDuplicatesOption;
+    removeDupesValue = kCFBooleanTrue;
+    options = CFDictionaryCreate(NULL, (const void**)&removeDupesKey, (const void**)&removeDupesValue, 1,
+                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    col = CTFontCollectionCreateFromAvailableFonts(options);
+    if (options) CFRelease(options);
+    if (!col)
+    {
+        WARN("CTFontCollectionCreateFromAvailableFonts failed\n");
+        return;
+    }
+
+    descs = CTFontCollectionCreateMatchingFontDescriptors(col);
+    CFRelease(col);
+    if (!descs)
+    {
+        WARN("CTFontCollectionCreateMatchingFontDescriptors failed\n");
+        return;
+    }
+
+    urls = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+    if (!urls)
+    {
+        WARN("CFSetCreateMutable failed\n");
+        CFRelease(descs);
+        return;
+    }
+
+    for (i = 0; i < CFArrayGetCount(descs); i++)
+    {
+        CTFontDescriptorRef desc;
+        CFURLRef url;
+        CFStringRef ext;
+
+        desc = CFArrayGetValueAtIndex(descs, i);
+        url = CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
+        if (!url) continue;
+
+        ext = CFURLCopyPathExtension(url);
+        if (ext)
+        {
+            BOOL skip = (CFStringCompare(ext, CFSTR("pfa"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+                         CFStringCompare(ext, CFSTR("pfb"), kCFCompareCaseInsensitive) == kCFCompareEqualTo);
+            CFRelease(ext);
+            if (skip)
+            {
+                CFRelease(url);
+                continue;
+            }
+        }
+
+        CFSetAddValue(urls, url);
+        CFRelease(url);
+    }
+
+    CFRelease(descs);
+
+    CFSetApplyFunction(urls, load_mac_font_callback, NULL);
+    CFRelease(urls);
+}
+#else
 static void load_mac_font(const char *path)
 {
     const char *ext = strrchr(path, '.');
@@ -1384,6 +1534,12 @@ static void load_mac_fonts(void)
     CFArrayRef urls;
     CFIndex i;
     char buffer[PATH_MAX];
+
+    if (getenv( "IGAMECX_NO_MAC_FONTS" ))
+    {
+        fprintf( stderr, "wineios/freetype: IGAMECX_NO_MAC_FONTS set - skipping load_mac_fonts (device-faithful)\n" );
+        return;
+    }
 
     if (!(urls = CTFontManagerCopyAvailableFontURLs()))
     {
@@ -1416,13 +1572,14 @@ static void load_mac_fonts(void)
     CFRelease(seen);
     CFRelease(urls);
 }
+#endif
 
 #endif
 
 
 static BOOL init_freetype(void)
 {
-    ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+    ft_handle = igx_dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if(!ft_handle) {
         WINE_MESSAGE(
       "Wine cannot find the FreeType font library.  To enable Wine to\n"
@@ -1467,14 +1624,41 @@ static BOOL init_freetype(void)
     LOAD_FUNCPTR(FT_Vector_Length)
     LOAD_FUNCPTR(FT_Vector_Transform)
     LOAD_FUNCPTR(FT_Vector_Unit)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    LOAD_FUNCPTR(FT_New_Library)
+    LOAD_FUNCPTR(FT_Add_Default_Modules)
+#endif
 #undef LOAD_FUNCPTR
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    {
+        extern malloc_zone_t *igamecx_win32u_freetype_zone(void);
+        static struct FT_MemoryRec_ igamecx_ft_memory;
+        igamecx_ft_memory.user = igamecx_win32u_freetype_zone();
+        igamecx_ft_memory.alloc   = igamecx_ft_alloc;
+        igamecx_ft_memory.free    = igamecx_ft_free;
+        igamecx_ft_memory.realloc = igamecx_ft_realloc;
+        if (igamecx_ft_memory.user && pFT_New_Library && pFT_Add_Default_Modules) {
+            if (pFT_New_Library(&igamecx_ft_memory, &library) != 0) {
+                ERR("Can't init FreeType library (private zone)\n");
+                dlclose(ft_handle);
+                ft_handle = NULL;
+                return FALSE;
+            }
+            pFT_Add_Default_Modules(library);
+            goto ft_inited;
+        }
+    }
+#endif
     if(pFT_Init_FreeType(&library) != 0) {
         ERR("Can't init FreeType library\n");
 	dlclose(ft_handle);
         ft_handle = NULL;
 	return FALSE;
     }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+ft_inited:
+#endif
     pFT_Library_Version(library,&FT_Version.major,&FT_Version.minor,&FT_Version.patch);
 
     TRACE("FreeType version is %d.%d.%d\n",FT_Version.major,FT_Version.minor,FT_Version.patch);

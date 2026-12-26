@@ -6385,6 +6385,44 @@ static void test_GdiTransparentBlt(void)
     DeleteDC( hdc_screen );
 }
 
+static void test_section_backed_dib(void)
+{
+    BITMAPINFO bmi = {0};
+    DWORD *bits, *view;
+    HANDLE section;
+    HBITMAP bitmap;
+
+    section = CreateFileMappingW( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, NULL );
+    ok( section != NULL, "CreateFileMappingW failed, error %lu.\n", GetLastError() );
+    if (!section) return;
+
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = 1;
+    bmi.bmiHeader.biHeight = -1;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    bits = NULL;
+    bitmap = CreateDIBSection( NULL, &bmi, DIB_RGB_COLORS, (void **)&bits, section, 0 );
+    ok( bitmap != NULL, "section-backed CreateDIBSection failed, error %lu.\n", GetLastError() );
+    ok( bits != NULL, "Expected non-NULL DIB bits.\n" );
+
+    view = MapViewOfFile( section, FILE_MAP_ALL_ACCESS, 0, 0, 0x1000 );
+    ok( view != NULL, "MapViewOfFile failed, error %lu.\n", GetLastError() );
+    if (bitmap && bits && view)
+    {
+        *bits = 0x12345678;
+        ok( *view == 0x12345678, "Shared section contains %#lx.\n", *view );
+        *view = 0x89abcdef;
+        ok( *bits == 0x89abcdef, "DIB bits contain %#lx.\n", *bits );
+    }
+
+    if (view) UnmapViewOfFile( view );
+    if (bitmap) DeleteObject( bitmap );
+    CloseHandle( section );
+}
+
 START_TEST(bitmap)
 {
     HMODULE hdll;
@@ -6414,6 +6452,7 @@ START_TEST(bitmap)
     test_BitBlt();
     test_StretchBlt();
     test_GdiTransparentBlt();
+    test_section_backed_dib();
     test_StretchDIBits();
     test_GdiAlphaBlend();
     test_GdiGradientFill();

@@ -23,6 +23,15 @@
 #endif
 
 #include "config.h"
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
 
 #include <assert.h>
 #include <errno.h>
@@ -32,6 +41,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -66,10 +76,17 @@
 #if defined(__APPLE__)
 #define host_page_size mac_host_page_size
 # include <mach/mach_init.h>
-# include <mach/mach_vm.h>
+# if !TARGET_OS_IPHONE
+#  include <mach/mach_vm.h>
+# endif
 # include <mach/task.h>
 # include <mach/thread_state.h>
 # include <mach/vm_map.h>
+# if TARGET_OS_IPHONE
+#  include <libkern/OSCacheControl.h>
+#  include <mach-o/loader.h>
+#  include <mach-o/getsect.h>
+# endif
 #undef host_page_size
 #endif
 
@@ -87,6 +104,7 @@
 #include "winternl.h"
 #include "ddk/wdm.h"
 #include "wine/list.h"
+#include "igx_guest_accessor_shim.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
 #include "wine/debug.h"
@@ -119,6 +137,7 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+    USHORT        image_machine;
 };
 
 /* per-page protection flags */
@@ -174,7 +193,26 @@ static const UINT_PTR host_page_mask = 0xfff;
 
 /* Note: these are Windows limits, you cannot change them. */
 static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static void *address_space_start = (void *)0x100000000UL;
+static int igamecx_stack_alloc_trace;
+static char  *igamecx_image_band_base;
+static size_t igamecx_image_band_size;
+static int  (*igamecx_image_band_claim)( int slot );
+static void (*igamecx_image_band_release)( int slot );
+static BOOL igamecx_image_band_wanted;
+
+static BOOL igamecx_in_image_band( void *base, size_t size )
+{
+    char *s = base;
+    if (!igamecx_image_band_base) return FALSE;
+    return s >= igamecx_image_band_base && size <= igamecx_image_band_size &&
+           s - igamecx_image_band_base <= igamecx_image_band_size - size;
+}
+
+#else
 static void *address_space_start = (void *)0x10000;
+#endif
 #ifdef _WIN64
 static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
 static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
@@ -239,6 +277,94 @@ static const size_t view_block_size = 0x100000;
 static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
 static BOOL write_exec_disallowed;  /* whether PROT_WRITE | PROT_EXEC is disallowed by the OS */
 static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+extern int (*g_igx_fex_smc_write_fault_fn)(UINT_PTR);
+extern int (*g_igx_fex_smc_unaligned_write_fn)(UINT_PTR);
+extern int (*g_igx_fex_smc_leave_unit_fn)(uint64_t, uint64_t, const uint64_t *, const void *, uint64_t *);
+extern int (*g_igx_fex_mprotect_fn)(void *, size_t, int);
+struct igamecx_fex_ctx_opaque;
+extern void (*g_igx_fex_register_fn)(struct igamecx_fex_ctx_opaque *, uint64_t, uint64_t, int);
+extern int (*g_igx_txm_register_range_fn)(UINT64, UINT64);
+extern void igamecx_register_exec_range_if_ready( UINT_PTR base, UINT_PTR size, int writable );
+extern void igamecx_invalidate_code_range_if_ready( UINT_PTR base, UINT_PTR size );
+extern void igamecx_retire_executable_image_if_ready( UINT_PTR base, UINT_PTR size );
+#define IGX_PROT_IS_EXEC(p) ((p) & (PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))
+#define IGX_PROT_IS_EXEC_WRITE(p) ((p) & (PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))
+
+extern int (*g_igx_softmmu_scatter_fn)( UINT64, UINT64, unsigned int );
+static int igx_scatter_trace_on(void)
+{
+    static int t = -1;
+    if (t < 0) { const char *e = getenv( "IGAMECX_SOFTMMU_SCATTER_TRACE" ); t = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return t;
+}
+#define IGX_SCT_LOG(...) do { if (igx_scatter_trace_on()) { fprintf( stderr, __VA_ARGS__ ); fflush( stderr ); } } while (0)
+
+static void igamecx_softmmu_scatter_bulk( UINT64 base, UINT64 size, unsigned int type, int req_base_null )
+{
+    static int en = -1;
+    static UINT64 min_size;
+    if (en < 0)
+    {
+        const char *e = getenv( "IGAMECX_SOFTMMU_SCATTER_BULK" );
+        const char *m = getenv( "IGAMECX_SOFTMMU_SCATTER_MIN" );
+        en = (e && e[0] && e[0] != '0') ? 1 : 0;
+        min_size = m ? strtoull( m, NULL, 0 ) : 0x100000;
+        if (en) fprintf( stderr, "[iGameCX C-scatter BULK] tiering enabled, min=0x%llx\n",
+                         (unsigned long long)min_size );
+    }
+    IGX_SCT_LOG( "[C-scatter TRACE] bulk entry base=0x%llx size=0x%llx type=0x%x req_base_null=%d en=%d\n",
+                 (unsigned long long)base, (unsigned long long)size, type, req_base_null, en );
+    if (!en || !base || !g_igx_softmmu_scatter_fn) { IGX_SCT_LOG( "[C-scatter TRACE] skip: en/base/fn null\n" ); return; }
+    if (!req_base_null) { IGX_SCT_LOG( "[C-scatter TRACE] skip: req_base not null\n" ); return; }
+    if (!(type & MEM_COMMIT)) { IGX_SCT_LOG( "[C-scatter TRACE] skip: not MEM_COMMIT\n" ); return; }
+    if (size < min_size) { IGX_SCT_LOG( "[C-scatter TRACE] skip: size<min\n" ); return; }
+    {
+        extern int igamecx_in_guest_valloc(void);
+        if (!igamecx_in_guest_valloc()) { IGX_SCT_LOG( "[C-scatter TRACE] skip: not in guest valloc\n" ); return; }
+    }
+    if (igx_hybrid_enabled() && !igx_hybrid_in_window( base ))
+    {
+        fprintf( stderr, "[iGameCX C-scatter BULK] SKIP non-window base=0x%llx under HYBRID — stays identity\n",
+                 (unsigned long long)base );
+        return;
+    }
+    {
+        int r;
+        IGX_SCT_LOG( "[C-scatter TRACE] BULK CALL bridge scatter_fn base=0x%llx size=0x%llx ...\n",
+                     (unsigned long long)base, (unsigned long long)size );
+        r = g_igx_softmmu_scatter_fn( base, size, 0 );
+        IGX_SCT_LOG( "[C-scatter TRACE] BULK RET  bridge scatter_fn base=0x%llx r=%d\n",
+                     (unsigned long long)base, r );
+        fprintf( stderr, "[iGameCX C-scatter BULK] relocate base=0x%llx size=0x%llx r=%d\n",
+                 (unsigned long long)base, (unsigned long long)size, r );
+    }
+}
+
+static int igamecx_hybrid_window_candidate( PVOID req_base, ULONG_PTR zero_bits,
+                                            SIZE_T size, ULONG type, ULONG protect )
+{
+    static int bulk_en = -1, s2_en;
+    static UINT64 min_size;
+    if (!igx_hybrid_enabled()) return 0;
+    if (req_base || zero_bits) return 0;
+    if (!(type & MEM_COMMIT)) return 0;
+    if (IGX_PROT_IS_EXEC( protect )) return 0;
+    if (bulk_en < 0)
+    {
+        const char *e = getenv( "IGAMECX_SOFTMMU_SCATTER_BULK" );
+        const char *m = getenv( "IGAMECX_SOFTMMU_SCATTER_MIN" );
+        const char *s = getenv( "IGAMECX_SOFTMMU_SCATTER" );
+        min_size = m ? strtoull( m, NULL, 0 ) : 0x100000;
+        s2_en = (s && s[0] && s[0] != '0') ? 1 : 0;
+        bulk_en = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    if (!((bulk_en && (UINT64)size >= min_size) || (s2_en && size == 0x14000))) return 0;
+    {
+        extern int igamecx_in_guest_valloc(void);
+        if (!igamecx_in_guest_valloc()) return 0;
+    }
+    return 1;
+}
 
 static UINT_PTR *mem_areas;
 static const UINT_PTR initial_mem_areas[] = { 0, ~(UINT_PTR)0 };
@@ -279,9 +405,83 @@ static inline BOOL is_vprot_exec_write( BYTE vprot )
     return (vprot & VPROT_EXEC) && (vprot & (VPROT_WRITE | VPROT_WRITECOPY));
 }
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static int igamecx_p6_65_upgrade_prot( int prot, const char *site, void *start, size_t size )
+{
+    static int g_init = 0, g_en = 0, g_tr = 0;
+    if (!g_init)
+    {
+        const char *e1 = getenv( "IGAMECX_P6_65_RESERVE_RW_ON_DARWIN" );
+        const char *e2 = getenv( "IGAMECX_P6_65_RESERVE_RW_TRACE" );
+        g_en = (e1 && *e1 && *e1 != '0') ? 1 : 0;
+        g_tr = (e2 && *e2 && *e2 != '0') ? 1 : 0;
+        g_init = 1;
+        if (g_en) fprintf( stderr, "[iGameCX P6-65] Darwin reserve-RW upgrade enabled\n" );
+    }
+    if (g_en && prot == PROT_NONE)
+    {
+        if (g_tr)
+            fprintf( stderr,
+                     "[iGameCX P6-65 RESERVE-RW] %s base=%p size=0x%zx orig=PROT_NONE -> PROT_RW\n",
+                     site, start, size );
+        return PROT_READ | PROT_WRITE;
+    }
+    return prot;
+}
+
+static int igamecx_p6_66_mprotect_trace_enabled( void )
+{
+    static int s_en = -1;
+    if (s_en < 0)
+    {
+        const char *e = getenv( "IGAMECX_P6_66_MPROTECT_TRACE" );
+        s_en = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return s_en;
+}
+static void igamecx_p6_66_mprotect_trace( const char *site, const void *base, size_t size,
+                                          int unix_prot, const char *extra )
+{
+    static int g_init = 0, g_en = 0, g_low_only = 1;
+    uintptr_t s, e;
+    char prot_str[5];
+
+    if (!g_init)
+    {
+        const char *e1 = getenv( "IGAMECX_P6_66_MPROTECT_TRACE" );
+        const char *e2 = getenv( "IGAMECX_P6_66_MPROTECT_TRACE_LOW_GUEST_ONLY" );
+        g_en = (e1 && *e1 && *e1 != '0') ? 1 : 0;
+        if (e2) g_low_only = (*e2 && *e2 != '0') ? 1 : 0;
+        g_init = 1;
+        if (g_en)
+            fprintf( stderr, "[iGameCX P6-66] mprotect-reapply trace enabled (low_guest_only=%d)\n",
+                     g_low_only );
+    }
+    if (!g_en) return;
+
+    s = (uintptr_t)base;
+    e = s + size;
+    if (g_low_only)
+    {
+        if (e <= 0x100000000ULL || s >= 0x200000000ULL) return;
+    }
+
+    prot_str[0] = (unix_prot & PROT_READ)  ? 'r' : '-';
+    prot_str[1] = (unix_prot & PROT_WRITE) ? 'w' : '-';
+    prot_str[2] = (unix_prot & PROT_EXEC)  ? 'x' : '-';
+    prot_str[3] = (unix_prot == PROT_NONE) ? '0' : ' ';
+    prot_str[4] = 0;
+
+    fprintf( stderr,
+             "[iGameCX P6-66 MP] site=%s base=0x%lx end=0x%lx size=0x%lx prot=%s extra=%s tid=%lx\n",
+             site, (unsigned long)s, (unsigned long)e, (unsigned long)size,
+             prot_str, extra ? extra : "-",
+             (unsigned long)(uintptr_t)pthread_self() );
+}
+#endif
 static inline BOOL needs_force_exec( const void *addr )
 {
-    return force_exec_prot && (UINT_PTR)addr <= limit_4g - 1;
+    return force_exec_prot;
 }
 
 /* check if a write or exec fault can be caused by write+exec being disallowed */
@@ -294,11 +494,56 @@ static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
 }
 
 /* mmap() anonymous memory at a fixed address */
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+#include <mach/mach.h>
+static int igx_probe_live_stack_overlap_vc( const char *site, const void *base, size_t size )
+{
+    static int en = -1;
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0, i;
+    const char *tlo = (const char *)base, *thi;
+    int hit = 0;
+    if (en < 0) en = getenv( "IGAMECX_STACK_PROBE" ) ? 1 : 0;
+    if (!en || !size) return 0;
+    thi = tlo + size;
+    if (task_threads( mach_task_self(), &threads, &count )) return 0;
+    for (i = 0; i < count; i++)
+    {
+        pthread_t pt = pthread_from_mach_thread_np( threads[i] );
+        if (pt)
+        {
+            void *top = pthread_get_stackaddr_np( pt );
+            size_t ssz = pthread_get_stacksize_np( pt );
+            if (top && ssz)
+            {
+                const char *slo = (const char *)top - ssz, *shi = (const char *)top;
+                if (tlo < shi && thi > slo)
+                {
+                    char buf[256];
+                    int n = snprintf( buf, sizeof(buf),
+                        "[iGameCX LIVE-STACK-OVERLAP] %s target=[%p..%p) OVERLAPS live thread stack=[%p..%p) mach_tid=0x%x caller_sp=%p\n",
+                        site, base, (const void *)thi, (const void *)slo, (const void *)shi,
+                        (unsigned)threads[i], (void *)&threads );
+                    (void)!write( 2, buf, n );
+                    hit++;
+                }
+            }
+        }
+        mach_port_deallocate( mach_task_self(), threads[i] );
+    }
+    vm_deallocate( mach_task_self(), (vm_address_t)threads, count * sizeof(*threads) );
+    return hit;
+}
+#endif
+
 void *anon_mmap_fixed( void *start, size_t size, int prot, int flags )
 {
     assert( !((UINT_PTR)start & host_page_mask) );
     assert( !(size & host_page_mask) );
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    prot = igamecx_p6_65_upgrade_prot( prot, "anon_mmap_fixed", start, size );
+#endif
     return mmap( start, size, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED | flags, -1, 0 );
 }
 
@@ -307,6 +552,9 @@ void *anon_mmap_alloc( size_t size, int prot )
 {
     assert( !(size & host_page_mask) );
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    prot = igamecx_p6_65_upgrade_prot( prot, "anon_mmap_alloc", NULL, size );
+#endif
     return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
 }
 
@@ -591,7 +839,7 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
 #if defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
     ptr = mmap( start, size, prot, MAP_FIXED | MAP_EXCL | MAP_PRIVATE | MAP_ANON | flags, -1, 0 );
     if (ptr == MAP_FAILED && errno == EINVAL) errno = EEXIST;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     mach_vm_address_t result = (mach_vm_address_t)start;
     kern_return_t ret = mach_vm_map( mach_task_self(), &result, size, 0, VM_FLAGS_FIXED,
                                      MEMORY_OBJECT_NULL, 0, 0, prot, VM_PROT_ALL, VM_INHERIT_COPY );
@@ -622,7 +870,7 @@ static void reserve_area( void *addr, void *end )
 {
     /* use a larger alignment for 64-bit space, we don't need to reserve every single block */
     size_t align_mask = ((ULONGLONG)(UINT_PTR)addr >> 32) ? 0xffffff : granularity_mask;
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     mach_vm_address_t address = (mach_vm_address_t)addr;
     mach_vm_address_t end_address = (mach_vm_address_t)end;
 
@@ -685,6 +933,532 @@ static void reserve_area( void *addr, void *end )
     }
 #endif /* __APPLE__ */
 }
+
+
+static void *igamecx_guest_window_base = NULL;
+static SIZE_T igamecx_guest_window_size = 0;
+
+#define IGX_GUEST_LOW_RESERVED 0x10000ull
+
+#define IGX_GUEST_USD_ADDR 0x7ffe0000ull
+static void *igamecx_guest_usd;
+
+static void igamecx_reserve_image_base_band(void)
+{
+    const char *env = getenv( "IGAMECX_IMAGE_BASE_RESERVE" );
+    unsigned long long base, mb;
+    char *colon;
+    void *got;
+
+    {
+        int (*range)( void **, size_t * ) = (int (*)( void **, size_t * ))dlsym( RTLD_DEFAULT, "igx_host_image_band_range" );
+        void *held;
+        size_t held_size;
+        if (range && range( &held, &held_size ))
+        {
+            igamecx_image_band_base = held;
+            igamecx_image_band_size = held_size;
+            igamecx_image_band_claim = (int (*)( int ))dlsym( RTLD_DEFAULT, "igx_host_image_band_claim" );
+            igamecx_image_band_release = (void (*)( int ))dlsym( RTLD_DEFAULT, "igx_host_image_band_release" );
+            return;
+        }
+    }
+
+    {
+        const char *done = getenv( "IGAMECX_IMAGE_BASE_RESERVED" );
+        if (done && *done)
+        {
+            char *c2;
+            unsigned long long b2 = strtoull( done, &c2, 16 );
+            unsigned long long m2 = (c2 && *c2 == ':') ? strtoull( c2 + 1, NULL, 0 ) : 0;
+            if (b2 && m2)
+            {
+                igamecx_image_band_base = (char *)(UINT_PTR)b2;
+                igamecx_image_band_size = (size_t)m2 << 20;
+                fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] band %llx+%lluMB is held by the host; "
+                         "only a fixed-base image map may claim it (it is NOT a Wine reserved "
+                         "area, on purpose)\n", b2, m2 );
+                return;
+            }
+        }
+    }
+    if (!env || !*env) return;
+    fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] request='%s' (no early reservation was "
+             "published; trying here, which is usually too late)\n", env );
+    base = strtoull( env, &colon, 0 );
+    if (!colon || *colon != ':') {
+        fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] malformed (want base:MB)\n" );
+        return;
+    }
+    mb = strtoull( colon + 1, NULL, 0 );
+    if (!base || !mb) {
+        fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] base or size is zero\n" );
+        return;
+    }
+
+    got = anon_mmap_tryfixed( (void *)(UINT_PTR)base, mb << 20, PROT_NONE, 0 );
+    if (got == MAP_FAILED)
+    {
+        fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] RESERVE FAILED %llx+%lluMB (%s) -- something "
+                 "already owns it, so a non-relocatable image at that base will still fail. "
+                 "This point is TOO LATE; reserve earlier.\n", base, mb, strerror(errno) );
+        return;
+    }
+    set_mem_area_state( got, mb << 20, AREA_RESERVED );
+    fprintf( stderr, "[iGameCX P6-198 IMAGEBAND] reserved %p + %lluMB PROT_NONE and registered "
+             "it as a Wine reserved area\n", got, mb );
+}
+
+static void *igx_bridge_sym( const char *name )
+{
+    void *fn = dlsym( RTLD_DEFAULT, name );
+    if (!fn)
+    {
+        static const char *paths[] = { "libigamecx-fex.dylib",
+                                       "@rpath/libigamecx-fex.dylib",
+                                       "@executable_path/Frameworks/libigamecx-fex.dylib",
+                                       "@executable_path/libigamecx-fex.dylib", NULL };
+        int i;
+        for (i = 0; paths[i] && !fn; ++i)
+        {
+            void *h = igx_dlopen( paths[i], RTLD_NOW | RTLD_GLOBAL );
+            if (h) fn = dlsym( h, name );
+        }
+        if (fn) TRACE( "iGameCX: resolved %s after dlopen'ing the bridge\n", name );
+    }
+    return fn;
+}
+
+static char *igamecx_find_band( unsigned long long *size, unsigned long long least )
+{
+    const size_t align = 0x1000000;
+    unsigned long long want;
+
+    for (want = *size; want >= least;)
+    {
+        size_t leave = want > 0x100000000ull ? want / 2 : 0;
+        char *band, *raw = anon_mmap_alloc( want + align + leave, PROT_NONE );
+        if (raw != MAP_FAILED)
+        {
+            band = (char *)(((UINT_PTR)raw + align - 1) & ~(UINT_PTR)(align - 1));
+            if (band != raw) munmap( raw, band - raw );
+            munmap( band + want, (raw + want + align + leave) - (band + want) );
+            *size = want;
+            return band;
+        }
+        if (want > 0x400000000ull) want /= 2;
+        else want = (want & (want - 1)) ? want / 3 * 2 : want / 4 * 3;
+        want &= ~0xffffffull;
+    }
+    return NULL;
+}
+
+#define IGAMECX_HOME_LEAST 0x200000000ull
+static char *igamecx_home_base;
+static size_t igamecx_home_size;
+
+static void igamecx_take_home(void)
+{
+#ifdef _WIN64
+    int (*get)( int, void **, size_t * );
+    void (*set)( int, void *, size_t );
+    const char *env = getenv( "IGAMECX_SLOT_VA_BAND" );
+    unsigned long long size = env ? strtoull( env, NULL, 0 ) & ~0xffffffull : 0;
+    int slot = igx_self_slot();
+    size_t kept = 0;
+    void *base = NULL;
+
+    if (slot <= 0 || size < IGAMECX_HOME_LEAST) return;
+    get = (int (*)( int, void **, size_t * ))dlsym( RTLD_DEFAULT, "igx_host_slot_home" );
+    set = (void (*)( int, void *, size_t ))dlsym( RTLD_DEFAULT, "igx_host_slot_set_home" );
+    if (!get || !set) return;
+    if (get( slot, &base, &kept )) size = kept;
+    else if ((base = igamecx_find_band( &size, IGAMECX_HOME_LEAST ))) set( slot, base, size );
+    igamecx_home_base = base;
+    igamecx_home_size = base ? size : 0;
+#endif
+}
+
+static char *igamecx_home_window( char **band, size_t *size )
+{
+    const size_t window = 0x100000000ull, guard = 0x1000000;
+    char *end = igamecx_home_base + igamecx_home_size;
+    char *base = (char *)(((UINT_PTR)igamecx_home_base + window - 1) & ~(UINT_PTR)(window - 1));
+    size_t below, above;
+
+    if (!igamecx_home_base || base + window + guard > end) return NULL;
+    below = base - igamecx_home_base;
+    if (below) below -= guard;
+    above = end - (base + window + guard);
+    *band = below > above ? igamecx_home_base : base + window + guard;
+    *size = max( below, above );
+    return *size >= 0x40000000 ? base : NULL;
+}
+
+static BOOL igamecx_slot_band;
+
+static BOOL igamecx_reserve_slot_band(void)
+{
+#ifdef _WIN64
+    const char *env = getenv( "IGAMECX_SLOT_VA_BAND" );
+    unsigned long long size;
+    char *band;
+
+    if (!env || !*env) return FALSE;
+    size = strtoull( env, NULL, 0 ) & ~0xffffffull;
+    if (!size)
+    {
+        ERR( "iGameCX slot: invalid IGAMECX_SLOT_VA_BAND=%s\n", env );
+        exit(1);
+    }
+    if (igamecx_home_base)
+    {
+        size_t left;
+        if (igamecx_guest_window_base && igamecx_home_window( &band, &left ) == igamecx_guest_window_base) size = left;
+        else
+        {
+            band = igamecx_home_base;
+            size = igamecx_home_size;
+        }
+    }
+    else
+    {
+        unsigned long long want = size;
+        if (igamecx_guest_window_base && size > 0x40000000) size = 0x40000000;
+        if (!(band = igamecx_find_band( &size, 0x40000000 )))
+        {
+            ERR( "iGameCX slot: cannot reserve an address band (asked %llx, tried down to 1GB): %s\n",
+                 want, strerror(errno) );
+            exit(1);
+        }
+    }
+    address_space_start = band;
+    address_space_limit = user_space_limit = working_set_limit = host_addr_space_limit = band + size;
+    if (igamecx_guest_window_base &&
+        (char *)igamecx_guest_window_base + igamecx_guest_window_size > (char *)user_space_limit)
+    {
+        address_space_limit = user_space_limit = working_set_limit = host_addr_space_limit =
+            (char *)igamecx_guest_window_base + igamecx_guest_window_size;
+    }
+    igamecx_slot_band = TRUE;
+    set_mem_area_state( band, size, AREA_RESERVED );
+    fprintf( stderr, "[iGameCX slot] 64-bit address band %p-%p, 32-bit window %p\n", band, band + size, igamecx_guest_window_base );
+    {
+        void (*report)( int, void *, size_t ) =
+            (void (*)( int, void *, size_t ))dlsym( RTLD_DEFAULT, "igx_host_slot_set_band" );
+        if (report && !igamecx_home_base) report( igx_self_slot(), band, size );
+    }
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+static void igamecx_reserve_guest_window(void)
+{
+    const char *env = getenv( "IGAMECX_GUEST_BASE" );
+    char *raw, *aligned;
+    char buf[32];
+
+    if (!env || !*env) return;
+    if (igamecx_guest_window_base) return;
+
+    {
+        char *band;
+        size_t size;
+        if ((aligned = igamecx_home_window( &band, &size ))) goto reserved;
+    }
+
+    {
+        static const unsigned long long attempts[] = { 0x200000000ull, 0x180000000ull, 0x100000000ull };
+        unsigned int i;
+        SIZE_T raw_size = 0;
+
+        raw = MAP_FAILED;
+        aligned = NULL;
+        for (i = 0; i < ARRAY_SIZE(attempts); i++)
+        {
+            raw = anon_mmap_alloc( attempts[i], PROT_NONE );
+            if (raw == MAP_FAILED) continue;
+            aligned = (char *)(((UINT_PTR)raw + 0xffffffffull) & ~0xffffffffull);
+            if (aligned + 0x100000000ull <= raw + attempts[i]) { raw_size = attempts[i]; break; }
+            munmap( raw, attempts[i] );
+            raw = MAP_FAILED;
+        }
+        if (raw == MAP_FAILED)
+        {
+            ERR( "iGameCX: could not reserve the 32-bit guest window (%s); "
+                 "32-bit guests cannot run in this process\n", strerror(errno) );
+            return;
+        }
+        if (aligned != raw) munmap( raw, aligned - raw );
+        {
+            char *wend = aligned + 0x100000000ull, *rend = raw + raw_size;
+            const SIZE_T guard = 0x10000;
+            BOOL guarded = TRUE;
+            if ((SIZE_T)(rend - wend) >= guard)
+            {
+                if (rend - wend > guard) munmap( wend + guard, rend - (wend + guard) );
+            }
+            else
+            {
+                if (rend != wend) munmap( wend, rend - wend );
+                if (anon_mmap_tryfixed( wend, guard, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
+                {
+                    guarded = FALSE;
+                    WARN( "iGameCX: no guard above the 32-bit guest window at %p\n", wend );
+                }
+            }
+            if (igx_self_slot() > 0)
+            {
+                void (*report)( int, void *, size_t ) =
+                    (void (*)( int, void *, size_t ))dlsym( RTLD_DEFAULT, "igx_host_slot_set_window" );
+                if (report) report( igx_self_slot(), aligned, 0x100000000ull + (guarded ? guard : 0) );
+            }
+        }
+    }
+
+reserved:
+    igamecx_guest_window_base = aligned;
+    igamecx_guest_window_size = 0x100000000ull;
+    set_mem_area_state( aligned, 0x100000000ull, AREA_RESERVED );
+
+#ifdef _WIN64
+    {
+        char *wend = aligned + 0x100000000ull;
+        if ((char *)user_space_limit < wend)
+        {
+            TRACE( "iGameCX: guest window end %p is above user limit %p; extending the limits\n",
+                   wend, user_space_limit );
+            if ((char *)address_space_limit < wend) address_space_limit = wend;
+            if ((char *)working_set_limit < wend) working_set_limit = wend;
+            if ((char *)host_addr_space_limit < wend) host_addr_space_limit = wend;
+            user_space_limit = wend;
+        }
+    }
+#endif
+
+    snprintf( buf, sizeof(buf), "%llx", (unsigned long long)(UINT_PTR)aligned );
+    setenv( "IGAMECX_GUEST_BASE", buf, 1 );
+
+    {
+        extern UINT32 igamecx_query_code_fetch_authority( UINT64 guest_ea );
+        void (*set_query)( UINT32 (*)(UINT64) ) =
+            igx_bridge_sym( "igx_code_fetch_set_wine_query" );
+        if (set_query) set_query( igamecx_query_code_fetch_authority );
+    }
+
+    *(void **)&g_igx_fex_register_fn =
+        igx_bridge_sym( "igamecx_fex_register_executable_range" );
+    *(void **)&g_igx_fex_smc_write_fault_fn =
+        igx_bridge_sym( "igamecx_fex_smc_handle_write_fault" );
+    *(void **)&g_igx_fex_mprotect_fn =
+        igx_bridge_sym( "igamecx_fex_mprotect" );
+    {
+        extern void (*g_igx_fex_invalidate_fn)(struct igamecx_fex_ctx_opaque *, uint64_t, uint64_t);
+        if (!g_igx_fex_invalidate_fn)
+            *(void **)&g_igx_fex_invalidate_fn = igx_bridge_sym( "igamecx_fex_invalidate_code_range" );
+    }
+    if (!g_igx_fex_register_fn || !g_igx_fex_smc_write_fault_fn || !g_igx_fex_mprotect_fn)
+    {
+        ERR( "iGameCX: bridge lacks required WoW64 SMC registration/fault/protection entries\n" );
+        _exit(1);
+    }
+
+    {
+        extern int (*g_igx_fex_dispatch_guest_fault32_fn)( UINT64, UINT64, UINT64, int, UINT64,
+                                                           UINT64 *, void *, UINT64 *, unsigned int );
+        *(void **)&g_igx_fex_dispatch_guest_fault32_fn =
+            igx_bridge_sym( "igamecx_fex_dispatch_guest_fault32" );
+        if (!g_igx_fex_dispatch_guest_fault32_fn)
+            ERR( "iGameCX: bridge lacks igamecx_fex_dispatch_guest_fault32 — a 32-bit guest "
+                 "memory fault cannot be delivered to the guest\n" );
+    }
+    {
+        extern int g_igx_fault32_before_syscall;
+        int (*first)(void) = igx_bridge_sym( "igamecx_fex_guest_faults_first" );
+        g_igx_fault32_before_syscall = first && first();
+    }
+
+    {
+        extern int (*g_igx_fex_handle_unaligned_fn)( UINT64, UINT64, UINT64, UINT64 *, int * );
+        *(void **)&g_igx_fex_handle_unaligned_fn =
+            igx_bridge_sym( "igamecx_fex_handle_unaligned" );
+        extern int (*g_igx_fex_query_unaligned_write_fn)( UINT64, const UINT64 *, UINT64 *, UINT64 * );
+        *(void **)&g_igx_fex_query_unaligned_write_fn =
+            igx_bridge_sym( "igamecx_fex_query_unaligned_write" );
+        *(void **)&g_igx_fex_smc_unaligned_write_fn =
+            igx_bridge_sym( "igamecx_fex_smc_prepare_unaligned_write" );
+        *(void **)&g_igx_fex_smc_leave_unit_fn = igx_bridge_sym( "igamecx_fex_smc_leave_unit" );
+        if (!g_igx_fex_smc_unaligned_write_fn)
+        {
+            ERR( "iGameCX: bridge lacks required unaligned SMC preflight\n" );
+            _exit(1);
+        }
+        {
+            void (*set_policy)( int (*)( UINT64, UINT64, UINT64 *, UINT32 * ) ) =
+                igx_bridge_sym( "igamecx_fex_set_unaligned_write_policy" );
+            if (set_policy && igamecx_guest_window_base) set_policy( igamecx_unaligned_write_policy32 );
+        }
+        {
+            extern uint64_t (*g_igx_fex_hle_probe_fault_fn)(uint64_t);
+            void (*probe_hook)(int) = igx_bridge_sym( "igamecx_fex_hle_probe_hook" );
+            *(void **)&g_igx_fex_hle_probe_fault_fn = igx_bridge_sym( "igamecx_fex_hle_probe_fault" );
+            if (probe_hook && g_igx_fex_hle_probe_fault_fn) probe_hook( 1 );
+        }
+        {
+            const char *backend = getenv( "IGAMECX_CPU_BACKEND" );
+            if (!g_igx_fex_handle_unaligned_fn && !(backend && !strcmp( backend, "box64" )))
+                ERR( "iGameCX: bridge lacks igamecx_fex_handle_unaligned — IGAMECX_FEX_TSO=1 "
+                     "will turn every unaligned ordered store into a guest AV\n" );
+        }
+    }
+
+    TRACE( "iGameCX: reserved 32-bit guest window %p-%p (published IGAMECX_GUEST_BASE=%s)\n",
+           aligned, aligned + 0x100000000ull, buf );
+}
+
+ULONG igamecx_host_to_guest32( const void *ptr, const char *site )
+{
+    ULONG64 off;
+
+    if (!ptr) return 0;
+    if (igamecx_guest_window_base)
+    {
+        off = (ULONG64)(ULONG_PTR)ptr - (ULONG64)(ULONG_PTR)igamecx_guest_window_base;
+        if (off >= 0x100000000ull)
+            ERR( "iGameCX P6-155: guest pointer ESCAPE at %s: host %p is outside the "
+                 "32-bit guest window %p-%p\n", site, ptr, igamecx_guest_window_base,
+                 (char *)igamecx_guest_window_base + 0x100000000ull );
+    }
+    return PtrToUlong( ptr );
+}
+
+static inline void *igamecx_guest_to_host32( ULONG addr )
+{
+    if (!addr) return NULL;
+    if (!igamecx_guest_window_base) return ULongToPtr( addr );
+    return (char *)igamecx_guest_window_base + addr;
+}
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+C_ASSERT( sizeof(vm_address_t) >= sizeof(void *) );
+
+static BOOL igx_role_copy_self( const void *src, void *dst, SIZE_T size )
+{
+    vm_size_t copied = 0;
+
+    return src && dst && size &&
+           vm_read_overwrite( mach_task_self(), (vm_address_t)(ULONG_PTR)src,
+                              size, (vm_address_t)(ULONG_PTR)dst,
+                              &copied ) == KERN_SUCCESS && copied == size;
+}
+#endif
+
+BOOL igx_role_current_stdin_handle( HANDLE *handle )
+{
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    RTL_USER_PROCESS_PARAMETERS *params = NULL;
+
+    if (!handle) return FALSE;
+    if (is_wow64())
+    {
+        ULONG params32_addr, stdin32, field32;
+        uint64_t field;
+
+        if (!wow_peb || !igx_role_copy_self( (char *)wow_peb + offsetof(PEB32, ProcessParameters),
+                                             &params32_addr, sizeof(params32_addr) ) || !params32_addr)
+            return FALSE;
+        field = (uint64_t)params32_addr + offsetof(RTL_USER_PROCESS_PARAMETERS32, hStdInput);
+        if (field > UINT32_MAX || field + sizeof(stdin32) > UINT64_C(0x100000000)) return FALSE;
+        field32 = (ULONG)field;
+        if (!igx_role_copy_self( igamecx_guest_to_host32( field32 ), &stdin32, sizeof(stdin32) ))
+            return FALSE;
+        *handle = LongToHandle( stdin32 );
+        return TRUE;
+    }
+    if (!peb || !igx_role_copy_self( (char *)peb + offsetof(PEB, ProcessParameters),
+                                     &params, sizeof(params) ) || !params ||
+        (ULONG_PTR)params > ~(ULONG_PTR)0 - offsetof(RTL_USER_PROCESS_PARAMETERS, hStdInput) -
+                            sizeof(*handle) ||
+        !igx_role_copy_self( (char *)params + offsetof(RTL_USER_PROCESS_PARAMETERS, hStdInput),
+                             handle, sizeof(*handle) )) return FALSE;
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+static inline BOOL igamecx_area_is_guest_window( const void *base )
+{
+    return igamecx_guest_window_base && base == igamecx_guest_window_base;
+}
+
+static void igamecx_invalidate_managed_code_range( UINT_PTR managed_base, UINT_PTR size )
+{
+    UINT_PTR window_base, offset;
+
+    if (!size || managed_base > ~(UINT_PTR)0 - size) return;
+    if (!igamecx_guest_window_base)
+    {
+        igamecx_invalidate_code_range_if_ready( managed_base, size );
+        return;
+    }
+    window_base = (UINT_PTR)igamecx_guest_window_base;
+    if (managed_base < window_base) return;
+    offset = managed_base - window_base;
+    if (offset >= igamecx_guest_window_size || size > igamecx_guest_window_size - offset) return;
+    igamecx_invalidate_code_range_if_ready( offset, size );
+}
+
+static void igamecx_retire_managed_image_range( UINT_PTR managed_base, UINT_PTR size )
+{
+    UINT_PTR window_base, offset;
+
+    if (!size || managed_base > ~(UINT_PTR)0 - size) return;
+    if (!igamecx_guest_window_base)
+    {
+        igamecx_retire_executable_image_if_ready( managed_base, size );
+        return;
+    }
+    window_base = (UINT_PTR)igamecx_guest_window_base;
+    if (managed_base < window_base) return;
+    offset = managed_base - window_base;
+    if (offset >= igamecx_guest_window_size || size > igamecx_guest_window_size - offset) return;
+    igamecx_retire_executable_image_if_ready( offset, size );
+}
+
+static inline BOOL igamecx_guest_window_usable( const void *area_base, const void *limit_low, const void *limit_high )
+{
+    const char *wb, *we;
+    if (!igamecx_area_is_guest_window( area_base )) return TRUE;
+    wb = igamecx_guest_window_base;
+    we = wb + igamecx_guest_window_size;
+    return (const char *)limit_low >= wb && (const char *)limit_high <= we;
+}
+
+static inline BOOL igamecx_guest_window_clip( void **start, void **end,
+                                              const void *limit_low, const void *limit_high )
+{
+    char *wb = igamecx_guest_window_base, *we, *s = *start, *e = *end;
+
+    if (!wb) return TRUE;
+    we = wb + igamecx_guest_window_size;
+    if ((char *)limit_low >= wb && (char *)limit_high <= we)
+    {
+        if (s < wb) s = wb;
+        if (e > we) e = we;
+        *start = s;
+        *end = e;
+        return s < e;
+    }
+    if (e <= wb || s >= we) return TRUE;
+    if (s < wb) *end = wb;
+    else if (e > we) *start = we;
+    else return FALSE;
+    return TRUE;
+}
+
 
 /***********************************************************************
  *           get_wow_user_space_limit
@@ -792,7 +1566,7 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
     {
         if (builtin->unix_path && !builtin->unix_handle)
         {
-            builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+            builtin->unix_handle = igx_dlopen( builtin->unix_path, RTLD_NOW );
             if (!builtin->unix_handle)
                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
         }
@@ -847,6 +1621,10 @@ static BYTE get_page_vprot( const void *addr )
 #endif
 }
 
+int igamecx_softmmu_query_committed( UINT64 ea )
+{
+    return (get_page_vprot( (const void *)(UINT_PTR)ea ) & VPROT_COMMITTED) ? 1 : 0;
+}
 
 /***********************************************************************
  *           get_host_page_vprot
@@ -869,6 +1647,51 @@ static BYTE get_host_page_vprot( const void *addr )
 #endif
     for (i = 0; i < host_page_size / page_size; i++) vprot |= vprot_ptr[i];
     return vprot;
+}
+
+
+int igamecx_query_range_writable( UINT64 base, UINT64 size )
+{
+    UINT64 first, last, a;
+    int guard = 0;
+
+    if (!size || base > (UINT64)-1 - (size - 1)) return 0;
+    first = base & ~(UINT64)host_page_mask;
+    last  = (base + size - 1) & ~(UINT64)host_page_mask;
+    for (a = first; ; a += host_page_size)
+    {
+        BYTE v = get_host_page_vprot( (const void *)(UINT_PTR)a );
+        if (v & VPROT_GUARD) guard = 1;
+        else if (!(v & VPROT_COMMITTED) || (v & VPROT_WRITEWATCH) ||
+                 !(v & (VPROT_WRITE | VPROT_WRITECOPY))) return 0;
+        if (a == last) break;
+    }
+    return guard ? 2 : 1;
+}
+
+UINT32 igamecx_query_code_fetch_authority( UINT64 guest_ea )
+{
+    enum { QUERY_ERROR = 1, UNMAPPED = 2, NONEXEC = 3, EXECUTABLE = 4, GUARDED = 5 };
+    UINT_PTR managed;
+    BYTE vprot;
+
+    if (igamecx_guest_window_base)
+    {
+        UINT_PTR base = (UINT_PTR)igamecx_guest_window_base;
+        if (igamecx_guest_window_size != 0x100000000ull || guest_ea > UINT32_MAX) return QUERY_ERROR;
+        managed = base + (UINT32)guest_ea;
+        if (managed < base || managed - base >= igamecx_guest_window_size) return QUERY_ERROR;
+    }
+    else
+    {
+        managed = (UINT_PTR)guest_ea;
+        if ((UINT64)managed != guest_ea) return QUERY_ERROR;
+    }
+    vprot = get_page_vprot( (const void *)managed );
+    if (!(vprot & VPROT_COMMITTED)) return UNMAPPED;
+    if (vprot & VPROT_GUARD) return GUARDED;
+    if (!(vprot & VPROT_EXEC)) return NONEXEC;
+    return EXECUTABLE;
 }
 
 
@@ -941,6 +1764,103 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
     return size;
 }
 
+static int igx_vprot_diag(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_VPROT_DIAG" ); v = (e && *e == '1'); }
+    return v;
+}
+
+static int igx_vprot_ro_trap(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_VPROT_RO_TRAP" ); v = (e && *e == '1'); }
+    return v;
+}
+
+#ifdef _WIN64
+static inline int igx_l1_cell_implausible( const BYTE *cell )
+{
+    uintptr_t c = (uintptr_t)cell;
+    if (!c) return 0;
+    if (c >> 48) return 1;
+    if (c < (uintptr_t)0x100000000ull) return 1;
+    if (c & host_page_mask) return 1;
+    return 0;
+}
+
+static void igx_vprot_check_l1( const char *who, const void *addr, size_t l1 )
+{
+    BYTE *cell;
+    if (!igx_vprot_diag()) return;
+    if (l1 >= pages_vprot_size)
+    {
+        fprintf( stderr, "[iGameCX vprot-diag] %s: addr=%p L1=%zu OUT OF RANGE (size=%zu)\n",
+                 who, addr, l1, pages_vprot_size );
+        return;
+    }
+    cell = pages_vprot[l1];
+    if (igx_l1_cell_implausible( cell ))
+    {
+        size_t j;
+        fprintf( stderr, "[iGameCX vprot-diag] %s: addr=%p L1=%zu cell=%p IMPLAUSIBLE; neighbors:\n",
+                 who, addr, l1, cell );
+        for (j = (l1 >= 2 ? l1 - 2 : 0); j <= l1 + 2 && j < pages_vprot_size; j++)
+            fprintf( stderr, "[iGameCX vprot-diag]   L1[%zu] = %p\n", j, pages_vprot[j] );
+    }
+}
+
+static void igx_vprot_scan_all( const char *who, const void *base, size_t size )
+{
+    static size_t last_bad = 0;
+    size_t i, bad = 0;
+    if (!igx_vprot_diag()) return;
+    for (i = 0; i < pages_vprot_size; i++)
+        if (igx_l1_cell_implausible( pages_vprot[i] )) bad++;
+    if (bad != last_bad)
+    {
+        size_t printed = 0, j;
+        fprintf( stderr, "[iGameCX vprot-diag] %s: CORRUPT L1 cells %zu->%zu at view base=%p size=0x%zx (L1 %zu..%zu)\n",
+                 who, last_bad, bad, base, size,
+                 ((size_t)base >> page_shift) >> pages_vprot_shift,
+                 (((size_t)base + size) >> page_shift) >> pages_vprot_shift );
+        for (j = 0; j < pages_vprot_size && printed < 8; j++)
+            if (igx_l1_cell_implausible( pages_vprot[j] ))
+            {
+                fprintf( stderr, "[iGameCX vprot-diag]   bad L1[%zu] = %p (covers VA 0x%zx)\n",
+                         j, pages_vprot[j], j << (page_shift + pages_vprot_shift) );
+                printed++;
+            }
+        last_bad = bad;
+    }
+}
+
+static void *igx_l1_ro_base;
+static size_t igx_l1_ro_len;
+
+static void igx_vprot_l1_set_writable( int writable )
+{
+    if (!igx_l1_ro_base) return;
+    mprotect( igx_l1_ro_base, igx_l1_ro_len, writable ? (PROT_READ | PROT_WRITE) : PROT_READ );
+}
+
+static void igx_vprot_l1_arm_ro( void )
+{
+    if (!igx_vprot_ro_trap() || igx_l1_ro_base) return;
+    igx_l1_ro_len = ROUND_SIZE( 0, pages_vprot_size * sizeof(*pages_vprot), host_page_mask );
+    if (mprotect( pages_vprot, igx_l1_ro_len, PROT_READ ) != 0)
+    {
+        fprintf( stderr, "[iGameCX vprot-diag] L1 RO-arm FAILED: %s (base=%p len=0x%zx)\n",
+                 strerror(errno), pages_vprot, igx_l1_ro_len );
+        return;
+    }
+    igx_l1_ro_base = pages_vprot;
+    fprintf( stderr, "[iGameCX vprot-diag] L1 directory write-protected: base=%p len=0x%zx (RO-trap armed; "
+             "any non-alloc_pages_vprot store now faults at the corrupting PC)\n",
+             igx_l1_ro_base, igx_l1_ro_len );
+}
+#endif
+
 /***********************************************************************
  *           set_page_vprot
  *
@@ -955,9 +1875,11 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
     {
         size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+        igx_vprot_check_l1( "set_page_vprot", addr, idx >> pages_vprot_shift );
         memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
         idx += dir_size;
     }
+    igx_vprot_check_l1( "set_page_vprot", addr, idx >> pages_vprot_shift );
     memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
 #else
     memset( pages_vprot + idx, vprot, end - idx );
@@ -1065,6 +1987,10 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
  *
  * Allocate the page protection bytes for a given range.
  */
+extern void igamecx_vm_summary( const char *tag );
+extern void igamecx_vm_window_report( const char *tag, unsigned long long win_start, unsigned long long win_end,
+                                      unsigned long long want, unsigned long long align_mask );
+
 static BOOL alloc_pages_vprot( const void *addr, size_t size )
 {
 #ifdef _WIN64
@@ -1082,7 +2008,12 @@ static BOOL alloc_pages_vprot( const void *addr, size_t size )
             ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
             return FALSE;
         }
+        igx_vprot_l1_set_writable( 1 );
         pages_vprot[i] = ptr;
+        igx_vprot_l1_set_writable( 0 );
+        if (igx_vprot_diag())
+            fprintf( stderr, "[iGameCX vprot-diag] alloc_pages_vprot: L1[%zu] = %p (addr=%p size=0x%zx)\n",
+                     i, ptr, addr, size );
     }
 #endif
     return TRUE;
@@ -1524,12 +2455,28 @@ static void unmap_area( void *start, size_t size )
 
     assert( !((UINT_PTR)start & host_page_mask) );
     size = ROUND_SIZE( 0, size, host_page_mask );
+
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (igx_probe_live_stack_overlap_vc( "unmap_area", start, size ))
+    {
+        char b[128]; int n = snprintf( b, sizeof(b),
+            "[iGameCX STACK-GUARD] BLOCKED unmap_area over live stack start=%p size=0x%zx\n",
+            start, size );
+        (void)!write( 2, b, n );
+        return;
+    }
+#endif
     end = (char *)start + size;
 
     for (area = find_mem_area( start ); start < end; start = mem_area_base( ++area ))
     {
         size_t size = (char *)min( end, mem_area_end( area )) - (char *)start;
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        if (mem_area_state( area ) == AREA_FREE && igamecx_in_image_band( start, size ))
+            anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE );
+        else
+#endif
         if (mem_area_state( area ) == AREA_FREE) munmap( start, size );
         else anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE );
     }
@@ -1591,11 +2538,17 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    BOOL lent = igamecx_image_band_release && igamecx_in_image_band( view->base, view->size );
+#endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     reset_page_vprot( view->base, view->size );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
     unregister_view( view );
     free_view( view );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (lent && !find_view_range( igamecx_image_band_base, igamecx_image_band_size )) igamecx_image_band_release( igx_self_slot() );
+#endif
 }
 
 
@@ -1635,6 +2588,14 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
         delete_view( view );
     }
 
+#ifdef _WIN64
+    if (size >= 0x10000000 && igx_vprot_diag())
+        fprintf( stderr, "[iGameCX vprot-diag] create_view: base=%p size=0x%zx vprot=0x%x (L1 %zu..%zu)\n",
+                 base, size, vprot, ((size_t)base >> page_shift) >> pages_vprot_shift,
+                 (((size_t)base + size) >> page_shift) >> pages_vprot_shift );
+    igx_vprot_scan_all( "create_view", base, size );
+#endif
+
     if (!(view = alloc_view()))
     {
         FIXME( "out of memory for %p-%p\n", base, (char *)base + size );
@@ -1644,6 +2605,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->base    = base;
     view->size    = size;
     view->protect = vprot;
+    view->image_machine = 0;
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
 
     if (vprot & VPROT_COMMITTED)
@@ -1730,50 +2692,302 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  *
  * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
  */
-static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+static int igamecx_guest_mprotect( void *base, size_t size, int prot )
 {
-    if (write_exec_disallowed && (unix_prot & PROT_WRITE))
-        return mprotect( base, size, unix_prot & ~PROT_EXEC );
-
-    if (needs_force_exec( base ) && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
-    {
-        TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
-        /* exec + write may legitimately fail, in that case fall back to write only */
-        if (!(unix_prot & PROT_WRITE)) return -1;
-    }
-
-    return mprotect( base, size, unix_prot );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    extern int (*g_igx_fex_mprotect_fn)(void *, size_t, int);
+    if (g_igx_fex_mprotect_fn) return g_igx_fex_mprotect_fn( base, size, prot );
+#endif
+    return mprotect( base, size, prot );
 }
 
+static const struct file_view *igamecx_host_nx_view( const void *base, size_t size )
+{
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    const struct file_view *view;
+    if (!size || ((UINT_PTR)base & host_page_mask) || (size & host_page_mask)) return NULL;
+    view = find_view_range( base, size );
+    if (!view || (view->protect & VPROT_ARM64EC)) return NULL;
+    if ((UINT_PTR)base + size > (((UINT_PTR)view->base + view->size + host_page_mask) & ~host_page_mask)) return NULL;
+    if (view->protect & SEC_IMAGE)
+        return view->image_machine == IMAGE_FILE_MACHINE_I386 || view->image_machine == IMAGE_FILE_MACHINE_AMD64 ? view : NULL;
+#if !TARGET_OS_SIMULATOR
+    return view;
+#endif
+#endif
+    return NULL;
+}
+
+static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+{
+    int r;
+    BOOL host_nx = igamecx_host_nx_view( base, size ) != NULL;
+    if (host_nx) unix_prot &= ~PROT_EXEC;
+    if (write_exec_disallowed && (unix_prot & PROT_WRITE)) unix_prot &= ~PROT_EXEC;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if ((unix_prot & PROT_EXEC) && (unix_prot & PROT_WRITE))
+        unix_prot &= ~PROT_EXEC;
+#endif
+    if (!host_nx && force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+    {
+        TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+        if (!igamecx_guest_mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
+        /* exec + write may legitimately fail, in that case fall back to write only */
+#if defined(__APPLE__) && defined(IGAMECX_MACOS_NATIVE)
+#else
+        if (!(unix_prot & PROT_WRITE)) return -1;
+#endif
+    }
+
+    r = igamecx_guest_mprotect( base, size, unix_prot );
+#if defined(__APPLE__) && defined(IGAMECX_MACOS_NATIVE)
+    if (r && errno == EACCES && (unix_prot & PROT_EXEC))
+    {
+        r = igamecx_guest_mprotect( base, size, unix_prot & ~PROT_EXEC );
+        igamecx_p6_66_mprotect_trace( "mprotect_exec.drop_exec", base, size,
+                                      unix_prot & ~PROT_EXEC, r ? "FAIL" : "ok" );
+    }
+#endif
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    igamecx_p6_66_mprotect_trace( "mprotect_exec", base, size, unix_prot,
+                                  r ? "FAIL" : "ok" );
+#endif
+    return r;
+}
+
+
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static int g_p6_68_init = 0, g_p6_68_en = 0, g_p6_68_tr = 0;
+static void igamecx_p6_68_init( void )
+{
+    const char *e1 = getenv( "IGAMECX_P6_68_SKIP_UNCOMMITTED_PROT_NONE" );
+    const char *e2 = getenv( "IGAMECX_P6_68_SKIP_UNCOMMITTED_PROT_NONE_TRACE" );
+    g_p6_68_en = (e1 && *e1 && *e1 != '0') ? 1 : 0;
+    g_p6_68_tr = (e2 && *e2 && *e2 != '0') ? 1 : 0;
+    g_p6_68_init = 1;
+    if (g_p6_68_en)
+        fprintf( stderr, "[iGameCX P6-68] skip-uncommitted-PROT_NONE enabled (trace=%d)\n",
+                 g_p6_68_tr );
+}
+
+static int igamecx_p6_68_page_skippable( char *page, BYTE vprot )
+{
+    struct file_view *view;
+
+    if (vprot & VPROT_COMMITTED) return 0;
+    if (vprot & VPROT_GUARD)     return 0;
+    view = find_view( page, host_page_size );
+    if (!view) return 0;
+    if (view->protect & VPROT_SYSTEM) return 0;
+    if (!is_view_valloc( view )) return 0;
+    return 1;
+}
+
+static int igx_stack_canary_env(void);
+static void igamecx_txm_diag_region( const char *where, const void *page, int want_prot, int saved_errno );
+static int igamecx_txm_pe_is_installed( const char *addr );
+static int mprotect_exec_or_skip( char *base, size_t size, int unix_prot,
+                                  BYTE set, BYTE clear )
+{
+    char *p, *run_base;
+    size_t pages, i, run_pages;
+    int sub_skip;
+
+    if (!g_p6_68_init) igamecx_p6_68_init();
+    if (!g_p6_68_en)              return mprotect_exec( base, size, unix_prot );
+    if (unix_prot != PROT_NONE)   return mprotect_exec( base, size, unix_prot );
+    if (set != 0 || clear != 0)   return mprotect_exec( base, size, unix_prot );
+
+    pages = size / host_page_size;
+    if (!pages) return mprotect_exec( base, size, unix_prot );
+
+    p = base;
+    i = 0;
+    while (i < pages)
+    {
+        run_base = p + i * host_page_size;
+        sub_skip = igamecx_p6_68_page_skippable( run_base, get_host_page_vprot( run_base ) );
+        run_pages = 1;
+        while (i + run_pages < pages)
+        {
+            char *next_page = p + (i + run_pages) * host_page_size;
+            int next_skip = igamecx_p6_68_page_skippable( next_page,
+                                                          get_host_page_vprot( next_page ) );
+            if (next_skip != sub_skip) break;
+            run_pages++;
+        }
+        if (sub_skip)
+        {
+            if (g_p6_68_tr)
+            {
+                char *re = run_base + run_pages * host_page_size;
+                BYTE vp0 = get_host_page_vprot( run_base );
+                fprintf( stderr,
+                         "[iGameCX P6-68 SKIP] base=0x%lx end=0x%lx size=0x%lx vprot=0x%x"
+                         " view=valloc reason=uncommitted_reserve\n",
+                         (unsigned long)(uintptr_t)run_base,
+                         (unsigned long)(uintptr_t)re,
+                         (unsigned long)(run_pages * host_page_size),
+                         (unsigned)vp0 );
+            }
+        }
+        else
+        {
+            if (igx_stack_canary_env())
+            {
+                volatile uint64_t *sp_now;
+                uint64_t snap[64];
+                unsigned k;
+                __asm__ volatile("mov %0, sp" : "=r"(sp_now));
+                for (k = 0; k < 64; k++) snap[k] = sp_now[k];
+                if (mprotect_exec( run_base, run_pages * host_page_size, unix_prot ))
+                    return -1;
+                for (k = 0; k < 64; k++)
+                {
+                    if (sp_now[k] != snap[k])
+                    {
+                        char b[220];
+                        int nn = snprintf( b, sizeof(b),
+                            "[iGameCX DEEP-CANARY] CORRUPT sp=%p +0x%x before=0x%llx after=0x%llx "
+                            "(zero=%d) run_base=%p size=0x%lx tid=%p\n",
+                            (void *)sp_now, k * 8,
+                            (unsigned long long)snap[k], (unsigned long long)sp_now[k],
+                            (int)(sp_now[k] == 0), run_base,
+                            (unsigned long)(run_pages * host_page_size),
+                            (void *)(uintptr_t)pthread_self() );
+                        if (nn > 0) (void)!write( 2, b, nn );
+                    }
+                }
+            }
+            else if (mprotect_exec( run_base, run_pages * host_page_size, unix_prot ))
+                return -1;
+        }
+        i += run_pages;
+    }
+    return 0;
+}
+#endif
+
+
+static int igx_stack_canary_env(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_STACK_CANARY" ); v = (e && *e == '1'); }
+    return v;
+}
+static void igx_stack_canary_report( const char *site, void *ra0, void *ra1, void *fp,
+                                     const void *base, size_t size, unsigned int extra )
+{
+    char b[200];
+    uint64_t *w;
+    int i, n;
+    n = snprintf( b, sizeof(b),
+        "[iGameCX STACK-CANARY] CORRUPT %s ra_entry=%p ra_exit=%p fp=%p target=[%p..%p) extra=0x%x\n",
+        site, ra0, ra1, fp, base, (const char *)base + size, extra );
+    if (n > 0) (void)!write( 2, b, n );
+    w = (uint64_t *)((uintptr_t)fp & ~7ULL);
+    for (i = -8; i < 16; i++)
+    {
+        n = snprintf( b, sizeof(b), "[iGameCX STACK-CANARY]   fp%+d=0x%llx\n",
+                      i * 8, (unsigned long long)w[i] );
+        if (n > 0) (void)!write( 2, b, n );
+    }
+}
 
 /***********************************************************************
  *           mprotect_range
  *
  * Call mprotect on a page range, applying the protections from the per-page byte.
  */
-static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+#define IGX_CANARY_RET( site, val, b, s, x ) \
+    do { \
+        if (igx_ra0_ && igx_ra0_ != __builtin_return_address(0)) \
+            igx_stack_canary_report( (site), igx_ra0_, __builtin_return_address(0), \
+                                     __builtin_frame_address(0), (b), (s), (x) ); \
+        return (val); \
+    } while (0)
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static void (*igx_victim_enter_fn)(unsigned long long);
+static void (*igx_victim_exit_fn)(unsigned long long);
+static int  igx_victim_resolved;
+static void igx_victim_resolve(void)
+{
+    if (igx_victim_resolved) return;
+    igx_victim_resolved = 1;
+    igx_victim_enter_fn = dlsym( RTLD_DEFAULT, "igamecx_hwwatch_victim_enter" );
+    igx_victim_exit_fn  = dlsym( RTLD_DEFAULT, "igamecx_hwwatch_victim_exit" );
+}
+static void igx_victim_cleanup( void **fp )
+{
+    if (igx_victim_exit_fn) igx_victim_exit_fn( (unsigned long long)(uintptr_t)*fp );
+}
+#define IGX_VICTIM_TRACK() \
+    void *igx_vfp_ __attribute__((cleanup(igx_victim_cleanup))) = __builtin_frame_address(0); \
+    do { igx_victim_resolve(); \
+         if (igx_victim_enter_fn) igx_victim_enter_fn( (unsigned long long)(uintptr_t)igx_vfp_ ); \
+    } while (0)
+#else
+#define IGX_VICTIM_TRACK() do { } while (0)
+#endif
+
+static int mprotect_range_body( void *base, size_t size, BYTE set, BYTE clear )
 {
     size_t i, count;
     char *addr = ROUND_ADDR( base, host_page_mask );
     int prot, next;
     BYTE vprot;
+    const struct file_view *nx_view, *next_nx_view;
+    void *igx_ra0_ = igx_stack_canary_env() ? __builtin_return_address(0) : NULL;
 
     size = ROUND_SIZE( base, size, host_page_mask );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (igamecx_p6_66_mprotect_trace_enabled())
+    {
+        char e[64];
+        snprintf( e, sizeof(e), "set=0x%x clear=0x%x", (unsigned)set, (unsigned)clear );
+        igamecx_p6_66_mprotect_trace( "mprotect_range", addr, size, -1, e );
+    }
+#define IGX_FLUSH(a, s, pr) mprotect_exec_or_skip( (a), (s), (pr), set, clear )
+#else
+#define IGX_FLUSH(a, s, pr) mprotect_exec( (a), (s), (pr) )
+#endif
 
     vprot = get_host_page_vprot( addr );
     prot = get_unix_prot( (vprot & ~clear) | set );
+    nx_view = igamecx_host_nx_view( addr, host_page_size );
     for (count = i = 1; i < size / host_page_size; i++, count++)
     {
         vprot = get_host_page_vprot( addr + count * host_page_size );
         next = get_unix_prot( (vprot & ~clear) | set );
-        if (next == prot) continue;
-        if (mprotect_exec( addr, count * host_page_size, prot )) return -1;
+        next_nx_view = igamecx_host_nx_view( addr + count * host_page_size, host_page_size );
+        if (next == prot && next_nx_view == nx_view) continue;
+        if (IGX_FLUSH( addr, count * host_page_size, prot ))
+            IGX_CANARY_RET( "mprotect_range_body", -1, base, size, ((unsigned int)set << 8) | clear );
         addr += count * host_page_size;
         prot = next;
+        nx_view = next_nx_view;
         count = 0;
     }
-    return mprotect_exec( addr, count * host_page_size, prot );
+    {
+        int igx_r_ = IGX_FLUSH( addr, count * host_page_size, prot );
+        IGX_CANARY_RET( "mprotect_range_body", igx_r_, base, size, ((unsigned int)set << 8) | clear );
+    }
+#undef IGX_FLUSH
+}
+
+static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+{
+    int ret;
+    void *ra0, *ra1;
+    if (!igx_stack_canary_env()) return mprotect_range_body( base, size, set, clear );
+    ra0 = __builtin_return_address(0);
+    ret = mprotect_range_body( base, size, set, clear );
+    ra1 = __builtin_return_address(0);
+    if (ra0 != ra1)
+        igx_stack_canary_report( "mprotect_range", ra0, ra1, __builtin_frame_address(0),
+                                 base, size, ((unsigned int)set << 8) | clear );
+    return ret;
 }
 
 
@@ -1782,8 +2996,47 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
  *
  * Change the protection of a range of pages.
  */
-static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static int igx_probe_stack_overlap( const char *site, const void *base, size_t size )
 {
+    if (!getenv( "IGAMECX_STACK_PROBE" )) return 0;
+    void *top = pthread_get_stackaddr_np( pthread_self() );
+    size_t ssz = pthread_get_stacksize_np( pthread_self() );
+    if (!top || !ssz) return 0;
+    const char *slo = (const char *)top - ssz, *shi = (const char *)top;
+    const char *tlo = (const char *)base, *thi = (const char *)base + size;
+    if (tlo < shi && thi > slo)
+    {
+        char onstack; void *cursp = &onstack;
+        char buf[256];
+        int n = snprintf( buf, sizeof(buf),
+                          "[iGameCX STACK-OVERLAP] %s target=[%p..%p) OVERLAPS live pthread stack=[%p..%p) sp=%p tid=%p\n",
+                          site, base, (const void *)thi, (const void *)slo, (const void *)shi, cursp,
+                          (void *)pthread_self() );
+        (void)!write( 2, buf, n );
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+static BOOL set_vprot_body( struct file_view *view, void *base, size_t size, BYTE vprot )
+{
+    void *igx_ra0_ = igx_stack_canary_env() ? __builtin_return_address(0) : NULL;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (getenv( "IGAMECX_STACK_PROBE" ))
+        igx_probe_stack_overlap( "set_vprot", base, size );
+#endif
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (igamecx_p6_66_mprotect_trace_enabled())
+    {
+        char e[96];
+        snprintf( e, sizeof(e), "vprot=0x%x view_prot=0x%x committed=%d",
+                  (unsigned)vprot, (unsigned)view->protect,
+                  (vprot & VPROT_COMMITTED) ? 1 : 0 );
+        igamecx_p6_66_mprotect_trace( "set_vprot.enter", base, size, -1, e );
+    }
+#endif
     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
     {
         set_page_vprot_default( base, size, vprot | VPROT_WRITEWATCH );
@@ -1796,7 +3049,73 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
         set_page_vprot( base, size, vprot );
     }
-    return !mprotect_range( base, size, 0, 0 );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    {
+        char *p = ROUND_ADDR( base, host_page_mask );
+        SIZE_T s = ROUND_SIZE( base, size, host_page_mask );
+        SIZE_T i;
+        for (i = 0; i < s / host_page_size; i++)
+        {
+            char *page = p + i * host_page_size;
+            BYTE host_vprot;
+            int prot;
+            if (igamecx_txm_pe_is_installed( page )) continue;
+            host_vprot = get_host_page_vprot( page );
+            prot = get_unix_prot( host_vprot );
+            if (igamecx_host_nx_view( page, host_page_size )) prot &= ~PROT_EXEC;
+            if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+            {
+                if (vprot & (VPROT_WRITE | VPROT_WRITECOPY))
+                    prot &= ~PROT_EXEC;
+                else if (vprot & VPROT_EXEC)
+                    prot &= ~PROT_WRITE;
+                else
+                    prot &= ~PROT_EXEC;
+            }
+            {
+                int r = igamecx_guest_mprotect( page, host_page_size, prot );
+                {
+                    char e[64];
+                    snprintf( e, sizeof(e), "host_vprot=0x%x %s",
+                              (unsigned)host_vprot, r ? "FAIL" : "ok" );
+                    igamecx_p6_66_mprotect_trace( "set_vprot.ios_page", page,
+                                                  host_page_size, prot, e );
+                }
+                if (r)
+                {
+                    int saved_errno = errno;
+                    if (prot & PROT_EXEC)
+                    {
+                        static unsigned long igx_svf;
+                        if (++igx_svf <= 16)
+                            igamecx_txm_diag_region( "set_vprot-exec-fail", page, prot, saved_errno );
+                    }
+                    IGX_CANARY_RET( "set_vprot_body", FALSE, base, size, vprot );
+                }
+            }
+        }
+        IGX_CANARY_RET( "set_vprot_body", TRUE, base, size, vprot );
+    }
+#else
+    {
+        BOOL igx_r_ = !mprotect_range( base, size, 0, 0 );
+        IGX_CANARY_RET( "set_vprot_body", igx_r_, base, size, vprot );
+    }
+#endif
+}
+
+static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+{
+    BOOL ret;
+    void *ra0, *ra1;
+    if (!igx_stack_canary_env()) return set_vprot_body( view, base, size, vprot );
+    ra0 = __builtin_return_address(0);
+    ret = set_vprot_body( view, base, size, vprot );
+    ra1 = __builtin_return_address(0);
+    if (ra0 != ra1)
+        igx_stack_canary_report( "set_vprot", ra0, ra1, __builtin_frame_address(0),
+                                 base, size, vprot );
+    return ret;
 }
 
 
@@ -1822,7 +3141,14 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
     }
 
     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+    {
+#if defined(__APPLE__) && defined(IGAMECX_MACOS_NATIVE)
+        ERR( "igamecx-setprot: ACCESS_DENIED base=%p size=%zx view{base=%p size=%zx protect=%x} req_vprot=%x errno=%d(%s)\n",
+             base, size, view->base, view->size, view->protect, vprot, errno, strerror(errno) );
+#endif
+        return STATUS_ACCESS_DENIED;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1888,11 +3214,7 @@ static void *map_anon_area( size_t size, int unix_prot, size_t align_mask )
     size_t total_size = size + align_mask + 1;
     void *ptr = anon_mmap_alloc( total_size, unix_prot );
 
-    if (ptr == MAP_FAILED)
-    {
-        ERR( "anon mmap error %s, size %p, unix_prot %#x\n", strerror(errno), (void *)size, unix_prot );
-        return ptr;
-    }
+    if (ptr == MAP_FAILED) return ptr;
     if ((ULONG_PTR)ptr & align_mask)
     {
         size_t extra = align_mask + 1 - ((ULONG_PTR)ptr & align_mask);
@@ -1902,6 +3224,112 @@ static void *map_anon_area( size_t size, int unix_prot, size_t align_mask )
     }
     if (total_size > size) munmap( (char *)ptr + size, total_size - size );
     return ptr;
+}
+
+static int igamecx_probe_region( char *addr, char **rbase, char **rend )
+{
+#ifdef __APPLE__
+    vm_address_t a = (vm_address_t)(uintptr_t)addr;
+    vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64( mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                     (vm_region_info_t)&bi, &cnt, &obj );
+    if (kr == KERN_INVALID_ADDRESS) return 0;
+    if (kr != KERN_SUCCESS || !sz || a + sz < a) return -1;
+    *rbase = (char *)(uintptr_t)a;
+    *rend = (char *)(uintptr_t)(a + sz);
+    return 1;
+#else
+    return -1;
+#endif
+}
+
+static void *igamecx_probe_alloc( void *start, void *end, size_t size, int unix_prot,
+                                  size_t align_mask, int top_down )
+{
+    static char *cursor;
+    const size_t step = align_mask + 1;
+    char *lo = ROUND_ADDR( (char *)start + align_mask, align_mask );
+    char *hi = ROUND_ADDR( end, align_mask ), *cand;
+    int pass;
+
+    if (hi <= lo || (size_t)(hi - lo) < size) return MAP_FAILED;
+    for (pass = 0; pass < 2; pass++)
+    {
+        if (top_down)
+        {
+            char *from = (pass || !cursor || cursor > hi || cursor < lo + size) ? hi : cursor;
+            for (cand = from - size; cand >= lo && (char *)cand + size <= hi; )
+            {
+                size_t dec = step;
+                char *rbase, *rend;
+                void *p = mmap( cand, size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+                if (p == cand) { cursor = cand; return p; }
+                if (p != MAP_FAILED) munmap( p, size );
+                if (igamecx_probe_region( cand, &rbase, &rend ) > 0 && rbase < cand + size)
+                {
+                    size_t need = (size_t)(cand + size - rbase);
+                    dec = (need + step - 1) / step * step;
+                }
+                if ((size_t)(cand - lo) < dec) break;
+                cand -= dec;
+            }
+        }
+        else
+        {
+            char *from = (pass || !cursor || cursor < lo || cursor > hi) ? lo : cursor;
+            char *free_below = NULL;
+            int none_above = 0;
+            for (cand = from; cand + size <= hi; )
+            {
+                size_t inc = step;
+                char *rbase, *rend;
+                int rc;
+                void *p = mmap( cand, size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+                if (p == cand) { cursor = cand + size; return p; }
+                if (p != MAP_FAILED) munmap( p, size );
+                if (none_above || (free_below && cand + size <= free_below)) rc = -1;
+                else
+                {
+                    rc = igamecx_probe_region( cand, &rbase, &rend );
+                    if (!rc) none_above = 1;
+                    else if (rc > 0 && rbase >= cand + size) free_below = rbase;
+                }
+                if (rc > 0 && rbase < cand + size)
+                {
+                    size_t need = (size_t)(rend - cand);
+                    inc = (need + step - 1) / step * step;
+                    if ((size_t)(hi - cand) < inc) break;
+                }
+                cand += inc;
+            }
+        }
+        if (!cursor) break;
+    }
+    return MAP_FAILED;
+}
+
+static void igamecx_report_anon_failure( size_t view_size, int unix_prot, void *start, void *end,
+                                         size_t align_mask, int top_down )
+{
+    static unsigned igx_fail_n;
+    unsigned n = ++igx_fail_n;
+
+    if (n <= 8 || (n % 100000) == 0)
+    {
+        ERR( "anon mmap error %s, size %p, unix_prot %#x  [#%u]"
+             " window=[%p,%p) align_mask=%p top_down=%d\n",
+             strerror(errno), (void *)view_size, unix_prot, n,
+             start, end, (void *)align_mask, top_down );
+        if (n == 1 || (n % 100000) == 0)
+            igamecx_vm_window_report( "map_view-ENOMEM",
+                                      (unsigned long long)(uintptr_t)start,
+                                      (unsigned long long)(uintptr_t)end,
+                                      (unsigned long long)view_size,
+                                      (unsigned long long)align_mask );
+    }
 }
 
 
@@ -1927,6 +3355,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
         {
             if (mem_area_state( area ) != AREA_RESERVED) continue;
             start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
+            if (!igamecx_guest_window_clip( &start, &end, limit_low, limit_high )) continue;
             if (start >= end || (char *)end - (char *)start < size) continue;
             ptr = ROUND_ADDR( (char *)end - size, align_mask );
             break;
@@ -1940,6 +3369,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
             if (mem_area_state( area ) != AREA_RESERVED) continue;
             start = ROUND_ADDR( (char *)start + align_mask, align_mask );
             end = min( limit_high, mem_area_end( area ));
+            if (!igamecx_guest_window_clip( &start, &end, limit_low, limit_high )) continue;
             if (start >= end || (char *)end - (char *)start < size) continue;
             ptr = start;
             break;
@@ -2035,13 +3465,79 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
  * Map a memory area at a fixed address.
  * virtual_mutex must be held by caller.
  */
+static int igamecx_fixed_map_trace(void)
+{
+    static int t = -1;
+    if (t < 0) t = getenv( "IGAMECX_FIXED_MAP_TRACE" ) ? 1 : 0;
+    return t;
+}
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+static void igamecx_dump_host_range( const char *why, void *base, size_t size )
+{
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)base;
+    const mach_vm_address_t end = addr + size;
+    int printed = 0;
+
+    fprintf( stderr, "[iGameCX P6-198 FIXEDMAP] host range census for %s %p-%p:\n",
+             why, base, (char *)base + size );
+    while (addr < end && printed < 24)
+    {
+        mach_vm_size_t vmsize = 0;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        natural_t depth = 0;
+        kern_return_t kr = mach_vm_region_recurse( mach_task_self(), &addr, &vmsize, &depth,
+                                                   (vm_region_recurse_info_t)&info, &count );
+        if (kr != KERN_SUCCESS) break;
+        if (addr >= end) break;
+        fprintf( stderr, "    %016llx-%016llx prot=%c%c%c max=%c%c%c tag=%u share=%u\n",
+                 (unsigned long long)addr, (unsigned long long)(addr + vmsize),
+                 (info.protection & VM_PROT_READ) ? 'r' : '-',
+                 (info.protection & VM_PROT_WRITE) ? 'w' : '-',
+                 (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                 (info.max_protection & VM_PROT_READ) ? 'r' : '-',
+                 (info.max_protection & VM_PROT_WRITE) ? 'w' : '-',
+                 (info.max_protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                 (unsigned)info.user_tag, (unsigned)info.share_mode );
+        ++printed;
+        addr += vmsize;
+    }
+    if (!printed)
+        fprintf( stderr, "    (no host region inside the interval -- the refusal did not come "
+                 "from an existing host mapping)\n" );
+}
+#else
+static void igamecx_dump_host_range( const char *why, void *base, size_t size )
+{
+    (void)why; (void)base; (void)size;
+}
+#endif
+
 static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
 {
     unsigned int area, start_area;
     NTSTATUS status;
     char *start, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
 
-    if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
+    if ((UINT_PTR)base & host_page_mask)
+    {
+        if (igamecx_fixed_map_trace())
+            fprintf( stderr, "[iGameCX P6-198 FIXEDMAP] REFUSED base=%p size=%zx reason=UNALIGNED "
+                     "(host_page_mask=%zx)\n", base, size, (size_t)host_page_mask );
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+    if (igamecx_in_image_band( base, size ) && !find_view_range( base, size ))
+    {
+        if (igamecx_image_band_claim &&
+            (!igamecx_image_band_wanted || !igamecx_image_band_claim( igx_self_slot() ))) return STATUS_CONFLICTING_ADDRESSES;
+        start = base;
+        if (anon_mmap_fixed( start, end - start, unix_prot, 0 ) == MAP_FAILED) goto failed;
+        if (igamecx_fixed_map_trace())
+            fprintf( stderr, "[iGameCX P6-198 FIXEDMAP] granted %p+%zx from the host-held "
+                     "image band\n", base, size );
+        return STATUS_SUCCESS;
+    }
 
     start_area = find_mem_area( base );
     for (start = base, area = start_area; start < end; start = mem_area_base( ++area ))
@@ -2067,6 +3563,13 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     return STATUS_SUCCESS;
 
 failed:
+    if (igamecx_fixed_map_trace())
+    {
+        fprintf( stderr, "[iGameCX P6-198 FIXEDMAP] REFUSED base=%p size=%zx reason=MMAP "
+                 "failing_chunk=%p-%p errno=%d (%s) -- no Wine view is in the way, so the HOST "
+                 "address space owns it\n", base, size, start, end, errno, strerror(errno) );
+        igamecx_dump_host_range( "MMAP-refusal", base, size );
+    }
     if (errno == ENOMEM)
     {
         ERR( "out of memory for %p-%p\n", base, (char *)base + size );
@@ -2101,6 +3604,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     if (!align_mask) align_mask = granularity_mask;
     assert( align_mask >= granularity_mask );
 
+    if (igamecx_guest_window_base && limit_high && limit_high <= 0xffffffffull)
+    {
+        if (base && (ULONG_PTR)base < 0x100000000ull)
+            base = (char *)igamecx_guest_window_base + (ULONG_PTR)base;
+        if (limit_low < IGX_GUEST_LOW_RESERVED) limit_low = IGX_GUEST_LOW_RESERVED;
+        limit_low  = (ULONG_PTR)igamecx_guest_window_base + limit_low;
+        limit_high = (ULONG_PTR)igamecx_guest_window_base + limit_high;
+    }
+
     if (alloc_type & MEM_REPLACE_PLACEHOLDER)
     {
         struct file_view *view;
@@ -2117,6 +3629,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             set_vprot( view, base, size, vprot );
         }
         view->protect = vprot | VPROT_PLACEHOLDER;
+        view->image_machine = 0;
         if (vprot & VPROT_WRITEWATCH)
         {
             kernel_writewatch_register_range( view, base, size );
@@ -2151,13 +3664,28 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+        if (igamecx_guest_window_base && limit_low && limit_high && (void *)limit_low < start &&
+            igamecx_guest_window_usable( igamecx_guest_window_base, (void *)limit_low, (void *)limit_high ))
+            start = (void *)limit_low;
         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
 
         if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
         }
-        else if (start > address_space_start || end < host_addr_space_limit || top_down)
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        else if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        {
+            TRACE( "got mem in reserved area (direct) %p-%p\n", ptr, (char *)ptr + size );
+        }
+#endif
+        else if (
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+                 FALSE
+#else
+                 start > address_space_start || end < host_addr_space_limit || top_down
+#endif
+                 )
         {
             if (!(ptr = alloc_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
                 return STATUS_NO_MEMORY;
@@ -2166,8 +3694,39 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         else
         {
             if ((ptr = map_anon_area( host_size, unix_prot, align_mask )) == MAP_FAILED)
-                return (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+            {
+                status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+                igamecx_report_anon_failure( host_size, unix_prot, start, end, align_mask, top_down );
+                return status;
+            }
+            if (igamecx_slot_band && !igamecx_guest_window_base &&
+                !(limit_high && limit_high <= (ULONG_PTR)address_space_start) &&
+                ((char *)ptr < (char *)address_space_start || is_beyond_limit( ptr, host_size, user_space_limit )))
+            {
+                munmap( ptr, host_size );
+                errno = ENOMEM;
+                igamecx_report_anon_failure( host_size, unix_prot, start, end, align_mask, top_down );
+                return STATUS_NO_MEMORY;
+            }
+            if (is_beyond_limit( ptr, host_size, user_space_limit ))
+            {
+                munmap( ptr, host_size );
+                if ((ptr = igamecx_probe_alloc( start, end, host_size, unix_prot, align_mask, top_down )) == MAP_FAILED)
+                {
+                    errno = ENOMEM;
+                    igamecx_report_anon_failure( host_size, unix_prot, start, end, align_mask, top_down );
+                    return STATUS_NO_MEMORY;
+                }
+            }
             TRACE( "got mem with anon mmap %p-%p\n", ptr, (char *)ptr + size );
+            if (igamecx_guest_window_base && (limit_low || limit_high) &&
+                igamecx_guest_window_usable( igamecx_guest_window_base, (void *)limit_low, (void *)limit_high ) &&
+                (ptr < start || is_beyond_limit( ptr, host_size, end )))
+            {
+                munmap( ptr, host_size );
+                WARN( "no memory satisfying guest-window limits %p-%p\n", start, end );
+                return STATUS_NO_MEMORY;
+            }
         }
     }
     status = create_view( view_ret, ptr, size, vprot );
@@ -2218,6 +3777,10 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
        and if alignment is correct */
     if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
     {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        if (!(flags & MAP_SHARED))
+            goto fallback;
+#endif
         if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
             return STATUS_SUCCESS;
 
@@ -2244,6 +3807,9 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
         }
     }
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+fallback:
+#endif
     if (vprot & VPROT_WRITE)
     {
         ERR( "unaligned shared mapping %p-%p not supported\n", map_addr, map_addr + map_size );
@@ -2341,6 +3907,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->base    = base + size;
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
+        new_view->image_machine = view->image_machine;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -2398,6 +3965,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
     }
 
     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+    view->image_machine = 0;
     reset_page_vprot( view->base, view->size );
     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
     return STATUS_SUCCESS;
@@ -2641,9 +4209,10 @@ static BOOL is_write_exec_disallowed( void *addr )
  */
 BOOL is_emulated_code( ULONG_PTR ptr )
 {
-    const UINT64 *map = arm64ec_view->base;
+    const UINT64 *map;
     ULONG_PTR page = ptr / page_size;
     if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    map = arm64ec_view->base;
     return !((map[page / 64] >> (page & 63)) & 1);
 }
 
@@ -2877,6 +4446,258 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static int g_igx_txm_pe_installed_n = 0;
+static struct { char *base; size_t size; } g_igx_txm_pe_installed[64];
+
+static int igamecx_txm_pe_dualview_enabled( void )
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_TXM_PE_DUALVIEW" ); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+
+static int igamecx_txm_pe_is_installed( const char *addr )
+{
+    int i;
+    for (i = 0; i < g_igx_txm_pe_installed_n; i++)
+        if (addr >= g_igx_txm_pe_installed[i].base &&
+            addr < g_igx_txm_pe_installed[i].base + g_igx_txm_pe_installed[i].size)
+            return 1;
+    return 0;
+}
+
+static int igamecx_txm_pe_verify_exec( const char *va )
+{
+    vm_address_t a = (vm_address_t)(uintptr_t)va;
+    vm_size_t s = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t o = MACH_PORT_NULL;
+    if (vm_region_64( mach_task_self(), &a, &s, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &c, &o ) != KERN_SUCCESS)
+        return 0;
+    return (bi.protection & VM_PROT_EXECUTE) != 0;
+}
+
+static int igamecx_signed_text_enabled( void )
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_SIGNED_PE_TEXT" ); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+
+static int igamecx_macho_section( const void *mh_base, const char *seg, const char *sect,
+                                  const void **addr, uint64_t *fileoff, uint64_t *secsize )
+{
+    const struct mach_header_64 *mh = mh_base;
+    const struct load_command *lc;
+    uint64_t slide = 0;
+    unsigned int i, j;
+
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+    lc = (const struct load_command *)(mh + 1);
+    for (i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
+    {
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        if (!sc->fileoff && sc->filesize) slide = (uint64_t)(uintptr_t)mh - sc->vmaddr;
+    }
+    lc = (const struct load_command *)(mh + 1);
+    for (i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
+    {
+        const struct segment_command_64 *sc = (const struct segment_command_64 *)lc;
+        const struct section_64 *s;
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        if (strncmp( sc->segname, seg, 16 )) continue;
+        s = (const struct section_64 *)(sc + 1);
+        for (j = 0; j < sc->nsects; j++, s++)
+        {
+            if (strncmp( s->sectname, sect, 16 )) continue;
+            *addr    = (const void *)(uintptr_t)(s->addr + slide);
+            *fileoff = s->offset;
+            *secsize = s->size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int igamecx_signed_text_install( int fd, char *va, size_t size, const UNICODE_STRING *nt_name )
+{
+    char pepath[1024], blobpath[1040];
+    const void *blob = NULL;
+    uint64_t blob_off = 0, blob_size = 0;
+    void *handle, *marker;
+    Dl_info dli;
+    int blobfd, mapped = 0;
+    size_t i;
+
+    if (!igamecx_signed_text_enabled()) return 0;
+    if (ROUND_ADDR( va, host_page_mask ) != va || ROUND_SIZE( va, size, host_page_mask ) != size)
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] section not host-page aligned va=%p size=0x%zx — skipping\n", va, size );
+        return 0;
+    }
+    if (fcntl( fd, F_GETPATH, pepath ) == -1)
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] F_GETPATH failed errno=%d — skipping\n", errno );
+        return 0;
+    }
+    snprintf( blobpath, sizeof(blobpath), "%s.text.dylib", pepath );
+    {
+        char fwbuf[PATH_MAX];
+        const char *fw = igx_fw_resolve( blobpath, fwbuf, sizeof(fwbuf) );
+        if (fw) snprintf( blobpath, sizeof(blobpath), "%s", fw );
+    }
+
+    if (!(handle = igx_dlopen( blobpath, RTLD_NOW | RTLD_LOCAL )))
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] no signed .text for %s: %s\n",
+                 debugstr_us(nt_name), dlerror() );
+        return 0;
+    }
+    if (!(marker = dlsym( handle, "igx_signed_text_marker" )) || !dladdr( marker, &dli ) ||
+        !igamecx_macho_section( dli.dli_fbase, "__TEXT", "__igxtext", &blob, &blob_off, &blob_size ))
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] %s has no __TEXT,__igxtext section\n", blobpath );
+        return 0;
+    }
+    if (blob_size < size)
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] blob too small for %s: 0x%llx < 0x%zx\n",
+                 debugstr_us(nt_name), (unsigned long long)blob_size, size );
+        return 0;
+    }
+    if (memcmp( blob, va, size ))
+    {
+        for (i = 0; i < size && ((const char *)blob)[i] == va[i]; i++) ;
+        fprintf( stderr, "[iGameCX SIGNED-PE] REFUSING %s: signed .text differs from the mapped image "
+                 "at +0x%zx (a base relocation in .text? regenerate the blob) — falling back to TXM\n",
+                 debugstr_us(nt_name), i );
+        return 0;
+    }
+    if ((blobfd = open( blobpath, O_RDONLY )) == -1)
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] open(%s) failed errno=%d\n", blobpath, errno );
+        return 0;
+    }
+    if (mmap( va, size, PROT_READ | PROT_EXEC, MAP_FIXED | MAP_PRIVATE, blobfd, blob_off ) == va)
+        mapped = 1;
+    else
+        fprintf( stderr, "[iGameCX SIGNED-PE] mmap RX from signed file failed va=%p off=0x%llx errno=%d — trying vm_remap\n",
+                 va, (unsigned long long)blob_off, errno );
+    close( blobfd );
+
+    if (!mapped)
+    {
+        vm_address_t t = (vm_address_t)(uintptr_t)va;
+        vm_prot_t cur = 0, max = 0;
+        kern_return_t kr = vm_remap( mach_task_self(), &t, size, 0,
+                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                     (vm_address_t)(uintptr_t)blob, FALSE, &cur, &max, VM_INHERIT_NONE );
+        if (kr != KERN_SUCCESS || t != (vm_address_t)(uintptr_t)va)
+        {
+            fprintf( stderr, "[iGameCX SIGNED-PE] vm_remap onto final VA failed kr=%d va=%p\n", kr, va );
+            return 0;
+        }
+        mapped = 1;
+        fprintf( stderr, "[iGameCX SIGNED-PE] vm_remap alias installed cur=%x max=%x\n", cur, max );
+    }
+
+    if (!igamecx_txm_pe_verify_exec( va ))
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] installed but NOT executable va=%p — falling back to TXM\n", va );
+        return 0;
+    }
+    if (memcmp( blob, va, size ))
+    {
+        fprintf( stderr, "[iGameCX SIGNED-PE] post-install content mismatch va=%p — falling back to TXM\n", va );
+        return 0;
+    }
+    sys_icache_invalidate( va, size );
+
+    if (g_igx_txm_pe_installed_n < (int)(sizeof(g_igx_txm_pe_installed)/sizeof(g_igx_txm_pe_installed[0])))
+    {
+        g_igx_txm_pe_installed[g_igx_txm_pe_installed_n].base = va;
+        g_igx_txm_pe_installed[g_igx_txm_pe_installed_n].size = size;
+        g_igx_txm_pe_installed_n++;
+    }
+    fprintf( stderr, "[iGameCX SIGNED-PE] installed %s .text from signed Mach-O va=%p size=0x%zx (no JIT entitlement)\n",
+             debugstr_us(nt_name), va, size );
+    return 1;
+}
+
+static int (*igamecx_txm_reg_fn( void ))( UINT64, UINT64 )
+{
+    static int (*fn)( UINT64, UINT64 );
+    static int tried;
+    if (!fn) {
+        fn = (int (*)( UINT64, UINT64 ))dlsym( RTLD_DEFAULT, "igamecx_fex_txm_register_range" );
+        if (!fn) {
+            void *h = igx_dlopen( "libigamecx-fex.dylib", RTLD_NOW | RTLD_GLOBAL );
+            if (h) fn = (int (*)( UINT64, UINT64 ))dlsym( h, "igamecx_fex_txm_register_range" );
+        }
+        if (!fn && !tried) { tried = 1; fprintf( stderr, "[iGameCX TXM-PE] resolver failed: %s\n", dlerror() ); }
+    }
+    return fn;
+}
+
+static int igamecx_txm_install_exec_section( char *va, size_t size )
+{
+    char *hva = ROUND_ADDR( va, host_page_mask );
+    size_t hsize = ROUND_SIZE( va, size, host_page_mask );
+    size_t content = (va + size) - hva;
+    int (*reg_fn)( UINT64, UINT64 ) = igamecx_txm_reg_fn();
+    void *tmp, *rx;
+    vm_address_t w = 0;
+    vm_prot_t cur = 0, max = 0;
+
+    if (!reg_fn) {
+        fprintf( stderr, "[iGameCX TXM-PE] no register fn (bridge not loaded?) va=%p\n", hva );
+        return 0;
+    }
+    if (g_igx_txm_pe_installed_n >= (int)(sizeof(g_igx_txm_pe_installed)/sizeof(g_igx_txm_pe_installed[0]))) {
+        fprintf( stderr, "[iGameCX TXM-PE] install table full\n" );
+        return 0;
+    }
+    if (!(tmp = malloc( hsize ))) return 0;
+    memcpy( tmp, hva, content );
+    rx = mmap( hva, hsize, PROT_READ | PROT_EXEC, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0 );
+    if (rx != (void *)hva) {
+        fprintf( stderr, "[iGameCX TXM-PE] mmap RX MAP_FIXED failed va=%p errno=%d\n", hva, errno );
+        free( tmp ); return 0;
+    }
+    if (!reg_fn( (UINT64)(uintptr_t)hva, (UINT64)hsize )) {
+        fprintf( stderr, "[iGameCX TXM-PE] brk#0x69 register FAILED va=%p size=0x%zx\n", hva, hsize );
+        free( tmp ); return 0;
+    }
+    if (vm_remap( mach_task_self(), &w, hsize, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                  (vm_address_t)(uintptr_t)hva, FALSE, &cur, &max, VM_INHERIT_DEFAULT ) != KERN_SUCCESS) {
+        fprintf( stderr, "[iGameCX TXM-PE] vm_remap W alias failed va=%p\n", hva );
+        free( tmp ); return 0;
+    }
+    if (mprotect( (void *)w, hsize, PROT_READ | PROT_WRITE )) {
+        fprintf( stderr, "[iGameCX TXM-PE] mprotect W alias RW failed errno=%d\n", errno );
+        munmap( (void *)w, hsize ); free( tmp ); return 0;
+    }
+    memcpy( (void *)w, tmp, content );
+    sys_dcache_flush( (void *)w, content );
+    sys_icache_invalidate( hva, content );
+    munmap( (void *)w, hsize );
+    free( tmp );
+    if (!igamecx_txm_pe_verify_exec( hva )) {
+        fprintf( stderr, "[iGameCX TXM-PE] verify FAILED (not executable) va=%p\n", hva );
+        return 0;
+    }
+    g_igx_txm_pe_installed[g_igx_txm_pe_installed_n].base = hva;
+    g_igx_txm_pe_installed[g_igx_txm_pe_installed_n].size = hsize;
+    g_igx_txm_pe_installed_n++;
+    fprintf( stderr, "[iGameCX TXM-PE] installed exec section va=%p size=0x%zx (registered+RX)\n", hva, hsize );
+    return 1;
+}
+#endif
+
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -2947,6 +4768,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             if (sec[i].VirtualAddress != sec[i].PointerToRawData)
                 goto done;  /* Windows refuses to load in that case too */
         }
+
+        view->image_machine = nt->FileHeader.Machine;
 
         /* set the image protections */
         set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
@@ -3068,6 +4891,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         goto done;
     }
 
+    view->image_machine = nt->FileHeader.Machine;
+
     /* relocate to dynamic base */
 
     if (image_info->map_addr && (delta = image_info->map_addr - image_info->base))
@@ -3094,6 +4919,14 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    {
+        SIZE_T head = ROUND_SIZE( 0, header_size, align_mask );
+        if (total_size > head)
+            set_page_vprot( ptr + head, total_size - head, VPROT_COMMITTED | VPROT_READ );
+    }
+#endif
+
     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
         SIZE_T size;
@@ -3108,9 +4941,31 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (igamecx_txm_pe_dualview_enabled() && (vprot & VPROT_EXEC) &&
+            nt->FileHeader.Machine == IMAGE_FILE_MACHINE_ARM64)
+        {
+            if (!igamecx_signed_text_install( fd, ptr + sec[i].VirtualAddress, size, nt_name ) &&
+                !igamecx_txm_install_exec_section( ptr + sec[i].VirtualAddress, size ))
+            {
+                ERR( "iGameCX TXM-PE: could not install exec section %.8s of %s — failing load\n",
+                     sec[i].Name, debugstr_us(nt_name) );
+                status = STATUS_INVALID_IMAGE_FORMAT;
+                goto done;
+            }
+        }
+#endif
         if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
                  sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if ((vprot & VPROT_EXEC) && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_ARM64)
+        {
+            static unsigned long igx_pl;
+            if (++igx_pl <= 24)
+                igamecx_txm_diag_region( "postload-native-exec", ptr + sec[i].VirtualAddress, -1, 0 );
+        }
+#endif
     }
 
 #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
@@ -3184,6 +5039,19 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
 }
 
 
+static BOOL igamecx_pe32_preferred_base( const struct pe_image_info *image_info )
+{
+    static int on = -1;
+    if (image_info->machine != IMAGE_FILE_MACHINE_I386) return FALSE;
+    if (on < 0)
+    {
+        const char *aslr = getenv( "IGAMECX_GUEST_ASLR" );
+        on = !(aslr && aslr[0] == '1');
+    }
+    return on;
+}
+
+
 /***********************************************************************
  *             map_image_view
  *
@@ -3195,9 +5063,32 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     unsigned int vprot = SEC_IMAGE | SEC_FILE | VPROT_COMMITTED | VPROT_READ | VPROT_EXEC | VPROT_WRITECOPY;
     client_ptr_t base;
     NTSTATUS status;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    BOOL fixed = igamecx_slot_band && igamecx_image_band_wanted && (image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED) &&
+                 igamecx_in_image_band( wine_server_get_ptr( image_info->base ), size );
+
+    if (igamecx_slot_band && !limit_high && image_info->machine == IMAGE_FILE_MACHINE_ARM64 && image_info->wine_builtin)
+    {
+        size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
+        void *ptr = map_anon_area( host_size, get_unix_prot( vprot ), granularity_mask );
+
+        if (ptr != MAP_FAILED)
+        {
+            if ((status = create_view( view_ret, ptr, size, vprot ))) unmap_area( ptr, host_size );
+            return status;
+        }
+        WARN( "no place outside the band for %#lx bytes of the runtime's code: %s\n", size, strerror( errno ) );
+    }
+#endif
 
     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
+
+    if (igamecx_guest_window_base && image_info->machine == IMAGE_FILE_MACHINE_I386)
+    {
+        limit_low  = 0x10000;
+        limit_high = 0xffffffffull;
+    }
 
     /* first try the specified base */
 
@@ -3221,6 +5112,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
         default:
             if ((image_info->image_charact & IMAGE_FILE_RELOCS_STRIPPED) ||
                 !(image_info->dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) ||
+                igamecx_pe32_preferred_base( image_info ) ||
                 image_info->contains_code ||
                 !(main_image_info.ImageFlags & IMAGE_FLAGS_ImageDynamicallyRelocated))
                 base = image_info->base;
@@ -3229,9 +5121,22 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     }
     if (base && (ULONG_PTR)base == base)
     {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        if (fixed) status = map_view( view_ret, wine_server_get_ptr( base ), size, alloc_type, vprot, 0, 0, 0 );
+        else
+#endif
         status = map_view( view_ret, wine_server_get_ptr( base ), size,
                            alloc_type, vprot, limit_low, limit_high, 0 );
         if (!status) return status;
+        if (igamecx_fixed_map_trace())
+            fprintf( stderr, "[iGameCX P6-198 FIXEDMAP] preferred base REFUSED base=%p size=%zx "
+                     "status=%08x limit_low=%llx limit_high=%llx address_space_start=%p "
+                     "address_space_limit=%p host_addr_space_limit=%p user_space_limit=%p "
+                     "charact=%04x -> falling back to a free search\n",
+                     base, (size_t)size, (unsigned)status,
+                     (unsigned long long)limit_low, (unsigned long long)limit_high,
+                     address_space_start, address_space_limit, host_addr_space_limit,
+                     user_space_limit, (unsigned)image_info->image_charact );
     }
 
     /* then some appropriate address range */
@@ -3284,7 +5189,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     }
 
     if (!pe_mapping->image.map_addr &&
-        (pe_mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated))
+        (pe_mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated) &&
+        !igamecx_pe32_preferred_base( &pe_mapping->image ))
     {
         SERVER_START_REQ( get_image_map_address )
         {
@@ -3298,6 +5204,20 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
 
     status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
+    {
+        static int trace = -1;
+        if (trace < 0) trace = getenv( "IGAMECX_IMAGE_MAP_TRACE" ) ? 1 : 0;
+        if (trace)
+        {
+            const char *wb = igamecx_guest_window_base;
+            BOOL in_win = wb && (const char *)view->base >= wb &&
+                          (const char *)view->base < wb + igamecx_guest_window_size;
+            fprintf( stderr, "[iGameCX P6-155] image map machine=%04x base=%p size=%08lx -> guest %08lx %s\n",
+                     (unsigned)pe_mapping->image.machine, view->base, (unsigned long)size,
+                     (unsigned long)(ULONG_PTR)view->base,
+                     wb ? (in_win ? "IN-WINDOW" : "*** OUTSIDE WINDOW ***") : "(no window)" );
+        }
+    }
 
     status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
                                   machine, shared_fd, needs_close );
@@ -3360,6 +5280,16 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     struct file_view *view;
     LARGE_INTEGER offset;
     sigset_t sigset;
+    const char *igx_dib_trace_env = getenv( "IGAMECX_DIBSECTION_TRACE" );
+    const BOOL igx_dib_trace = igx_dib_trace_env && igx_dib_trace_env[0] == '1' &&
+                               !igx_dib_trace_env[1] && size_ptr && *size_ptr == 4 &&
+                               protect == PAGE_READWRITE;
+
+    if (igx_dib_trace)
+        fprintf( stderr, "[iGameCX P6-206 MAP] p%04x t%04x stage=entry handle=%p protect=%#x offset=%s size=%zu\n",
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 handle, protect, wine_dbgstr_longlong( offset_ptr ? offset_ptr->QuadPart : 0 ), *size_ptr );
 
     switch(protect)
     {
@@ -3380,11 +5310,19 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
         access = SECTION_MAP_WRITE | SECTION_MAP_EXECUTE;
         break;
     default:
+        if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=protect-switch status=%#x protect=%#x\n",
+                                    STATUS_INVALID_PAGE_PROTECTION, protect );
         return STATUS_INVALID_PAGE_PROTECTION;
     }
 
     res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping );
-    if (res) return res;
+    if (res)
+    {
+        if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=get-mapping-info status=%#x access=%#x\n", res, access );
+        return res;
+    }
+    if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=get-mapping-info status=0 access=%#x sec_flags=%#x full_size=%s pe=%d\n",
+                                access, sec_flags, wine_dbgstr_longlong( full_size ), !!pe_mapping );
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
 
@@ -3434,15 +5372,27 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     vprot |= sec_flags;
     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
 
-    if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+    if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL )))
+    {
+        if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=get-unix-fd status=%#x\n", res );
+        return res;
+    }
+    if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=get-unix-fd status=0 fd=%d needs_close=%d vprot=%#x\n",
+                                unix_handle, needs_close, vprot );
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
-    if (res) goto done;
+    if (res)
+    {
+        if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=map-view status=%#x size=%zu vprot=%#x\n", res, size, vprot );
+        goto done;
+    }
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+    if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=map-file status=%#x errno=%d size=%zu vprot=%#x view_protect=%#x\n",
+                                res, errno, size, vprot, view->protect );
     if (res == STATUS_SUCCESS)
     {
         /* file mappings must always be accessible */
@@ -3458,6 +5408,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             res = wine_server_call( req );
         }
         SERVER_END_REQ;
+        if (igx_dib_trace) fprintf( stderr, "[iGameCX P6-206 MAP] stage=server-map-view status=%#x access=%#x\n", res, access );
     }
     else ERR( "mapping %p %lx %s failed\n", view->base, size, wine_dbgstr_longlong(offset.QuadPart) );
 
@@ -3485,6 +5436,7 @@ void virtual_init(void)
     const struct preload_info **preload_info_ptr = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
     const struct preload_info *preload_info = preload_info_ptr ? *preload_info_ptr : NULL;
     pthread_mutexattr_t attr;
+    BOOL slot_band;
 
     pthread_key_create( &thread_data_key, NULL );
     pthread_mutexattr_init( &attr );
@@ -3503,7 +5455,35 @@ void virtual_init(void)
     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
 
-    if (preload_info) for (int i = 0; preload_info[i].size; i++)
+#ifdef _WIN64
+    {
+        const char *low_va = getenv( "IGAMECX_WINE_LOW_VA" );
+        if (low_va && *low_va)
+        {
+            unsigned long long ceiling = strtoull( low_va, NULL, 0 );
+            if (ceiling > (unsigned long long)(ULONG_PTR)address_space_start)
+            {
+                address_space_limit = (void *)(ULONG_PTR)ceiling;
+                user_space_limit    = (void *)(ULONG_PTR)ceiling;
+                working_set_limit   = (void *)(ULONG_PTR)ceiling;
+                if ((ULONG_PTR)host_addr_space_limit > ceiling)
+                    host_addr_space_limit = (void *)(ULONG_PTR)ceiling;
+                fprintf( stderr, "[iGameCX P6-138 wine-low] user/address/working_set limit -> %p\n",
+                         (void *)(ULONG_PTR)ceiling );
+            }
+        }
+    }
+#endif
+
+    if (getenv( "IGAMECX_SLOT_VA_BAND" ))
+    {
+        igamecx_take_home();
+        igamecx_reserve_guest_window();
+    }
+    slot_band = igamecx_reserve_slot_band();
+
+    if (slot_band) { }
+    else if (preload_info) for (int i = 0; preload_info[i].size; i++)
     {
         void *addr = preload_info[i].addr;
         size_t size = preload_info[i].size;
@@ -3520,6 +5500,9 @@ void virtual_init(void)
     }
     else
     {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        low_range.start = max( low_range.start, address_space_start );
+#endif
         reserve_area( low_range.start, low_range.end );
         if (!is_win64) reserve_area( high_range.start, high_range.end );
     }
@@ -3527,10 +5510,28 @@ void virtual_init(void)
     if (high_range.start > host_addr_space_limit)
         high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
 
+    igamecx_reserve_image_base_band();
+    igamecx_reserve_guest_window();
+
 #ifdef _WIN64
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
-    pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
-    assert( pages_vprot != NULL );
+#ifdef __APPLE__
+    {
+        for (unsigned int i = 0; i < mem_areas_count - 1; i++)
+        {
+            size_t end = (size_t)mem_area_end( i );
+
+            if (mem_area_state( i ) == AREA_FREE) continue;
+            pages_vprot_size = max( pages_vprot_size, (end >> page_shift >> pages_vprot_shift) + 1 );
+        }
+        pages_vprot_size = max( pages_vprot_size, (((size_t)1 << 47) >> page_shift >> pages_vprot_shift) );
+    }
+#endif
+    if (igx_vprot_ro_trap())
+        pages_vprot = anon_mmap_alloc( pages_vprot_size * sizeof(*pages_vprot), PROT_READ | PROT_WRITE );
+    else
+        pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
+    assert( pages_vprot != NULL && pages_vprot != MAP_FAILED );
 #else
     pages_vprot = anon_mmap_alloc( 1U << (32 - page_shift), PROT_READ | PROT_WRITE );
     assert( pages_vprot != MAP_FAILED );
@@ -3542,6 +5543,10 @@ void virtual_init(void)
     write_exec_disallowed = is_write_exec_disallowed( view_block_start );
     wine_rb_init( &views_tree, compare_view );
     kernel_writewatch_init();
+
+#ifdef _WIN64
+    igx_vprot_l1_arm_ro();
+#endif
 }
 
 
@@ -3571,6 +5576,13 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
 #elif defined(_SC_PHYS_PAGES)
     LONG64 phys_pages = sysconf( _SC_PHYS_PAGES );
 
+#ifdef __APPLE__
+    phys_pages *= host_page_size / page_size;
+    {
+        ULONGLONG limit, available;
+        if (igamecx_memory_limit( &limit, &available )) phys_pages = min( phys_pages, limit / page_size );
+    }
+#endif
     info->MmHighestPhysicalPage = max(1, phys_pages);
 #else
     info->MmHighestPhysicalPage = 0x7fffffff / page_size;
@@ -3583,6 +5595,7 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
     info->MmNumberOfPhysicalPages = info->MmHighestPhysicalPage - info->MmLowestPhysicalPage;
     info->AllocationGranularity   = granularity_mask + 1;
     info->LowestUserAddress       = (void *)0x10000;
+    if (igamecx_slot_band && !wow64 && !igamecx_guest_window_base) info->LowestUserAddress = address_space_start;
     info->ActiveProcessorsAffinityMask = get_system_affinity_mask();
     info->NumberOfProcessors      = cpu_count;
     if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;
@@ -3628,6 +5641,13 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
         status = virtual_map_image( mapping, module, size, limit_low, limit_high, 0,
                                     pe_mapping, machine, TRUE, offset );
         virtual_fill_image_information( &pe_mapping->image, info );
+        if (NT_SUCCESS(status) && *module)
+        {
+            char *actual = *module;
+            if (igamecx_guest_window_base && !is_machine_64bit( pe_mapping->image.machine ))
+                actual -= (ULONG_PTR)igamecx_guest_window_base;
+            info->TransferAddress = actual + pe_mapping->image.entry_point;
+        }
     }
 
     free_pe_mapping_info( pe_mapping );
@@ -3659,9 +5679,29 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
     status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
     if (status == STATUS_IMAGE_ALREADY_LOADED)
     {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        igamecx_image_band_wanted = TRUE;
+#endif
         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
                                     pe_mapping, machine, FALSE, 0 );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        igamecx_image_band_wanted = FALSE;
+        if (igamecx_image_band_release)
+        {
+            sigset_t sigset;
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            if (!find_view_range( igamecx_image_band_base, igamecx_image_band_size )) igamecx_image_band_release( igx_self_slot() );
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        }
+#endif
         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
+        if (NT_SUCCESS(status) && main_module)
+        {
+            char *actual = main_module;
+            if (igamecx_guest_window_base && !is_machine_64bit( pe_mapping->image.machine ))
+                actual -= (ULONG_PTR)igamecx_guest_window_base;
+            main_image_info.TransferAddress = actual + pe_mapping->image.entry_point;
+        }
     }
     free_pe_mapping_info( pe_mapping );
     return status;
@@ -3877,6 +5917,7 @@ static void set_large_address_space(void)
 {
     if (is_machine_64bit( main_image_info.Machine )) return;
 
+#if !(defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE)))
     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
     {
         /* reserve the DOS area, and make it accessible (except the low 64K)
@@ -3886,6 +5927,7 @@ static void set_large_address_space(void)
         end = min( address_space_start, main_module );
         if (end > start) map_fixed_area( start, end - start, PROT_READ | PROT_WRITE );
     }
+#endif
 
     if (is_win64)
     {
@@ -3893,12 +5935,12 @@ static void set_large_address_space(void)
         {
             user_space_wow_limit = limit_4g - 1;
             /* block a bit of top memory: some apps break if the entire high 2G is available */
-            set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
+            set_mem_area_state( (char *)igamecx_guest_window_base + 0xfffe0000, 0x20000, AREA_BLOCKED );
         }
         else
         {
             user_space_wow_limit = limit_2g - 1;
-            set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+            set_mem_area_state( (char *)igamecx_guest_window_base + 0x7fff0000, 0x10000, AREA_BLOCKED );
         }
     }
     else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
@@ -3976,6 +6018,34 @@ static void randomize_address_space(void)
 }
 
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+void igamecx_register_host_stack( void )
+{
+    pthread_t self = pthread_self();
+    void *stack_top = pthread_get_stackaddr_np( self );
+    size_t stack_size = pthread_get_stacksize_np( self );
+    if (!stack_top || !stack_size) return;
+    char *stack_base = (char *)stack_top - stack_size;
+    char *aligned_base = (char *)((uintptr_t)stack_base & ~host_page_mask);
+    size_t aligned_size = ROUND_SIZE( stack_base, stack_size, host_page_mask );
+    sigset_t sigset;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (alloc_pages_vprot( aligned_base, aligned_size ))
+    {
+        set_page_vprot( aligned_base, aligned_size,
+                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+        if (getenv( "IGAMECX_LOG_STACK_REGISTER" ))
+            fprintf( stderr,
+                     "[iGameCX P6-15] registered host stack: %p..%p "
+                     "(top=%p size=%lu) tid=%p\n",
+                     aligned_base, aligned_base + aligned_size,
+                     stack_top, (unsigned long)aligned_size, (void *)self );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+#endif
+
+
 /***********************************************************************
  *           virtual_alloc_first_thread_data
  */
@@ -3987,6 +6057,10 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     size_t size = signal_stack_mask + 1 + kernel_stack_size;
     void *ptr;
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    user_shared_data = NULL;
+#endif
+
     /* reserve space for shared user data */
     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
     if (status)
@@ -3994,6 +6068,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
         ERR( "wine: failed to map the shared user data: %08x\n", status );
         exit(1);
     }
+    if (!user_shared_data) user_shared_data = view->base;
 
     ptr = map_anon_area( size, PROT_READ | PROT_WRITE, granularity_mask );
     assert( ptr != MAP_FAILED );
@@ -4006,6 +6081,26 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     return thread_data;
 }
 
+
+static void igamecx_claim_guest_usd(void)
+{
+    unsigned int status;
+    if (igamecx_guest_window_base && !igamecx_guest_usd)
+    {
+        void *usd32 = (char *)igamecx_guest_window_base + IGX_GUEST_USD_ADDR;
+        SIZE_T usd32_size = 0x10000;
+        struct file_view *usd_view;
+
+        status = map_view( &usd_view, usd32, usd32_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+        if (!status && usd_view->base == usd32)
+            igamecx_guest_usd = usd32;
+        else
+            ERR( "iGameCX P6-155: could not claim guest USD at %#llx (status %08x, got %p); "
+                 "the 32-bit guest will read a zeroed page as KUSER_SHARED_DATA and every "
+                 "GetTickCount() will return 0\n",
+                 (unsigned long long)IGX_GUEST_USD_ADDR, status, status ? NULL : usd_view->base );
+    }
+}
 
 /***********************************************************************
  *           virtual_alloc_first_teb
@@ -4021,12 +6116,18 @@ void virtual_alloc_first_teb(void)
     set_data_execution_prevention();
     randomize_address_space();
 
+    igamecx_claim_guest_usd();
+
     teb_block_size = ROUND_SIZE( 0, sizeof(TEB), page_mask );
     if (is_wow64()) teb_block_size += ROUND_SIZE( 0, sizeof(WOW_TEB), page_mask );
     teb_block_size += page_size;  /* for debug info */
 
     status = map_view( &view, NULL, 16 * teb_block_size, 0, VPROT_READ | VPROT_WRITE,
                        0, user_space_wow_limit & ~granularity_mask, 0 );
+    if (status)
+        fprintf( stderr, "[iGameCX] virtual_alloc_first_teb: map_view of %#lx bytes below %#lx failed with status %08x "
+                 "(wow64 %d, guest window base %p)\n", (unsigned long)(16 * teb_block_size),
+                 (unsigned long)(user_space_wow_limit & ~granularity_mask), status, is_wow64(), igamecx_guest_window_base );
     assert( !status );
     teb_block = view->base;
     teb_block_pos = 14;
@@ -4045,6 +6146,9 @@ void virtual_alloc_first_teb(void)
 
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    __asm__ __volatile__("mov x18, %0" : : "r"(data->teb) : "x18");
+#endif
     VIRTUAL_DEBUG_DUMP_VIEW( view );
 }
 
@@ -4135,6 +6239,7 @@ void virtual_free_thread_data( struct thread_data *data )
     if (process_exiting) return;
 
     if (!(teb = data->teb)) goto done;
+    wow_teb = get_wow_teb( teb );
 
     if (teb->DeallocationStack)
     {
@@ -4148,7 +6253,7 @@ void virtual_free_thread_data( struct thread_data *data )
         NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
     }
 #endif
-    if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))
+    if (wow_teb && (ptr = igamecx_guest_to_host32( wow_teb->DeallocationStack )))
     {
         size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
@@ -4164,9 +6269,126 @@ void virtual_free_thread_data( struct thread_data *data )
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
  done:
+    if (data->igx_alt_region) munmap( data->igx_alt_region, 0x100000 );
+    if (data->igx_frame_region) munmap( data->igx_frame_region, 0x20000 );
     size = 0;
     ptr = data;
     NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+}
+
+
+#define IGX_KILLED_STACK_KEEP 0x100000
+static struct { void *base; SIZE_T size; } igx_stack_holes[256];
+static unsigned int igx_stack_hole_count;
+static struct { void *base; SIZE_T size; } igx_wow_stack_holes[128];
+static unsigned int igx_wow_stack_hole_count;
+#define IGX_WOW_HOLE_MIN 0x1000000
+void igx_virtual_free_killed_thread_data( struct thread_data *data )
+{
+    TEB *teb;
+    WOW_TEB *wow_teb;
+    void *ptr, *hole_base = NULL, *wow_hole_base = NULL;
+    SIZE_T size, hole_size = 0, wow_hole_size = 0;
+    sigset_t sigset;
+
+    if (process_exiting) return;
+
+    if ((teb = data->teb))
+    {
+        char *low = data->igx_stack_low, *high = data->igx_stack_high;
+
+        wow_teb = get_wow_teb( teb );
+        if (low && high && high > low + IGX_KILLED_STACK_KEEP + 0x10000)
+        {
+            ptr = low;
+            size = (high - low) - IGX_KILLED_STACK_KEEP;
+            if (!NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE ))
+            {
+                if (teb->DeallocationStack == low) teb->DeallocationStack = low + size;
+                hole_base = low; hole_size = size;
+            }
+        }
+        if (wow_teb && data->igx_wow_stack_low)
+        {
+            ULONG wlow = data->igx_wow_stack_low;
+            SIZE_T wtotal = (ULONG)(data->igx_wow_stack_high - wlow);
+
+            if (wtotal > IGX_KILLED_STACK_KEEP + 0x10000 && (ptr = igamecx_guest_to_host32( wlow )))
+            {
+                void *wbase = ptr;
+
+                size = wtotal - IGX_KILLED_STACK_KEEP;
+                if (!NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE ))
+                {
+                    if (wow_teb->DeallocationStack == wlow) wow_teb->DeallocationStack = wlow + (ULONG)size;
+                    if (size >= IGX_WOW_HOLE_MIN) { wow_hole_base = wbase; wow_hole_size = size; }
+                }
+            }
+        }
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        if (hole_base && igx_stack_hole_count < ARRAY_SIZE(igx_stack_holes))
+        {
+            igx_stack_holes[igx_stack_hole_count].base = hole_base;
+            igx_stack_holes[igx_stack_hole_count++].size = hole_size;
+        }
+        if (wow_hole_base && igx_wow_stack_hole_count < ARRAY_SIZE(igx_wow_stack_holes))
+        {
+            igx_wow_stack_holes[igx_wow_stack_hole_count].base = wow_hole_base;
+            igx_wow_stack_holes[igx_wow_stack_hole_count++].size = wow_hole_size;
+        }
+        signal_free_thread( teb );
+        list_remove( &data->entry );
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    }
+    if (data->igx_alt_region) munmap( data->igx_alt_region, 0x100000 );
+    if (data->igx_frame_region) munmap( data->igx_frame_region, 0x20000 );
+    size = 0;
+    ptr = data;
+    NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+}
+
+
+NTSTATUS igx_virtual_alloc_wow_stack_hole( INITIAL_TEB *stack, ULONG_PTR limit_high, SIZE_T reserve_size, SIZE_T commit_size )
+{
+    struct file_view *view;
+    NTSTATUS status = STATUS_NO_MEMORY;
+    sigset_t sigset;
+    SIZE_T want;
+    unsigned int i;
+
+    if (!igx_wow_stack_hole_count) return status;
+
+    if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
+    if (!commit_size) commit_size = main_image_info.CommittedStackSize;
+    want = ROUND_SIZE( 0, max( max( reserve_size, commit_size ), (SIZE_T)8 * 1024 * 1024 ), granularity_mask );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = igx_wow_stack_hole_count; i--;)
+    {
+        char *hole_base = igx_wow_stack_holes[i].base;
+        SIZE_T hole_size = igx_wow_stack_holes[i].size;
+        ULONG_PTR hole_last = (ULONG_PTR)hole_base + hole_size - (ULONG_PTR)igamecx_guest_window_base - 1;
+
+        if (hole_size < want || hole_size < IGX_WOW_HOLE_MIN) continue;
+        if (limit_high && hole_last > limit_high) continue;
+        igx_wow_stack_holes[i] = igx_wow_stack_holes[--igx_wow_stack_hole_count];
+        status = map_view( &view, hole_base, hole_size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 0, 0, 0 );
+        if (status != STATUS_SUCCESS) continue;
+
+        set_page_vprot( view->base, host_page_size, 0 );
+        set_page_vprot( (char *)view->base + host_page_size, host_page_size,
+                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
+        mprotect_range( view->base, 2 * host_page_size, 0, 0 );
+        VIRTUAL_DEBUG_DUMP_VIEW( view );
+        stack->OldStackBase = 0;
+        stack->OldStackLimit = 0;
+        stack->DeallocationStack = view->base;
+        stack->StackBase = (char *)view->base + view->size;
+        stack->StackLimit = (char *)view->base + 2 * host_page_size;
+        break;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
 }
 
 
@@ -4358,13 +6580,67 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
 
     size = max( reserve_size, commit_size );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    {
+        static long s_floor_mb = -1;
+        if (s_floor_mb < 0) {
+            const char *e = getenv( "IGAMECX_GUEST_STACK_MB" );
+            long v = (e && *e) ? atol( e ) : 32;
+            if (v < 8) v = 8;
+            if (v > 256) v = 256;
+            s_floor_mb = v;
+            fprintf( stderr, "[iGameCX] guest thread stack floor = %ld MB (%s)\n",
+                     s_floor_mb, (e && *e) ? "env IGAMECX_GUEST_STACK_MB" : "default" );
+        }
+        SIZE_T floor = (SIZE_T)s_floor_mb * 1024 * 1024;
+        if (!guard_page) floor = 8 * 1024 * 1024;
+        if (size < floor) size = floor;
+        {
+            static int s_alloc_trace = -1;
+            if (s_alloc_trace < 0)
+            {
+                const char *t = getenv( "IGAMECX_STACK_ALLOC_TRACE" );
+                s_alloc_trace = (t && *t && *t != '0') ? 1 : 0;
+            }
+            if (s_alloc_trace)
+                fprintf( stderr, "[iGameCX] stack alloc: guard=%d req=0x%zx eff=0x%zx\n",
+                         guard_page, (size_t)max( reserve_size, commit_size ), (size_t)size );
+            igamecx_stack_alloc_trace = s_alloc_trace;
+        }
+    }
+#else
     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+#endif
     size = ROUND_SIZE( 0, size, granularity_mask );
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
-                       limit_low, limit_high, 0 );
+    status = STATUS_NO_MEMORY;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (guard_page)
+    {
+        SIZE_T want = ROUND_SIZE( 0, max( max( reserve_size, commit_size ), (SIZE_T)8 * 1024 * 1024 ), granularity_mask );
+        unsigned int i = igx_stack_hole_count;
+
+        while (i--)
+        {
+            void *hole_base = igx_stack_holes[i].base;
+            SIZE_T hole_size = igx_stack_holes[i].size;
+
+            if (hole_size < want || hole_size < size / 2) continue;
+            if (limit_high && (ULONG_PTR)hole_base + hole_size > limit_high) continue;
+            if ((ULONG_PTR)hole_base < limit_low) continue;
+            status = map_view( &view, hole_base, hole_size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                               limit_low, limit_high, 0 );
+            memmove( &igx_stack_holes[i], &igx_stack_holes[i + 1], (igx_stack_hole_count - i - 1) * sizeof(igx_stack_holes[0]) );
+            igx_stack_hole_count--;
+            if (status == STATUS_SUCCESS) { size = hole_size; break; }
+        }
+    }
+#endif
+    if (status != STATUS_SUCCESS)
+        status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                           limit_low, limit_high, 0 );
     if (status != STATUS_SUCCESS) goto done;
 
 #ifdef VALGRIND_STACK_REGISTER
@@ -4387,6 +6663,11 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     stack->DeallocationStack = view->base;
     stack->StackBase = (char *)view->base + view->size;
     stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+    if (igamecx_stack_alloc_trace)
+        fprintf( stderr, "[iGameCX P6-198 STACK] guard=%d base=%p-%p size=0x%zx "
+                 "StackBase=%p StackLimit=%p\n", guard_page, view->base,
+                 (char *)view->base + view->size, (size_t)view->size,
+                 stack->StackBase, stack->StackLimit );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
@@ -4395,6 +6676,12 @@ done:
 
 static const WCHAR shared_data_nameW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
                                           '\\','_','_','w','i','n','e','_','u','s','e','r','_','s','h','a','r','e','d','_','d','a','t','a',0};
+
+__attribute__((visibility("default")))
+void *igamecx_get_user_shared_data_base(void)
+{
+    return user_shared_data;
+}
 
 /***********************************************************************
  *           virtual_map_user_shared_data
@@ -4418,6 +6705,13 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to remap the process USD: %d\n", res );
         exit(1);
     }
+    igamecx_claim_guest_usd();
+    if (igamecx_guest_usd &&
+        igamecx_guest_usd != mmap( igamecx_guest_usd, page_size, PROT_READ,
+                                   MAP_SHARED | MAP_FIXED, fd, 0 ))
+        ERR( "iGameCX P6-155: failed to map the guest USD at %p: %s\n",
+             igamecx_guest_usd, strerror(errno) );
+
     if (needs_close) close( fd );
     NtClose( section );
 }
@@ -4456,7 +6750,11 @@ void virtual_init_user_shared_data(void)
 
     data->TickCountMultiplier   = 1 << 24;
     data->LargePageMinimum      = 2 * 1024 * 1024;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    data->SystemCall            = 0;
+#else
     data->SystemCall            = 1;
+#endif
     data->NumberOfPhysicalPages = info.MmNumberOfPhysicalPages;
     data->NXSupportPolicy       = NX_SUPPORT_POLICY_OPTIN;
     data->ActiveProcessorCount  = cpu_count;
@@ -4502,9 +6800,9 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
     if ((char *)ptr >= stack->start && (char *)ptr < stack->end) return TRUE;
 
     if (!(wow_teb = get_wow_teb( teb ))) return FALSE;
-    stack->start = ULongToPtr( wow_teb->DeallocationStack );
-    stack->limit = ULongToPtr( wow_teb->Tib.StackLimit );
-    stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
+    stack->start = igamecx_guest_to_host32( wow_teb->DeallocationStack );
+    stack->limit = igamecx_guest_to_host32( wow_teb->Tib.StackLimit );
+    stack->end   = igamecx_guest_to_host32( wow_teb->Tib.StackBase );
     stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = TRUE;
     return ((char *)ptr >= stack->start && (char *)ptr < stack->end);
@@ -4535,8 +6833,8 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
     }
     if (stack_info->is_wow)
     {
-        WOW_TEB *wow_teb = get_wow_teb( data->teb );
-        wow_teb->Tib.StackLimit = PtrToUlong( page );
+        WOW_TEB *wow_teb = get_wow_teb( NtCurrentTeb() );
+        wow_teb->Tib.StackLimit = igamecx_host_to_guest32( page, "grow_thread_stack StackLimit" );
     }
     else data->teb->Tib.StackLimit = page;
     return ret;
@@ -4546,6 +6844,195 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 /***********************************************************************
  *           virtual_handle_fault
  */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static int igamecx_wx_osc_enabled( void )
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv( "IGAMECX_WX_OSC" ); v = (e && *e && *e != '0') ? 1 : 0; }
+    return v;
+}
+
+static void igamecx_txm_diag_region( const char *where, const void *page,
+                                     int want_prot, int saved_errno )
+{
+    vm_address_t a = (vm_address_t)(uintptr_t)page;
+    vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t bi;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64( mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                     (vm_region_info_t)&bi, &cnt, &obj );
+    if (kr == KERN_SUCCESS)
+        fprintf( stderr,
+                 "[iGameCX TXM-DIAG] %s page=%p want=0x%x errno=%d(%s) | region base=0x%llx size=0x%llx "
+                 "cur=%c%c%c max=%c%c%c shared=%u\n",
+                 where, page, want_prot, saved_errno, saved_errno ? strerror( saved_errno ) : "-",
+                 (unsigned long long)a, (unsigned long long)sz,
+                 (bi.protection & VM_PROT_READ) ? 'r' : '-',
+                 (bi.protection & VM_PROT_WRITE) ? 'w' : '-',
+                 (bi.protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                 (bi.max_protection & VM_PROT_READ) ? 'r' : '-',
+                 (bi.max_protection & VM_PROT_WRITE) ? 'w' : '-',
+                 (bi.max_protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                 (unsigned)bi.shared );
+    else
+        fprintf( stderr,
+                 "[iGameCX TXM-DIAG] %s page=%p want=0x%x errno=%d(%s) | mach_vm_region kr=%d\n",
+                 where, page, want_prot, saved_errno, saved_errno ? strerror( saved_errno ) : "-",
+                 (int)kr );
+}
+
+static int igamecx_wx_oscillation_recover( char *page, const void *addr, ULONG_PTR err )
+{
+    BYTE gv, hv;
+    int base, want;
+
+    if (!igamecx_wx_osc_enabled()) return 0;
+    gv = get_page_vprot( addr );
+    hv = get_host_page_vprot( page );
+    {
+        static unsigned long igx_wxe;
+        if (++igx_wxe <= 24)
+            fprintf( stderr, "[iGameCX WXOSC-ENTRY] n=%lu err=%lu addr=%p gv=0x%x hv=0x%x\n",
+                     igx_wxe, (unsigned long)err, addr, (unsigned)gv, (unsigned)hv );
+    }
+    if (!(gv & VPROT_COMMITTED)) return 0;
+    base = get_unix_prot( hv );
+    if (err == EXCEPTION_WRITE_FAULT)
+    {
+        if (!(gv & (VPROT_WRITE | VPROT_WRITECOPY))) return 0;
+        want = PROT_READ | PROT_WRITE;
+    }
+    else if (err == EXCEPTION_EXECUTE_FAULT)
+    {
+        if (!(gv & VPROT_EXEC)) return 0;
+        want = PROT_READ | PROT_EXEC;
+    }
+    else return 0;
+    if (mprotect( page, host_page_size, want ))
+    {
+        int saved_errno = errno;
+        static unsigned long igx_wxf;
+        int rwx_r = -1, rwx_errno = 0;
+        if (want == (PROT_READ | PROT_EXEC))
+        {
+            rwx_r = mprotect( page, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC );
+            rwx_errno = errno;
+        }
+        if (++igx_wxf <= 16)
+        {
+            igamecx_txm_diag_region( "WXOSC-mprotect-fail", page, want, saved_errno );
+            fprintf( stderr, "[iGameCX TXM-DIAG] WXOSC-rwx-retry page=%p r=%d errno=%d(%s)\n",
+                     page, rwx_r, rwx_errno, rwx_r ? strerror( rwx_errno ) : "-" );
+        }
+        if (rwx_r == 0)
+        {
+            static int rec = -1;
+            if (rec < 0) { const char *e = getenv( "IGAMECX_TXM_RWX_RECOVER" ); rec = (e && *e == '0') ? 0 : 1; }
+            if (rec) return 1;
+        }
+        return 0;
+    }
+    {
+        static int tr = -1;
+        static unsigned long n;
+        if (tr < 0) { const char *e = getenv( "IGAMECX_WX_OSC_TRACE" ); tr = (e && *e && *e != '0') ? 1 : 0; }
+        if (++n <= 20 || tr)
+            fprintf( stderr,
+                     "[iGameCX P6-120 WXOSC] %s-flip n=%lu addr=%p page=%p gv=0x%x hv=0x%x -> prot=0x%x resume\n",
+                     err == EXCEPTION_WRITE_FAULT ? "W" : "X",
+                     n, addr, page, (unsigned)gv, (unsigned)hv, (unsigned)want );
+    }
+    return 1;
+}
+#endif
+
+NTSTATUS igamecx_prepare_unaligned_write( UINT64 base, UINT64 size, EXCEPTION_RECORD *rec, void *stack )
+{
+    UINT64 page, last;
+    void *service = NULL;
+    NTSTATUS ret;
+
+    rec->ExceptionCode = STATUS_ACCESS_VIOLATION;
+    rec->NumberParameters = 2;
+    rec->ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
+    if (!size || base > (UINT64)-1 - (size - 1)) return rec->ExceptionCode;
+    page = base & ~(UINT64)page_mask;
+    last = (base + size - 1) & ~(UINT64)page_mask;
+    mutex_lock( &virtual_mutex );
+    for (;; page += page_size)
+    {
+        BYTE v = get_page_vprot( (void *)(UINT_PTR)page );
+        if (!(v & VPROT_COMMITTED) || (!(v & VPROT_GUARD) && !(v & (VPROT_WRITE | VPROT_WRITECOPY))))
+        {
+            mutex_unlock( &virtual_mutex );
+            return rec->ExceptionCode;
+        }
+        if (!service && (v & (VPROT_GUARD | VPROT_WRITEWATCH)))
+            service = (void *)(UINT_PTR)(page < base ? base : page);
+        if (page == last) break;
+    }
+    mutex_unlock( &virtual_mutex );
+    if (service)
+    {
+        rec->ExceptionInformation[1] = (ULONG_PTR)service;
+        ret = virtual_handle_fault( get_thread_data(), rec, stack );
+        return ret == STATUS_SUCCESS ? STATUS_RETRY : ret;
+    }
+    if (g_igx_fex_smc_unaligned_write_fn)
+    {
+        for (page = base; ; page = (page & ~(UINT64)host_page_mask) + host_page_size)
+        {
+            if (g_igx_fex_smc_unaligned_write_fn( (UINT_PTR)page )) return STATUS_RETRY;
+            if ((page & ~(UINT64)host_page_mask) == ((base + size - 1) & ~(UINT64)host_page_mask)) break;
+        }
+    }
+    rec->ExceptionCode = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
+
+int igamecx_unaligned_write_policy( UINT64 base, UINT64 size, UINT64 *fault_addr, UINT32 *status )
+{
+    EXCEPTION_RECORD rec = { 0 };
+    sigset_t old;
+    NTSTATUS ret;
+    char marker;
+
+    rec.ExceptionInformation[1] = (ULONG_PTR)base;
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old );
+    ret = igamecx_prepare_unaligned_write( base, size, &rec, &marker );
+    if (ret == STATUS_ACCESS_VIOLATION && size && base <= (UINT64)-1 - (size - 1))
+    {
+        UINT64 page = base & ~(UINT64)page_mask, last = (base + size - 1) & ~(UINT64)page_mask;
+        mutex_lock( &virtual_mutex );
+        for (;; page += page_size)
+        {
+            BYTE v = get_page_vprot( (void *)(UINT_PTR)page );
+            if (!(v & VPROT_COMMITTED) || !(v & (VPROT_GUARD | VPROT_WRITE | VPROT_WRITECOPY)))
+            {
+                rec.ExceptionInformation[1] = (ULONG_PTR)(page < base ? base : page);
+                break;
+            }
+            if (page == last) break;
+        }
+        mutex_unlock( &virtual_mutex );
+    }
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+    if (ret == STATUS_SUCCESS) return 0;
+    if (ret == STATUS_RETRY) return 1;
+    *fault_addr = rec.ExceptionInformation[1];
+    *status = ret;
+    return 2;
+}
+
+int igamecx_unaligned_write_policy32( UINT64 base, UINT64 size, UINT64 *fault_addr, UINT32 *status )
+{
+    UINT64 gb = (UINT64)(UINT_PTR)igamecx_guest_window_base, fa = 0;
+    int ret = igamecx_unaligned_write_policy( gb + (UINT32)base, size, &fa, status );
+    if (ret == 2) *fault_addr = (UINT32)(fa - gb);
+    return ret;
+}
+
 NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack )
 {
     NTSTATUS ret = STATUS_ACCESS_VIOLATION;
@@ -4553,6 +7040,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     void *addr = (void *)rec->ExceptionInformation[1];
     char *page = ROUND_ADDR( addr, host_page_mask );
     BYTE vprot;
+
+    if (err == EXCEPTION_EXECUTE_FAULT)
+    {
+        static unsigned long igx_vhfx;
+        if (++igx_vhfx <= 24)
+            fprintf( stderr, "[iGameCX VHF-EXEC] n=%lu addr=%p page=%p\n", igx_vhfx, addr, page );
+    }
 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
@@ -4576,6 +7070,12 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             ret = STATUS_GUARD_PAGE_VIOLATION;
         }
         else ret = grow_thread_stack( data, page, &stack_info );
+    }
+    else if (err == EXCEPTION_WRITE_FAULT && g_igx_fex_smc_write_fault_fn &&
+             (get_page_vprot( addr ) & (VPROT_WRITE | VPROT_WRITECOPY)) &&
+             g_igx_fex_smc_write_fault_fn( (UINT_PTR)addr ))
+    {
+        ret = STATUS_SUCCESS;
     }
     else if (err == EXCEPTION_WRITE_FAULT)
     {
@@ -4613,11 +7113,46 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             ret = STATUS_SUCCESS;
         }
     }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (ret == STATUS_ACCESS_VIOLATION && igamecx_wx_oscillation_recover( page, addr, err ))
+        ret = STATUS_SUCCESS;
+#endif
     mutex_unlock( &virtual_mutex );
     rec->ExceptionCode = ret;
     return ret;
 }
 
+
+static int igx_module_for_addr( const void *addr, char *out, size_t outlen, ULONG_PTR *offset )
+{
+    const PEB_LDR_DATA *ldr;
+    const LIST_ENTRY *head, *entry;
+    unsigned int guard = 0;
+
+    if (!peb || !(ldr = peb->LdrData)) return 0;
+    head = &ldr->InMemoryOrderModuleList;
+    for (entry = head->Flink; entry && entry != head && guard++ < 512; entry = entry->Flink)
+    {
+        const LDR_DATA_TABLE_ENTRY *mod =
+            CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks );
+        const char *base = mod->DllBase;
+        unsigned int i, n;
+
+        if (!base || !mod->SizeOfImage) continue;
+        if ((const char *)addr < base || (const char *)addr >= base + mod->SizeOfImage) continue;
+        n = mod->BaseDllName.Length / sizeof(WCHAR);
+        if (n >= outlen) n = (unsigned int)outlen - 1;
+        for (i = 0; i < n; i++)
+        {
+            WCHAR c = mod->BaseDllName.Buffer[i];
+            out[i] = (c && c < 0x80) ? (char)c : '?';
+        }
+        out[n] = 0;
+        *offset = (ULONG_PTR)((const char *)addr - base);
+        return 1;
+    }
+    return 0;
+}
 
 /***********************************************************************
  *           virtual_setup_exception
@@ -4641,6 +7176,38 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
     }
 
     stack -= size;
+
+    {
+        static __thread void *igx_last_xcpt_addr;
+        static __thread unsigned igx_xcpt_reps;
+        static __thread unsigned long igx_xcpt_total;
+        igx_xcpt_total++;
+        if (rec->ExceptionAddress == igx_last_xcpt_addr) igx_xcpt_reps++;
+        else { igx_xcpt_reps = 0; igx_last_xcpt_addr = rec->ExceptionAddress; }
+        static int igx_xcpt_trace = -1;
+        if (igx_xcpt_trace < 0) igx_xcpt_trace = getenv( "IGAMECX_XCPT_TRACE" ) ? 1 : 0;
+        if (igx_xcpt_total <= 40 || (igx_xcpt_trace && (igx_xcpt_total & (igx_xcpt_total - 1)) == 0))
+        {
+            char modname[64];
+            ULONG_PTR modoff = 0;
+            int named = igx_module_for_addr( rec->ExceptionAddress, modname, sizeof(modname), &modoff );
+
+            fprintf( stderr, "[iGameCX XCPT] n=%lu code=0x%08x addr=%p (%s+0x%lx) acc=%lu fault_ea=%p sp=%p limit=%p reps=%u\n",
+                     igx_xcpt_total, (unsigned)rec->ExceptionCode, rec->ExceptionAddress,
+                     named ? modname : "?", named ? (unsigned long)modoff : 0UL,
+                     (rec->NumberParameters >= 1) ? (unsigned long)rec->ExceptionInformation[0] : 0,
+                     (void *)((rec->NumberParameters >= 2) ? rec->ExceptionInformation[1] : 0),
+                     stack, stack_info.limit, igx_xcpt_reps );
+        }
+        if (igx_xcpt_reps == 512)
+        {
+            ERR( "iGameCX XCPT-CASCADE: fault re-delivered 512x with no progress — "
+                 "code=0x%08x addr=%p sp=%p (stack %p-%p-%p); aborting thread (exception-in-handler loop)\n",
+                 (unsigned)rec->ExceptionCode, rec->ExceptionAddress, stack,
+                 stack_info.start, stack_info.limit, stack_info.end );
+            abort_thread(1);
+        }
+    }
 
     if (stack < stack_info.start + host_page_size)
     {
@@ -4709,14 +7276,123 @@ unsigned int virtual_locked_server_call( void *req_ptr )
     if (!size) return wine_server_call( req_ptr );
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!(ret = check_write_access( addr, size, &has_write_watch )))
+    ret = check_write_access( addr, size, &has_write_watch );
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (ret == STATUS_INVALID_USER_BUFFER)
+    {
+        char *aligned = (char *)ROUND_ADDR( addr, host_page_mask );
+        size_t aligned_size = ROUND_SIZE( addr, size, host_page_mask );
+        BOOL all_zero = TRUE;
+        for (size_t i = 0; i < aligned_size; i += host_page_size)
+        {
+            if (get_host_page_vprot( aligned + i ))
+            {
+                all_zero = FALSE;
+                break;
+            }
+        }
+        if (all_zero
+            && (((size_t)aligned + aligned_size) >> page_shift) <= pages_vprot_size << pages_vprot_shift
+            && alloc_pages_vprot( aligned, aligned_size ))
+        {
+            set_page_vprot( aligned, aligned_size,
+                            VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+            if (getenv( "IGAMECX_PIPE_VPROT_TRACE" ))
+                fprintf( stderr,
+                         "[iGameCX P6-15 vprot-populate] addr=%p size=%u "
+                         "aligned=%p span=%lu — vprot bytes were all-zero, "
+                         "populating with READ|WRITE|COMMITTED and retrying\n",
+                         addr, (unsigned)size, aligned, (unsigned long)aligned_size );
+            ret = check_write_access( addr, size, &has_write_watch );
+        }
+    }
+#endif
+    if (ret)
+    {
+        if (getenv( "IGAMECX_PIPE_VPROT_TRACE" ))
+        {
+            char *p_addr = (char *)addr;
+            char *p_aligned = (char *)ROUND_ADDR( p_addr, host_page_mask );
+            size_t p_size = ROUND_SIZE( p_addr, size, host_page_mask );
+            fprintf( stderr,
+                     "[iGameCX P6-15 vprot-trace] virtual_locked_server_call fail: "
+                     "addr=%p size=%u aligned=%p span=%lu (%lu host pages)\n",
+                     addr, (unsigned)size, p_aligned,
+                     (unsigned long)p_size, (unsigned long)(p_size / host_page_size) );
+            for (size_t i = 0; i < p_size; i += host_page_size)
+            {
+                char *page = p_aligned + i;
+                size_t pidx = (size_t)page >> page_shift;
+#ifdef _WIN64
+                size_t L1 = pidx >> pages_vprot_shift;
+                size_t L2 = pidx & pages_vprot_mask;
+                BYTE *L1ptr = (L1 < pages_vprot_size) ? pages_vprot[L1] : NULL;
+                fprintf( stderr,
+                         "[iGameCX P6-15 vprot-trace]   host_page=%p pidx=0x%lx "
+                         "L1=%lu L1_in_range=%d L1ptr=%p\n",
+                         page, (unsigned long)pidx,
+                         (unsigned long)L1, (int)(L1 < pages_vprot_size),
+                         L1ptr );
+                if (L1ptr)
+                {
+                    for (size_t j = 0; j < host_page_size / page_size; j++)
+                    {
+                        BYTE vp = L1ptr[L2 + j];
+                        fprintf( stderr,
+                                 "[iGameCX P6-15 vprot-trace]     wine_page %lu @%p vprot=0x%02x"
+                                 " %s%s%s%s%s%s\n",
+                                 (unsigned long)j, page + j * page_size, vp,
+                                 (vp & 0x01) ? "R" : "-",
+                                 (vp & 0x02) ? "W" : "-",
+                                 (vp & 0x04) ? "X" : "-",
+                                 (vp & 0x08) ? "Wc" : "-",
+                                 (vp & 0x10) ? "G" : "-",
+                                 (vp & 0x40) ? "Wt" : "-" );
+                    }
+                }
+#endif
+            }
+        }
+        if (getenv( "IGAMECX_PIPE_BYPASS_WRITE_CHECK" ))
+        {
+            fprintf( stderr,
+                     "[iGameCX P6-14] virtual_locked_server_call bypass: addr=%p size=%u "
+                     "would-be ret=0x%x (= STATUS_INVALID_USER_BUFFER); calling server anyway\n",
+                     addr, (unsigned)size, ret );
+            ret = server_call_unlocked( req );
+            if (has_write_watch) update_write_watches( addr, size, wine_server_reply_size( req ));
+        }
+        else memset( &req->u.reply, 0, sizeof(req->u.reply) );
+    }
+    else
     {
         ret = server_call_unlocked( req );
         if (has_write_watch) update_write_watches( addr, size, wine_server_reply_size( req ));
     }
-    else memset( &req->u.reply, 0, sizeof(req->u.reply) );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return ret;
+}
+
+
+static BOOL igamecx_smc_release_range( void *base, size_t size )
+{
+    char *addr, *end;
+    BOOL released = FALSE;
+
+    if (!g_igx_fex_smc_write_fault_fn || !size) return FALSE;
+    addr = ROUND_ADDR( base, host_page_mask );
+    end  = (char *)base + size;
+    for (; addr < end; addr += host_page_size)
+        if (g_igx_fex_smc_write_fault_fn( (UINT_PTR)addr )) released = TRUE;
+    if (released)
+    {
+        static unsigned int seen;
+        if (seen < 32)
+            ERR( "iGameCX P6-155: kernel write into FEX-protected guest memory at %p+%u "
+                 "(EFAULT #%u) — released the SMC protection and retrying\n",
+                 base, (unsigned int)size, ++seen );
+    }
+    return released;
 }
 
 
@@ -4730,6 +7406,11 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
     int err = EFAULT;
 
     ssize_t ret = read( fd, addr, size );
+    if (ret == -1 && errno == EFAULT && igamecx_smc_release_range( addr, size ))
+    {
+        ret = read( fd, addr, size );
+        if (ret != -1) return ret;
+    }
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -4755,6 +7436,11 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
     int err = EFAULT;
 
     ssize_t ret = pread( fd, addr, size, offset );
+    if (ret == -1 && errno == EFAULT && igamecx_smc_release_range( addr, size ))
+    {
+        ret = pread( fd, addr, size, offset );
+        if (ret != -1) return ret;
+    }
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -4781,6 +7467,18 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
     int err = EFAULT;
 
     ssize_t ret = recvmsg( fd, hdr, flags );
+    if (ret == -1 && errno == EFAULT && g_igx_fex_smc_write_fault_fn)
+    {
+        BOOL released = FALSE;
+        for (i = 0; i < hdr->msg_iovlen; i++)
+            if (igamecx_smc_release_range( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len ))
+                released = TRUE;
+        if (released)
+        {
+            ret = recvmsg( fd, hdr, flags );
+            if (ret != -1) return ret;
+        }
+    }
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -4827,6 +7525,7 @@ BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size )
 {
     if (!size) return TRUE;
     if (!ptr) return FALSE;
+    if (igx_guest_range_scattered( ptr, size )) return TRUE;
 
     __TRY
     {
@@ -4861,6 +7560,7 @@ BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size )
 {
     if (!size) return TRUE;
     if (!ptr) return FALSE;
+    if (igx_guest_range_scattered( ptr, size )) return TRUE;
 
     __TRY
     {
@@ -4905,7 +7605,11 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
     {
         if (!(view->protect & VPROT_SYSTEM))
         {
-            while (bytes_read < size && (get_unix_prot( get_host_page_vprot( addr )) & PROT_READ))
+            if (igx_guest_range_scattered( addr, size ))
+            {
+                if (igx_guest_copy_between( buffer, addr, size ) == 0) bytes_read = size;
+            }
+            else while (bytes_read < size && (get_unix_prot( get_host_page_vprot( addr )) & PROT_READ))
             {
                 SIZE_T block_size = min( size - bytes_read, host_page_size - ((UINT_PTR)addr & host_page_mask) );
                 memcpy( buffer, addr, block_size );
@@ -4939,7 +7643,10 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!(ret = check_write_access( addr, size, &has_write_watch )))
     {
-        memcpy( addr, buffer, size );
+        if (igx_guest_range_scattered( addr, size ))
+            igx_guest_copy_between( addr, buffer, size );
+        else
+            memcpy( addr, buffer, size );
         if (has_write_watch) update_write_watches( addr, size, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -5091,6 +7798,15 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     else if (type & MEM_RESET)
     {
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        else if (igx_probe_live_stack_overlap_vc( "MEM_RESET-MADV_DONTNEED", base, size ))
+        {
+            char b[128]; int n = snprintf( b, sizeof(b),
+                "[iGameCX STACK-GUARD] BLOCKED MEM_RESET/MADV_DONTNEED over live stack base=%p size=0x%zx\n",
+                base, (size_t)size );
+            (void)!write( 2, b, n );
+        }
+#endif
         else madvise( base, size, MADV_DONTNEED );
     }
     else  /* commit the pages */
@@ -5191,7 +7907,67 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
     else
         limit = 0;
 
-    return allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
+    if (igamecx_hybrid_window_candidate( *ret, zero_bits, *size_ptr, type, protect ))
+    {
+        static UINT64 igx_win_cursor = IGX_HYBRID_WIN_LO;
+        UINT64 step = ((UINT64)*size_ptr + granularity_mask) & ~(UINT64)granularity_mask;
+        UINT64 wbase = __atomic_fetch_add( &igx_win_cursor, step, __ATOMIC_RELAXED );
+        if (wbase + step <= IGX_HYBRID_WIN_HI)
+        {
+            PVOID addr = (PVOID)(UINT_PTR)wbase;
+            SIZE_T wsize = *size_ptr;
+            NTSTATUS wst = allocate_virtual_memory( &addr, &wsize, type | MEM_RESERVE, protect, 0, 0, 0, 0 );
+            fprintf( stderr, "[iGameCX C-scatter HYBRID] window place base=%p size=0x%llx st=0x%x\n",
+                     addr, (unsigned long long)wsize, (unsigned)wst );
+            if (!wst)
+            {
+                extern void igamecx_softmmu_scatter_if_tagged( UINT64 base, UINT64 size );
+                *ret = addr;
+                *size_ptr = wsize;
+                igamecx_softmmu_scatter_if_tagged( (UINT64)(UINT_PTR)addr, (UINT64)wsize );
+                igamecx_softmmu_scatter_bulk( (UINT64)(UINT_PTR)addr, (UINT64)wsize, type, TRUE );
+                return wst;
+            }
+        }
+    }
+
+    {
+        static int g_p635vtinit = 0;
+        static int g_p635vt = 0;
+        if (!g_p635vtinit) {
+            const char *e = getenv("IGAMECX_P6_635_VIRTUAL_TRACE");
+            g_p635vt = (e && *e && *e != '0') ? 1 : 0;
+            g_p635vtinit = 1;
+            if (g_p635vt)
+                fprintf(stderr, "[iGameCX P6-635] NtAllocateVirtualMemory trace enabled\n");
+        }
+        if (g_p635vt) {
+            PVOID req_base = *ret;
+            SIZE_T req_size = *size_ptr;
+            NTSTATUS st = allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
+            fprintf(stderr,
+                    "[iGameCX P6-635-NtAVM] req_base=%p req_size=0x%lx type=0x%x prot=0x%x -> base=%p size=0x%lx status=0x%x\n",
+                    req_base, (unsigned long)req_size, type, protect,
+                    *ret, (unsigned long)*size_ptr, st);
+            if (!st && IGX_PROT_IS_EXEC( protect ))
+                igamecx_register_exec_range_if_ready( (UINT_PTR)*ret, *size_ptr, 2 | (IGX_PROT_IS_EXEC_WRITE( protect ) ? 1 : 0) );
+            return st;
+        }
+    }
+
+    {
+        PVOID igx_req_base = *ret;
+        NTSTATUS st = allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
+        if (!st && IGX_PROT_IS_EXEC( protect ))
+            igamecx_register_exec_range_if_ready( (UINT_PTR)*ret, *size_ptr, 2 | (IGX_PROT_IS_EXEC_WRITE( protect ) ? 1 : 0) );
+        if (!st && !IGX_PROT_IS_EXEC( protect ))
+        {
+            extern void igamecx_softmmu_scatter_if_tagged( UINT64 base, UINT64 size );
+            igamecx_softmmu_scatter_if_tagged( (UINT64)(UINT_PTR)*ret, (UINT64)*size_ptr );
+            igamecx_softmmu_scatter_bulk( (UINT64)(UINT_PTR)*ret, (UINT64)*size_ptr, type, !igx_req_base );
+        }
+        return st;
+    }
 }
 
 
@@ -5345,6 +8121,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     unsigned int status = STATUS_SUCCESS;
     LPVOID addr = *addr_ptr;
     SIZE_T size = *size_ptr;
+    UINT_PTR igx_inval_base = 0, igx_inval_size = 0;
 
     TRACE("%p %p %08lx %x\n", process, addr, size, type );
 
@@ -5395,13 +8172,19 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     else switch (type)
     {
     case MEM_DECOMMIT:
+        igx_inval_base = (UINT_PTR)(size ? base : view->base);
+        igx_inval_size = size ? size : view->size;
         status = decommit_pages( view, base, size );
         break;
     case MEM_RELEASE:
         if (!size) size = view->size;
+        igx_inval_base = (UINT_PTR)base;
+        igx_inval_size = size;
         status = free_pages( view, base, size );
         break;
     case MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER:
+        igx_inval_base = (UINT_PTR)base;
+        igx_inval_size = size;
         status = free_pages_preserve_placeholder( view, base, size );
         break;
     case MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS:
@@ -5421,6 +8204,8 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         *size_ptr = size;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (status == STATUS_SUCCESS && igx_inval_size)
+        igamecx_invalidate_managed_code_range( igx_inval_base, igx_inval_size );
     return status;
 }
 
@@ -5440,6 +8225,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     SIZE_T size = *size_ptr;
     LPVOID addr = *addr_ptr;
     DWORD old;
+    UINT_PTR igx_inval_base = 0, igx_inval_size = 0;
+    BOOL igx_dynamic_view = FALSE;
 
     TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
 
@@ -5479,6 +8266,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 
     if ((view = find_view( base, size )))
     {
+        igx_dynamic_view = is_view_valloc( view );
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
@@ -5498,6 +8286,19 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         *addr_ptr = base;
         *size_ptr = size;
         *old_prot = old;
+        igx_inval_base = (UINT_PTR)base;
+        igx_inval_size = size;
+        if (igx_inval_size)
+            igamecx_invalidate_managed_code_range( igx_inval_base, igx_inval_size );
+        if (IGX_PROT_IS_EXEC( new_prot ) &&
+            (!igamecx_guest_window_base || igx_dynamic_view))
+        {
+            igamecx_register_exec_range_if_ready( (UINT_PTR)base, size, 2 | (IGX_PROT_IS_EXEC_WRITE( new_prot ) ? 1 : 0) );
+            if (igx_guest_range_scattered( base, size ))
+                fprintf( stderr, "[iGameCX C-scatter GUARD] EXEC protect on SCATTERED range %p+0x%zx — "
+                         "unsupported until M5 frontend fetch; exclude this allocation from the scatter tier\n",
+                         base, (size_t)size );
+        }
     }
     else *old_prot = PAGE_NOACCESS;
     return status;
@@ -6232,22 +9033,79 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
 }
 
 
+static const char *igx_obj_sec_name( HANDLE h )
+{
+    int i, n = __atomic_load_n( &igx_obj_nsecs, __ATOMIC_ACQUIRE );
+    for (i = 0; i < n; i++) if (igx_obj_secs[i].h == h) return igx_obj_secs[i].name;
+    return NULL;
+}
+
 /***********************************************************************
  *             NtMapViewOfSection   (NTDLL.@)
  *             ZwMapViewOfSection   (NTDLL.@)
  */
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+NTSTATUS WINAPI igamecx_NtMapViewOfSection_real(
+    HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+    SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
+    SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect );
+
+__attribute__((visibility("default")))
+NTSTATUS WINAPI igamecx_NtMapViewOfSection_apple(
+    HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+    SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
+    SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect )
+{
+    return igamecx_NtMapViewOfSection_real( handle, process, addr_ptr, zero_bits,
+                                            commit_size, offset_ptr, size_ptr,
+                                            inherit, alloc_type, protect );
+}
+
+__asm__(
+    ".text\n"
+    ".globl _NtMapViewOfSection\n"
+    ".globl _ZwMapViewOfSection\n"
+    "_NtMapViewOfSection:\n"
+    "_ZwMapViewOfSection:\n"
+    "    sub sp, sp, #32\n"
+    "    stp x29, x30, [sp, #16]\n"
+    "    add x29, sp, #16\n"
+    "    ldr w8, [sp, #32]\n"
+    "    ldr w9, [sp, #40]\n"
+    "    str w8, [sp, #0]\n"
+    "    str w9, [sp, #4]\n"
+    "    bl _igamecx_NtMapViewOfSection_real\n"
+    "    ldp x29, x30, [sp, #16]\n"
+    "    add sp, sp, #32\n"
+    "    ret\n"
+);
+
+NTSTATUS WINAPI igamecx_NtMapViewOfSection_real(
+    HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
+    SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
+    SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect )
+#else
 NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_ptr, ULONG_PTR zero_bits,
                                     SIZE_T commit_size, const LARGE_INTEGER *offset_ptr, SIZE_T *size_ptr,
                                     SECTION_INHERIT inherit, ULONG alloc_type, ULONG protect )
+#endif
 {
     unsigned int res;
     SIZE_T mask = granularity_mask;
     LARGE_INTEGER offset;
+    const char *igx_nm;
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
 
     TRACE("handle=%p process=%p addr=%p off=%s size=0x%lx alloc_type=0x%x access=0x%x\n",
           handle, process, *addr_ptr, wine_dbgstr_longlong(offset.QuadPart), *size_ptr, alloc_type, protect );
+
+    igx_nm = igx_obj_trace_mode() ? igx_obj_sec_name( handle ) : NULL;
+    if (igx_nm)
+        fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSection ENTER h=%p name=%s addr=%p size=0x%lx atype=%x prot=%x\n",
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 handle, igx_nm, *addr_ptr, (unsigned long)*size_ptr, alloc_type, protect );
 
     /* Check parameters */
     if (zero_bits > 21 && zero_bits < 32)
@@ -6304,11 +9162,22 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
             *addr_ptr = wine_server_get_ptr( result.map_view.addr );
             *size_ptr = result.map_view.size;
         }
+        if (igx_nm)
+            fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSection RET(apc) h=%p name=%s ret=%08x base=%p size=0x%lx\n",
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                     handle, igx_nm, (unsigned int)result.map_view.status, *addr_ptr, (unsigned long)*size_ptr );
         return result.map_view.status;
     }
 
-    return virtual_map_section( handle, addr_ptr, 0, get_zero_bits_limit( zero_bits ), commit_size,
-                                offset_ptr, size_ptr, alloc_type, protect, 0 );
+    res = virtual_map_section( handle, addr_ptr, 0, get_zero_bits_limit( zero_bits ), commit_size,
+                               offset_ptr, size_ptr, alloc_type, protect, 0 );
+    if (igx_nm || (igx_obj_trace_mode() == 1 && res))
+        fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSection RET h=%p name=%s ret=%08x base=%p size=0x%lx\n",
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 handle, igx_nm ? igx_nm : "?", res, *addr_ptr, (unsigned long)*size_ptr );
+    return res;
 }
 
 /***********************************************************************
@@ -6326,6 +9195,13 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
     unsigned int status;
     SIZE_T mask = granularity_mask;
     LARGE_INTEGER offset;
+    const char *igx_nm = igx_obj_trace_mode() ? igx_obj_sec_name( handle ) : NULL;
+
+    if (igx_nm)
+        fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSectionEx ENTER h=%p name=%s addr=%p size=0x%lx atype=%x prot=%x\n",
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 handle, igx_nm, *addr_ptr, (unsigned long)*size_ptr, alloc_type, protect );
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
 
@@ -6382,11 +9258,22 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
             *addr_ptr = wine_server_get_ptr( result.map_view_ex.addr );
             *size_ptr = result.map_view_ex.size;
         }
+        if (igx_nm)
+            fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSectionEx RET(apc) h=%p name=%s ret=%08x base=%p size=0x%lx\n",
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                     (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                     handle, igx_nm, (unsigned int)result.map_view_ex.status, *addr_ptr, (unsigned long)*size_ptr );
         return result.map_view_ex.status;
     }
 
-    return virtual_map_section( handle, addr_ptr, limit_low, limit_high, 0,
-                                offset_ptr, size_ptr, alloc_type, protect, machine );
+    status = virtual_map_section( handle, addr_ptr, limit_low, limit_high, 0,
+                                  offset_ptr, size_ptr, alloc_type, protect, machine );
+    if (igx_nm || (igx_obj_trace_mode() == 1 && status))
+        fprintf( stderr, "[iGameCX OBJ] p%04x t%04x NtMapViewOfSectionEx RET h=%p name=%s ret=%08x base=%p size=0x%lx\n",
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
+                 (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 handle, igx_nm ? igx_nm : "?", status, *addr_ptr, (unsigned long)*size_ptr );
+    return status;
 }
 
 
@@ -6400,6 +9287,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     struct file_view *view;
     unsigned int status = STATUS_NOT_MAPPED_VIEW;
     sigset_t sigset;
+    UINT_PTR igx_unmap_inval_base = 0, igx_unmap_inval_size = 0;
 
     if (process != NtCurrentProcess())
     {
@@ -6445,6 +9333,9 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     SERVER_END_REQ;
     if (!status)
     {
+        igx_unmap_inval_base = (UINT_PTR)view->base;
+        igx_unmap_inval_size = view->size;
+        igamecx_retire_managed_image_range( igx_unmap_inval_base, igx_unmap_inval_size );
         if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
         if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
         else delete_view( view );
@@ -6452,6 +9343,8 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     else FIXME( "failed to unmap %p %x\n", view->base, status );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (igx_unmap_inval_size)
+        igamecx_invalidate_managed_code_range( igx_unmap_inval_base, igx_unmap_inval_size );
     return status;
 }
 
@@ -6710,6 +9603,33 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
 }
 
 
+static int igamecx_process_handle_is_self( HANDLE process )
+{
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *e = getenv( "IGAMECX_RPM_SELF_INPROC" );
+        enabled = (e && !strcmp( e, "0" )) ? 0 : 1;
+    }
+    if (enabled)
+    {
+        static __thread HANDLE cache_h;
+        static __thread int    cache_v;
+        PROCESS_BASIC_INFORMATION pbi;
+
+        if (process == cache_h) return cache_v;
+        cache_v = (!NtQueryInformationProcess( process, ProcessBasicInformation, &pbi, sizeof(pbi), NULL )
+                   && pbi.UniqueProcessId == NtCurrentTeb()->ClientId.UniqueProcess);
+        cache_h = process;
+        return cache_v;
+    }
+#endif
+    (void)process;
+    return 0;
+}
+
+
 /***********************************************************************
  *             NtReadVirtualMemory   (NTDLL.@)
  *             ZwReadVirtualMemory   (NTDLL.@)
@@ -6738,8 +9658,48 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
         }
         __ENDTRY
     }
+    else if (igamecx_process_handle_is_self( process ))
+    {
+        __TRY
+        {
+            memmove( buffer, addr, size );
+            status = STATUS_SUCCESS;
+        }
+        __EXCEPT
+        {
+            status = STATUS_PARTIAL_COPY;
+            size = 0;
+        }
+        __ENDTRY
+    }
     else
     {
+        static int igx_rpm_trace = -1;
+        if (igx_rpm_trace < 0) igx_rpm_trace = getenv( "IGAMECX_RPM_TRACE" ) ? 1 : 0;
+        if (igx_rpm_trace)
+        {
+            static __thread const void *igx_ring_a[3];
+            static __thread SIZE_T      igx_ring_s[3];
+            static __thread unsigned    igx_ring_i;
+            static __thread unsigned    igx_reps;
+            static __thread unsigned long igx_total;
+            unsigned slot = igx_ring_i % 3;
+            int same = (igx_ring_a[slot] == addr && igx_ring_s[slot] == size);
+            igx_ring_a[slot] = addr; igx_ring_s[slot] = size; igx_ring_i++;
+            igx_total++;
+            unsigned tid = (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+            if (igx_total <= 400 || (igx_total & (igx_total - 1)) == 0)
+                fprintf( stderr, "[iGameCX RPM] t%04x h=%p addr=%p size=%zx n=%lu\n",
+                         tid, process, addr, (size_t)size, igx_total );
+            if (same)
+            {
+                if (++igx_reps == 64)
+                    fprintf( stderr, "[iGameCX RPM-STALL] t%04x non-forward-progress "
+                             "addr[0]=%p addr[1]=%p addr[2]=%p size=%zx reps>=64\n",
+                             tid, igx_ring_a[0], igx_ring_a[1], igx_ring_a[2], (size_t)size );
+            }
+            else igx_reps = 0;
+        }
         SERVER_START_REQ( read_process_memory )
         {
             req->handle = wine_server_obj_handle( process );
@@ -6748,6 +9708,22 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
             if ((status = wine_server_call( req ))) size = 0;
         }
         SERVER_END_REQ;
+        if (igx_rpm_trace && !status && size >= 8)
+        {
+            static __thread unsigned igx_dumped;
+            static __thread unsigned long igx_seen;
+            igx_seen++;
+            if (igx_dumped < 30 || igx_seen > 55)
+            {
+                const unsigned long long *w = buffer;
+                unsigned nwords = size / 8; if (nwords > 6) nwords = 6;
+                igx_dumped++;
+                fprintf( stderr, "[iGameCX RPM-BYTES] n=%lu addr=%p sz=%zx w=[", igx_seen, addr, (size_t)size );
+                for (unsigned k = 0; k < nwords; k++)
+                    fprintf( stderr, "%llx%s", w[k], k + 1 < nwords ? " " : "" );
+                fprintf( stderr, "]\n" );
+            }
+        }
     }
     if (bytes_read) *bytes_read = size;
     return status;
@@ -6925,6 +9901,10 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
  */
 NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T size )
 {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (handle == GetCurrentProcess() && addr && size)
+        igamecx_invalidate_managed_code_range( (UINT_PTR)addr, size );
+#endif
 #if defined(__x86_64__) || defined(__i386__)
     /* no-op */
 #elif defined(HAVE___CLEAR_CACHE)

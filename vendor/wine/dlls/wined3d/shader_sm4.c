@@ -2089,10 +2089,13 @@ static HRESULT shader_dxbc_process_section(struct wined3d_shader *shader, unsign
 }
 
 HRESULT wined3d_shader_extract_from_dxbc(struct wined3d_shader *shader,
+        enum wined3d_shader_type shader_type, enum wined3d_feature_level feature_level,
         unsigned int max_shader_version, enum vkd3d_shader_source_type *source_type)
 {
     const struct vkd3d_shader_code dxbc = {.code = shader->byte_code, .size = shader->byte_code_size};
     struct vkd3d_shader_dxbc_desc dxbc_desc;
+    static unsigned int failure_count;
+    HRESULT section_hr = S_OK;
     HRESULT hr = WINED3D_OK;
     unsigned int i;
     int ret;
@@ -2106,15 +2109,39 @@ HRESULT wined3d_shader_extract_from_dxbc(struct wined3d_shader *shader,
     for (i = 0; i < dxbc_desc.section_count; ++i)
     {
         if (FAILED(hr = shader_dxbc_process_section(shader, max_shader_version, source_type, &dxbc_desc.sections[i])))
+        {
+            section_hr = hr;
             break;
+        }
     }
-    vkd3d_shader_free_dxbc(&dxbc_desc);
 
     if (!shader->function)
         hr = E_INVALIDARG;
 
     if (FAILED(hr))
+    {
+        if (TRACE_ON(d3d_shader) && __atomic_fetch_add(&failure_count, 1, __ATOMIC_RELAXED) < 2)
+        {
+            unsigned int j;
+
+            WARN("IGAMECX_DXBC_SECTION_DIAG shader %p stage %s bytes %#x feature_level %#x max_version %u sections %u section_hr %#lx function %p final_hr %#lx reason %s.\n",
+                    shader, debug_shader_type(shader_type), shader->byte_code_size,
+                    feature_level, max_shader_version, (unsigned int)dxbc_desc.section_count, section_hr,
+                    shader->function, hr, FAILED(section_hr) ? "section_error" : "no_selected_function");
+            for (j = 0; j < dxbc_desc.section_count; ++j)
+            {
+                const struct vkd3d_shader_dxbc_section_desc *section = &dxbc_desc.sections[j];
+                HRESULT section_result = j == i && FAILED(section_hr) ? section_hr : S_OK;
+
+                WARN("IGAMECX_DXBC_SECTION_DIAG section %u tag %s size %#llx processed_hr %#lx selected_after_all %u.\n",
+                        j, debugstr_fourcc(section->tag), (unsigned long long)section->data.size, section_result,
+                        shader->function != NULL);
+            }
+        }
         WARN("Failed to parse DXBC, hr %#lx.\n", hr);
+    }
+
+    vkd3d_shader_free_dxbc(&dxbc_desc);
 
     return hr;
 }

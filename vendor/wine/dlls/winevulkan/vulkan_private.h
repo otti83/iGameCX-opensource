@@ -27,6 +27,14 @@
 
 #include "wine/rbtree.h"
 
+#ifdef WINE_UNIX_LIB
+#include "wine/igamecx_guest_ptr.h"
+#undef UlongToPtr
+#define UlongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+#endif
+
 extern const struct vulkan_funcs *vk_funcs;
 
 struct wine_instance

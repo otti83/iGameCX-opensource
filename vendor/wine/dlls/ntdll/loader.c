@@ -36,12 +36,23 @@
 #include "ntdll_misc.h"
 #include "ddk/ntddk.h"
 #include "ddk/wdm.h"
+#include "winsock2.h"
+#include "ws2ipdef.h"
+#include "iphlpapi.h"
+#include "netioapi.h"
+#include "iptypes.h"
+#define __WINE_INIT_NPI_MODULEID
+#include "netiodef.h"
+#undef __WINE_INIT_NPI_MODULEID
+#include "wine/nsi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(module);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 WINE_DECLARE_DEBUG_CHANNEL(snoop);
 WINE_DECLARE_DEBUG_CHANNEL(loaddll);
 WINE_DECLARE_DEBUG_CHANNEL(imports);
+
+static DWORD igamecx_initial_process_thread_id;
 
 #ifdef _WIN64
 #define DEFAULT_SECURITY_COOKIE_64  (((ULONGLONG)0x00002b99 << 32) | 0x2ddfa232)
@@ -165,6 +176,42 @@ static RTL_CRITICAL_SECTION_DEBUG critsect_debug =
       0, 0, { (DWORD_PTR)(__FILE__ ": loader_section") }
 };
 static RTL_CRITICAL_SECTION loader_section = { &critsect_debug, -1, 0, 0, 0, 0 };
+
+struct igx_loader_phase { DWORD tid; void *module; UINT reason; };
+struct igx_loader_phase igx_loader_phase_tbl[256];
+void igx_loader_phase_note( void *module, UINT reason )
+{
+    DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    struct igx_loader_phase *p = &igx_loader_phase_tbl[ (tid >> 2) & 255 ];
+    p->tid = tid; p->module = module; p->reason = reason;
+}
+DWORD igx_loader_lock_owner( void )
+{
+    return HandleToULong( loader_section.OwningThread );
+}
+void *igx_loader_section_addr( void )
+{
+    return &loader_section;
+}
+static int igx_dllmain_trace( void )
+{
+    static int v = -1;
+    if (v == -1)
+    {
+        UNICODE_STRING n, val; WCHAR buf[8];
+        RtlInitUnicodeString( &n, L"IGAMECX_ADDR_WAIT_TRACE" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        v = (!RtlQueryEnvironmentVariable_U( NULL, &n, &val ) && val.Length == sizeof(WCHAR) && buf[0] == L'1') ? 1 : 0;
+    }
+    return v;
+}
+int igx_loader_phase_for_tid( DWORD tid, void **module, UINT *reason )
+{
+    struct igx_loader_phase *p = &igx_loader_phase_tbl[ (tid >> 2) & 255 ];
+    if (p->tid != tid) return 0;
+    *module = p->module; *reason = p->reason;
+    return 1;
+}
 
 static CRITICAL_SECTION dlldir_section;
 static CRITICAL_SECTION_DEBUG dlldir_critsect_debug =
@@ -884,8 +931,40 @@ static LDR_DEPENDENCY *find_module_dependency( LDR_DDAG_NODE *from, LDR_DDAG_NOD
 /**********************************************************************
  *	    add_module_dependency_after
  */
+static BOOL loader_dep_diag_enabled(void)
+{
+    static const UNICODE_STRING name = RTL_CONSTANT_STRING( L"IGAMECX_LOADER_DEP_DIAG" );
+    WCHAR buffer[2];
+    UNICODE_STRING value = { sizeof(buffer), sizeof(buffer), buffer };
+    BOOL enabled = !RtlQueryEnvironmentVariable_U( NULL, (UNICODE_STRING *)&name, &value ) &&
+                   value.Length == sizeof(WCHAR) && buffer[0] == '1';
+    static LONG logged;
+    if (InterlockedCompareExchange( &logged, 1, 0 ) == 0)
+    {
+        const WCHAR *image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+        ERR( "[IGX-LOADER-GATE] pid=%p image=%s effective=%u\n",
+             NtCurrentTeb()->ClientId.UniqueProcess, debugstr_w(image), enabled );
+    }
+    return enabled;
+}
+
+struct loader_dep_diag_context
+{
+    HANDLE pid, tid;
+    ULONG sequence;
+    LDR_DDAG_NODE *from, *to;
+    void *from_base, *to_base;
+    LONG before_count, after_increment_count;
+    BOOL wm_loaded;
+};
+
+static LONG loader_dep_diag_sequence;
+static LONG loader_dep_diag_records;
+static LONG loader_dep_diag_cap_marker;
+
 static BOOL add_module_dependency_after( LDR_DDAG_NODE *from, LDR_DDAG_NODE *to,
-                                         SINGLE_LIST_ENTRY *dep_after )
+                                         SINGLE_LIST_ENTRY *dep_after,
+                                         const struct loader_dep_diag_context *ctx )
 {
     LDR_DEPENDENCY *dep;
 
@@ -893,6 +972,22 @@ static BOOL add_module_dependency_after( LDR_DDAG_NODE *from, LDR_DDAG_NODE *to,
     {
         /* Dependency already exists; consume the module reference stolen from the caller */
         WINE_MODREF *wm = CONTAINING_RECORD( to->Modules.Flink, WINE_MODREF, ldr.NodeModuleLink );
+        if (ctx && loader_dep_diag_enabled() &&
+            ((wm->ldr.LoadCount != -1 && wm->ldr.LoadCount <= 1) ||
+             wm->ldr.LoadCount != ctx->after_increment_count || ctx->wm_loaded))
+        {
+            LONG slot = InterlockedIncrement( &loader_dep_diag_records );
+            if (slot <= 8)
+                ERR( "[IGX-LOADER-HANDOFF] pid=%p tid=%p seq=%lu "
+                     "from=%p/%p to=%p/%p loaded=%u before=%ld after_inc=%ld "
+                     "callee=%d ctx_match=%u existing_dep=%p dep_after=%p\n",
+                     ctx->pid, ctx->tid, ctx->sequence,
+                     ctx->from, ctx->from_base, ctx->to, ctx->to_base, ctx->wm_loaded,
+                     ctx->before_count, ctx->after_increment_count, wm->ldr.LoadCount,
+                     ctx->from == from && ctx->to == to, dep, dep_after );
+            else if (InterlockedCompareExchange( &loader_dep_diag_cap_marker, 1, 0 ) == 0)
+                ERR( "[IGX-LOADER-HANDOFF] cap_reached=1 max=8\n" );
+        }
         assert( wm->ldr.LoadCount != 1 );
         if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount--;
         return TRUE;
@@ -906,14 +1001,6 @@ static BOOL add_module_dependency_after( LDR_DDAG_NODE *from, LDR_DDAG_NODE *to,
     insert_single_list_after( &to->IncomingDependencies, NULL, &dep->dependency_from_entry );
 
     return TRUE;
-}
-
-/**********************************************************************
- *	    add_module_dependency
- */
-static BOOL add_module_dependency( LDR_DDAG_NODE *from, LDR_DDAG_NODE *to )
-{
-    return add_module_dependency_after( from, to, from->Dependencies.Tail );
 }
 
 /**********************************************************************
@@ -984,9 +1071,26 @@ static NTSTATUS find_forwarded_export( const struct import_context *imp_context,
 
     if (wm->ldr.DdagNode != node_ntdll && wm->ldr.DdagNode != node_kernel32)
     {
+        struct loader_dep_diag_context diag = {0};
+        BOOL diag_enabled = loader_dep_diag_enabled();
+        if (diag_enabled)
+        {
+            diag.pid = NtCurrentTeb()->ClientId.UniqueProcess;
+            diag.tid = NtCurrentTeb()->ClientId.UniqueThread;
+            diag.sequence = InterlockedIncrement( &loader_dep_diag_sequence );
+            diag.from = context.importer->ldr.DdagNode;
+            diag.to = wm->ldr.DdagNode;
+            diag.from_base = context.importer->ldr.DllBase;
+            diag.to_base = wm->ldr.DllBase;
+            diag.wm_loaded = wm_loaded;
+            diag.before_count = wm->ldr.LoadCount;
+        }
         /* Prepare for the callee stealing the reference */
         if (!wm_loaded && wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
-        add_module_dependency( context.importer->ldr.DdagNode, wm->ldr.DdagNode );
+        if (diag_enabled) diag.after_increment_count = wm->ldr.LoadCount;
+        add_module_dependency_after( context.importer->ldr.DdagNode, wm->ldr.DdagNode,
+                                     context.importer->ldr.DdagNode->Dependencies.Tail,
+                                     diag_enabled ? &diag : NULL );
         if (context.dynamic && wm_loaded && process_attach( wm->ldr.DdagNode, NULL ) != STATUS_SUCCESS)
         {
             ERR( "process_attach failed for forward '%s' used by %s\n",
@@ -1446,9 +1550,12 @@ static NTSTATUS fixup_imports_ilonly( WINE_MODREF *wm, LPCWSTR load_path, void *
     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
 
     assert( !wm->ldr.DdagNode->Dependencies.Tail );
-    if (!(status = load_dll( load_path, L"mscoree.dll", 0, &imp, FALSE ))
-          && !add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, NULL ))
-        status = STATUS_NO_MEMORY;
+    status = load_dll( load_path, L"mscoree.dll", 0, &imp, FALSE );
+    if (!status)
+    {
+        if (!add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, NULL, NULL ))
+            status = STATUS_NO_MEMORY;
+    }
     if (status)
     {
         ERR( "mscoree.dll not found, IL-only binary %s cannot be loaded\n",
@@ -1508,7 +1615,9 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
         if (!import_dll( wm, &imports[i], load_path, &imp ))
             status = STATUS_DLL_NOT_FOUND;
         else if (imp && imp->ldr.DdagNode != node_ntdll && imp->ldr.DdagNode != node_kernel32)
-            add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after );
+        {
+            add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after, NULL );
+        }
     }
     if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
     return status;
@@ -1680,8 +1789,23 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
     /* Skip calls for modules loaded with special load flags */
 
     if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS) return STATUS_SUCCESS;
+    igx_loader_phase_note( wm->ldr.DllBase, reason );
     if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
     if (!entry) return STATUS_SUCCESS;
+
+    if (!(wm->ldr.Flags & LDR_IMAGE_IS_DLL)
+        && module != NtCurrentTeb()->Peb->ImageBaseAddress)
+    {
+        static const UNICODE_STRING env_name =
+            RTL_CONSTANT_STRING( L"IGAMECX_RESOLVE_EXE_IMPORTS" );
+        UNICODE_STRING env_val;
+        env_val.MaximumLength = 0;
+        if (RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val )
+            != STATUS_VARIABLE_NOT_FOUND)
+        {
+            return STATUS_SUCCESS;
+        }
+    }
 
     if (TRACE_ON(relay))
     {
@@ -1694,6 +1818,9 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
     else TRACE("(%p %s,%s,%p) - CALL\n", module, debugstr_w(wm->ldr.BaseDllName.Buffer),
                reason_names[reason], lpReserved );
 
+    if ((reason == DLL_THREAD_ATTACH || reason == DLL_PROCESS_ATTACH) && igx_dllmain_trace())
+        MESSAGE( "[iGameCX DLLMAIN] ENTER tid=%04lx module=%p reason=%u entry=%p\n",
+                 HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), module, reason, entry );
     __TRY
     {
         retv = call_dll_entry_point( entry, module, reason, lpReserved );
@@ -1707,6 +1834,10 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
                       status, entry, module, reason_names[reason], lpReserved );
     }
     __ENDTRY
+
+    if ((reason == DLL_THREAD_ATTACH || reason == DLL_PROCESS_ATTACH) && igx_dllmain_trace())
+        MESSAGE( "[iGameCX DLLMAIN] RETURN tid=%04lx module=%p reason=%u retv=%d\n",
+                 HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), module, reason, retv );
 
     /* The state of the module list may have changed due to the call
        to the dll. We cannot assume that this module has not been
@@ -2178,7 +2309,15 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T 
 
     if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
         module != NtCurrentTeb()->Peb->ImageBaseAddress)
-        return STATUS_SUCCESS;
+    {
+        static const UNICODE_STRING env_name =
+            RTL_CONSTANT_STRING( L"IGAMECX_RESOLVE_EXE_IMPORTS" );
+        UNICODE_STRING env_val;
+        env_val.MaximumLength = 0;
+        if (RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val )
+            == STATUS_VARIABLE_NOT_FOUND)
+            return STATUS_SUCCESS;
+    }
 
     relocs = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
 
@@ -2283,9 +2422,24 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
 
     /* fixup imports */
 
+    int igx_resolve_exe = 0;
+    if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) &&
+        nt->OptionalHeader.Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
+        *module != NtCurrentTeb()->Peb->ImageBaseAddress)
+    {
+        static const UNICODE_STRING env_name =
+            RTL_CONSTANT_STRING( L"IGAMECX_RESOLVE_EXE_IMPORTS" );
+        UNICODE_STRING env_val;
+        env_val.MaximumLength = 0;
+        if (RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val )
+            != STATUS_VARIABLE_NOT_FOUND)
+            igx_resolve_exe = 1;
+    }
+
     if (!(flags & LDR_DONT_RESOLVE_REFS) &&
         ((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) ||
-         nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE))
+         nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE ||
+         igx_resolve_exe))
     {
         if (wm->ldr.Flags & LDR_COR_ILONLY)
             status = fixup_imports_ilonly( wm, load_path, &wm->ldr.EntryPoint );
@@ -3255,6 +3409,44 @@ done:
  *
  * Find the file (or already loaded module) for a given dll name.
  */
+static BOOL p6_102_env_enabled( const WCHAR *name )
+{
+    UNICODE_STRING val;
+    BOOL on = FALSE;
+    if (!get_env_var( name, 0, &val ))
+    {
+        on = (val.Length >= sizeof(WCHAR) && val.Buffer[0] == '1');
+        RtlFreeUnicodeString( &val );
+    }
+    return on;
+}
+
+static BOOL p6_102_sysx64_fallback_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) cached = p6_102_env_enabled( L"IGAMECX_P6_102_WOW64_SYSX64_FALLBACK" );
+    return cached;
+}
+
+static BOOL p6_102_trace_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) cached = p6_102_env_enabled( L"IGAMECX_P6_102_WOW64_TRACE" );
+    return cached;
+}
+
+static void build_sysx64_nt_name( const WCHAR *name, UNICODE_STRING *nt_name )
+{
+    static const WCHAR sysx64_dir[] = L"C:\\windows\\sysx64\\";
+    nt_name->Length = (4 + wcslen(sysx64_dir) + wcslen(name)) * sizeof(WCHAR);
+    nt_name->MaximumLength = nt_name->Length + sizeof(WCHAR);
+    nt_name->Buffer = RtlAllocateHeap( GetProcessHeap(), 0, nt_name->MaximumLength );
+    if (!nt_name->Buffer) { nt_name->Length = 0; return; }
+    wcscpy( nt_name->Buffer, L"\\??\\" );
+    wcscat( nt_name->Buffer, sysx64_dir );
+    wcscat( nt_name->Buffer, name );
+}
+
 static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNICODE_STRING *nt_name,
                                WINE_MODREF **pwm, HANDLE *mapping, SECTION_IMAGE_INFORMATION *image_info,
                                struct file_id *id, BOOL *redirected, BOOL find_loaded )
@@ -3351,6 +3543,33 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
                              &redirected, FALSE );
         system = FALSE;
     }
+
+#ifdef __x86_64__
+    if (!nts && !*pwm && image_info.Machine == IMAGE_FILE_MACHINE_ARM64 &&
+        p6_102_sysx64_fallback_enabled())
+    {
+        const WCHAR *base = nt_name.Buffer ? wcsrchr( nt_name.Buffer, '\\' ) : NULL;
+        UNICODE_STRING alt;
+        WINE_MODREF *alt_wm = NULL;
+        HANDLE alt_map = 0;
+        SECTION_IMAGE_INFORMATION alt_info;
+        struct file_id alt_id;
+
+        base = base ? base + 1 : libname;
+        build_sysx64_nt_name( base, &alt );
+        if (alt.Buffer && !open_dll_file( &alt, &alt_wm, &alt_map, &alt_info, &alt_id ))
+        {
+            if (p6_102_trace_enabled())
+                ERR( "[P6-102WOW64] redirect %s system32(ARM64) -> %s\n",
+                     debugstr_w(base), debugstr_us(&alt) );
+            if (mapping) NtClose( mapping );
+            RtlFreeUnicodeString( &nt_name );
+            nt_name = alt; mapping = alt_map; image_info = alt_info; id = alt_id;
+            *pwm = alt_wm;
+        }
+        else if (alt.Buffer) RtlFreeUnicodeString( &alt );
+    }
+#endif
 
     if (*pwm)  /* found already loaded module */
     {
@@ -4426,6 +4645,1470 @@ static void release_address_space(void)
 #endif
 }
 
+void igamecx_defer_spawn_rpcss( void )
+{
+    static LONG spawned = 0;
+    static const UNICODE_STRING env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_DEFER_RPCSS" );
+    static const WCHAR rpcss_dll_name[] = L"rpcss.exe";
+    static const WCHAR ready_evt_name[] = L"IGAMECX_RPCSS_READY";
+    static const WCHAR owner_mtx_name[] = L"IGAMECX_RPCSS_OWNER";
+    HANDLE owner_mtx = NULL;
+    int is_owner = 0;
+
+    static const UNICODE_STRING ping_env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_DEFER_RPCSS_USE_PING" );
+
+    UNICODE_STRING env_val;
+    NTSTATUS env_s;
+    HMODULE rpcss_mod = NULL;
+    HANDLE ready_evt = NULL, thread = NULL;
+    OBJECT_ATTRIBUTES evt_attr;
+    UNICODE_STRING evt_name_us;
+    UNICODE_STRING mod_name_us;
+    ANSI_STRING fn_name_inproc = RTL_CONSTANT_STRING( "igamecx_rpcss_inproc_run" );
+    ANSI_STRING fn_name_ping = RTL_CONSTANT_STRING( "igamecx_rpcss_ping_entry" );
+    ANSI_STRING *fn_name;
+    void *entry = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS s;
+    char dbg[200];
+    UNICODE_STRING ping_val;
+    int use_ping = 0;
+
+#define IGX_DEFER_LOG(s_) do { \
+        HANDLE _h = NtCurrentTeb()->Peb->ProcessParameters->hStdError; \
+        if (_h && _h != INVALID_HANDLE_VALUE) { \
+            IO_STATUS_BLOCK _io = {{0}}; \
+            SIZE_T _n = 0; while ((s_)[_n]) _n++; \
+            NtWriteFile( _h, NULL, NULL, NULL, &_io, (PVOID)(s_), (ULONG)_n, NULL, NULL ); \
+        } \
+    } while (0)
+
+    if (InterlockedExchange( &spawned, 1 )) return;
+
+    env_val.MaximumLength = 0;
+    env_s = RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val );
+    if (env_s == STATUS_VARIABLE_NOT_FOUND)
+    {
+        return;
+    }
+
+    IGX_DEFER_LOG( "[iGameCX defer-rpcss] env set, starting deferred spawn\n" );
+
+    ping_val.MaximumLength = 0;
+    if (RtlQueryEnvironmentVariable_U( NULL, &ping_env_name, &ping_val )
+        != STATUS_VARIABLE_NOT_FOUND)
+    {
+        use_ping = 1;
+    }
+    fn_name = use_ping ? &fn_name_ping : &fn_name_inproc;
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-rpcss] target=%s (USE_PING=%d)\n",
+              fn_name->Buffer, use_ping );
+    IGX_DEFER_LOG( dbg );
+
+    {
+        WCHAR dir_buf[64];
+        UNICODE_STRING dir_us;
+        OBJECT_ATTRIBUTES dir_attr;
+        HANDLE name_dir = NULL;
+        ULONG session_id = NtCurrentTeb()->Peb->SessionId;
+        int dir_len = 0;
+        static const WCHAR sess[] = L"\\Sessions\\";
+        static const WCHAR base[] = L"\\BaseNamedObjects";
+        for (const WCHAR *p = sess; *p; ++p) dir_buf[dir_len++] = *p;
+        {
+            WCHAR digits[11]; int n = 0;
+            if (session_id == 0) digits[n++] = '0';
+            else {
+                ULONG v = session_id;
+                while (v) { digits[n++] = '0' + (v % 10); v /= 10; }
+            }
+            while (n) dir_buf[dir_len++] = digits[--n];
+        }
+        for (const WCHAR *p = base; *p; ++p) dir_buf[dir_len++] = *p;
+        dir_buf[dir_len] = 0;
+
+        RtlInitUnicodeString( &dir_us, dir_buf );
+        InitializeObjectAttributes( &dir_attr, &dir_us, 0, NULL, NULL );
+        s = NtOpenDirectoryObject( &name_dir,
+                                   DIRECTORY_CREATE_OBJECT | DIRECTORY_TRAVERSE,
+                                   &dir_attr );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX defer-rpcss] NtOpenDirectoryObject(session-base session_id=%u) -> 0x%lx dir=%p\n",
+                  (unsigned)session_id, s, name_dir );
+        IGX_DEFER_LOG( dbg );
+        if (s) goto cleanup;
+
+        RtlInitUnicodeString( &evt_name_us, ready_evt_name );
+        InitializeObjectAttributes( &evt_attr, &evt_name_us, OBJ_OPENIF, name_dir, NULL );
+        s = NtCreateEvent( &ready_evt, EVENT_ALL_ACCESS, &evt_attr,
+                           NotificationEvent, FALSE );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX defer-rpcss] NtCreateEvent(IGAMECX_RPCSS_READY in session-base) -> 0x%lx evt=%p\n",
+                  s, ready_evt );
+        IGX_DEFER_LOG( dbg );
+        if (!NT_SUCCESS(s)) { NtClose( name_dir ); goto cleanup; }
+
+        {
+            UNICODE_STRING owner_us;
+            OBJECT_ATTRIBUTES owner_attr;
+            NTSTATUS os;
+            RtlInitUnicodeString( &owner_us, owner_mtx_name );
+            InitializeObjectAttributes( &owner_attr, &owner_us, OBJ_OPENIF, name_dir, NULL );
+            os = NtCreateMutant( &owner_mtx, MUTANT_ALL_ACCESS, &owner_attr, FALSE );
+            is_owner = (os == STATUS_SUCCESS);
+            snprintf( dbg, sizeof(dbg),
+                      "[iGameCX defer-rpcss] NtCreateMutant(IGAMECX_RPCSS_OWNER) -> 0x%lx is_owner=%d\n",
+                      os, is_owner );
+            IGX_DEFER_LOG( dbg );
+        }
+        NtClose( name_dir );
+
+        if (!is_owner)
+        {
+            timeout.QuadPart = -150000000LL;
+            s = NtWaitForSingleObject( ready_evt, FALSE, &timeout );
+            snprintf( dbg, sizeof(dbg),
+                      "[iGameCX defer-rpcss] non-owner READY wait -> 0x%lx (0=ready 0x102=timeout)\n",
+                      s );
+            IGX_DEFER_LOG( dbg );
+            goto cleanup;
+        }
+
+        NtResetEvent( ready_evt, NULL );
+    }
+
+    RtlInitUnicodeString( &mod_name_us, rpcss_dll_name );
+    s = LdrLoadDll( NULL, 0, &mod_name_us, &rpcss_mod );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-rpcss] LdrLoadDll(rpcss.exe) -> 0x%lx mod=%p\n",
+              s, rpcss_mod );
+    IGX_DEFER_LOG( dbg );
+    if (s || !rpcss_mod) goto cleanup;
+
+    s = LdrGetProcedureAddress( rpcss_mod, fn_name, 0, &entry );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-rpcss] LdrGetProcedureAddress(%s) -> 0x%lx entry=%p\n",
+              fn_name->Buffer, s, entry );
+    IGX_DEFER_LOG( dbg );
+    if (s || !entry) goto cleanup;
+
+    s = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                             (PRTL_THREAD_START_ROUTINE)entry, NULL,
+                             &thread, NULL );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-rpcss] RtlCreateUserThread -> 0x%lx thread=%p\n",
+              s, thread );
+    IGX_DEFER_LOG( dbg );
+    if (s || !thread) goto cleanup;
+
+    timeout.QuadPart = -100000000LL;
+    s = NtWaitForSingleObject( ready_evt, FALSE, &timeout );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-rpcss] barrier wait -> 0x%lx (0=READY 0x102=TIMEOUT)\n",
+              s );
+    IGX_DEFER_LOG( dbg );
+
+cleanup:
+    if (is_owner)
+    {
+        (void)owner_mtx;
+    }
+    else
+    {
+        if (owner_mtx) NtClose( owner_mtx );
+        if (ready_evt) NtClose( ready_evt );
+    }
+    (void)thread;
+#undef IGX_DEFER_LOG
+}
+
+
+void igamecx_defer_spawn_plugplay( void )
+{
+    static LONG spawned = 0;
+    static const UNICODE_STRING env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_PLUGPLAY_BOOTSTRAP" );
+    static const WCHAR plugplay_dll_name[] = L"plugplay.exe";
+    static const WCHAR ready_evt_name[] = L"IGAMECX_PLUGPLAY_READY";
+
+    UNICODE_STRING env_val;
+    NTSTATUS env_s;
+    HMODULE plugplay_mod = NULL;
+    HANDLE ready_evt = NULL, thread = NULL;
+    OBJECT_ATTRIBUTES evt_attr;
+    UNICODE_STRING evt_name_us;
+    UNICODE_STRING mod_name_us;
+    ANSI_STRING fn_name = RTL_CONSTANT_STRING( "igamecx_plugplay_inproc_run" );
+    void *entry = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS s;
+    char dbg[200];
+
+#define IGX_DEFER_LOG(s_) do { \
+        HANDLE _h = NtCurrentTeb()->Peb->ProcessParameters->hStdError; \
+        if (_h && _h != INVALID_HANDLE_VALUE) { \
+            IO_STATUS_BLOCK _io = {{0}}; \
+            SIZE_T _n = 0; while ((s_)[_n]) _n++; \
+            NtWriteFile( _h, NULL, NULL, NULL, &_io, (PVOID)(s_), (ULONG)_n, NULL, NULL ); \
+        } \
+    } while (0)
+
+    if (InterlockedExchange( &spawned, 1 )) return;
+
+    env_val.MaximumLength = 0;
+    env_s = RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val );
+    if (env_s == STATUS_VARIABLE_NOT_FOUND)
+        return;
+
+    IGX_DEFER_LOG( "[iGameCX defer-plugplay] env set, starting deferred spawn\n" );
+
+    {
+        WCHAR dir_buf[64];
+        UNICODE_STRING dir_us;
+        OBJECT_ATTRIBUTES dir_attr;
+        HANDLE name_dir = NULL;
+        ULONG session_id = NtCurrentTeb()->Peb->SessionId;
+        int dir_len = 0;
+        static const WCHAR sess[] = L"\\Sessions\\";
+        static const WCHAR base[] = L"\\BaseNamedObjects";
+        for (const WCHAR *p = sess; *p; ++p) dir_buf[dir_len++] = *p;
+        {
+            WCHAR digits[11]; int n = 0;
+            if (session_id == 0) digits[n++] = '0';
+            else {
+                ULONG v = session_id;
+                while (v) { digits[n++] = '0' + (v % 10); v /= 10; }
+            }
+            while (n) dir_buf[dir_len++] = digits[--n];
+        }
+        for (const WCHAR *p = base; *p; ++p) dir_buf[dir_len++] = *p;
+        dir_buf[dir_len] = 0;
+
+        RtlInitUnicodeString( &dir_us, dir_buf );
+        InitializeObjectAttributes( &dir_attr, &dir_us, 0, NULL, NULL );
+        s = NtOpenDirectoryObject( &name_dir,
+                                   DIRECTORY_CREATE_OBJECT | DIRECTORY_TRAVERSE,
+                                   &dir_attr );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX defer-plugplay] NtOpenDirectoryObject(session-base session_id=%u) -> 0x%lx dir=%p\n",
+                  (unsigned)session_id, s, name_dir );
+        IGX_DEFER_LOG( dbg );
+        if (s) goto cleanup;
+
+        RtlInitUnicodeString( &evt_name_us, ready_evt_name );
+        InitializeObjectAttributes( &evt_attr, &evt_name_us, OBJ_OPENIF, name_dir, NULL );
+        s = NtCreateEvent( &ready_evt, EVENT_ALL_ACCESS, &evt_attr,
+                           NotificationEvent, FALSE );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX defer-plugplay] NtCreateEvent(IGAMECX_PLUGPLAY_READY) -> 0x%lx evt=%p\n",
+                  s, ready_evt );
+        IGX_DEFER_LOG( dbg );
+        NtClose( name_dir );
+        if (s) goto cleanup;
+    }
+
+    RtlInitUnicodeString( &mod_name_us, plugplay_dll_name );
+    s = LdrLoadDll( NULL, 0, &mod_name_us, &plugplay_mod );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-plugplay] LdrLoadDll(plugplay.exe) -> 0x%lx mod=%p\n",
+              s, plugplay_mod );
+    IGX_DEFER_LOG( dbg );
+    if (s || !plugplay_mod) goto cleanup;
+
+    s = LdrGetProcedureAddress( plugplay_mod, &fn_name, 0, &entry );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-plugplay] LdrGetProcedureAddress(%s) -> 0x%lx entry=%p\n",
+              fn_name.Buffer, s, entry );
+    IGX_DEFER_LOG( dbg );
+    if (s || !entry) goto cleanup;
+
+    s = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                             (PRTL_THREAD_START_ROUTINE)entry, NULL,
+                             &thread, NULL );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-plugplay] RtlCreateUserThread -> 0x%lx thread=%p\n",
+              s, thread );
+    IGX_DEFER_LOG( dbg );
+    if (s || !thread) goto cleanup;
+
+    timeout.QuadPart = -100000000LL;
+    s = NtWaitForSingleObject( ready_evt, FALSE, &timeout );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX defer-plugplay] barrier wait -> 0x%lx (0=READY 0x102=TIMEOUT)\n",
+              s );
+    IGX_DEFER_LOG( dbg );
+
+cleanup:
+    if (ready_evt) NtClose( ready_evt );
+    (void)thread;
+#undef IGX_DEFER_LOG
+}
+
+
+static void igamecx_ndiag_log( const char *msg )
+{
+    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
+    if (h && h != INVALID_HANDLE_VALUE)
+    {
+        IO_STATUS_BLOCK io = {{0}};
+        SIZE_T n = 0;
+        while (msg[n]) n++;
+        NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)msg, (ULONG)n, NULL, NULL );
+    }
+}
+
+struct igamecx_ndiag_args
+{
+    NTSTATUS (*main_loop)( HANDLE );
+    HANDLE    stop_event;
+};
+
+static void igamecx_ntoskrnl_diag_worker( void *arg )
+{
+    struct igamecx_ndiag_args *args = arg;
+    char dbg[220];
+    NTSTATUS st;
+
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] worker thread live tid=%04lx teb=%p — "
+              "entering wine_ntoskrnl_main_loop now\n",
+              (unsigned long)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+              NtCurrentTeb() );
+    igamecx_ndiag_log( dbg );
+
+    st = args->main_loop( args->stop_event );
+
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] wine_ntoskrnl_main_loop RETURNED status=0x%lx "
+              "(device loop exited — not the expected blocked-forever case)\n",
+              (unsigned long)st );
+    igamecx_ndiag_log( dbg );
+}
+
+void igamecx_ntoskrnl_device_loop_diag( void )
+{
+    static LONG done = 0;
+    static const UNICODE_STRING env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_NTOSKRNL_DEVICE_LOOP_DIAG" );
+    static const WCHAR ntoskrnl_name[] = L"ntoskrnl.exe";
+    static struct igamecx_ndiag_args args;
+    ANSI_STRING fn_name = RTL_CONSTANT_STRING( "wine_ntoskrnl_main_loop" );
+    UNICODE_STRING env_val, mod_name_us;
+    NTSTATUS env_s, s;
+    HMODULE ntos_mod = NULL;
+    HANDLE thread = NULL, stop_event = NULL;
+    void *entry = NULL;
+    char dbg[220];
+
+    if (InterlockedExchange( &done, 1 )) return;
+
+    env_val.MaximumLength = 0;
+    env_s = RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val );
+    if (env_s == STATUS_VARIABLE_NOT_FOUND) return;
+
+    igamecx_ndiag_log( "[iGameCX ntoskrnl-diag] start "
+                       "(P6-22 S1: ntoskrnl device-loop in-process diagnostic)\n" );
+
+    RtlInitUnicodeString( &mod_name_us, ntoskrnl_name );
+    s = LdrLoadDll( NULL, 0, &mod_name_us, &ntos_mod );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] LdrLoadDll(ntoskrnl.exe) -> 0x%lx mod=%p\n",
+              (unsigned long)s, ntos_mod );
+    igamecx_ndiag_log( dbg );
+    if (s || !ntos_mod) return;
+
+    s = LdrGetProcedureAddress( ntos_mod, &fn_name, 0, &entry );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] LdrGetProcedureAddress(wine_ntoskrnl_main_loop) "
+              "-> 0x%lx entry=%p\n", (unsigned long)s, entry );
+    igamecx_ndiag_log( dbg );
+    if (s || !entry) return;
+
+    s = NtCreateEvent( &stop_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] NtCreateEvent(stop_event) -> 0x%lx evt=%p\n",
+              (unsigned long)s, stop_event );
+    igamecx_ndiag_log( dbg );
+    if (s || !stop_event) return;
+
+    args.main_loop  = (NTSTATUS (*)( HANDLE ))entry;
+    args.stop_event = stop_event;
+    s = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                             (PRTL_THREAD_START_ROUTINE)igamecx_ntoskrnl_diag_worker,
+                             &args, &thread, NULL );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX ntoskrnl-diag] RtlCreateUserThread(diag worker) -> 0x%lx thread=%p\n",
+              (unsigned long)s, thread );
+    igamecx_ndiag_log( dbg );
+
+    (void)thread;
+}
+
+
+struct igamecx_winebus_args
+{
+    NTSTATUS (*load_no_scm)( const UNICODE_STRING * );
+    void     (*enumerate_roots)( const WCHAR * );
+    volatile LONG *loop_ready;
+    int       do_enumerate;
+};
+
+static void igamecx_winebus_load_worker( void *arg )
+{
+    struct igamecx_winebus_args *args = arg;
+    UNICODE_STRING svc;
+    NTSTATUS st;
+    char dbg[256];
+
+    RtlInitUnicodeString( &svc,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\winebus" );
+
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] load worker tid=%04lx — calling "
+              "wine_igamecx_load_driver_no_scm(Services\\winebus)\n",
+              (unsigned long)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
+    igamecx_ndiag_log( dbg );
+
+    st = args->load_no_scm( &svc );
+
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] wine_igamecx_load_driver_no_scm RETURNED "
+              "status=0x%lx (0x0 = winebus.sys loaded + DriverEntry succeeded)\n",
+              (unsigned long)st );
+    igamecx_ndiag_log( dbg );
+
+    if (st == STATUS_SUCCESS && args->load_no_scm)
+    {
+        UNICODE_STRING hidsvc;
+        NTSTATUS hst;
+        RtlInitUnicodeString( &hidsvc,
+            L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\winehid" );
+        hst = args->load_no_scm( &hidsvc );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX winebus-s4] wine_igamecx_load_driver_no_scm(Services\\winehid) "
+                  "-> status=0x%lx (winehid HID minidriver preload for HID PDO "
+                  "function-driver attach, unconditional — P6-39 Step 3.5)\n",
+                  (unsigned long)hst );
+        igamecx_ndiag_log( dbg );
+
+        {
+            UNICODE_STRING xisvc;
+            NTSTATUS xst;
+            RtlInitUnicodeString( &xisvc,
+                L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\xinput" );
+            xst = args->load_no_scm( &xisvc );
+            snprintf( dbg, sizeof(dbg),
+                      "[iGameCX winexinput-p6167] wine_igamecx_load_driver_no_scm(Services\\xinput) "
+                      "-> status=0x%lx (winexinput.sys preload; 0xc00000bb here means the "
+                      "service key is missing, not that the SCM gate was hit)\n",
+                      (unsigned long)xst );
+            igamecx_ndiag_log( dbg );
+        }
+    }
+
+    {
+        UNICODE_STRING nsi_optout = RTL_CONSTANT_STRING( L"IGAMECX_DISABLE_NSIPROXY_BOOTSTRAP" );
+        UNICODE_STRING optval; optval.MaximumLength = 0;
+        BOOL nsi_disabled =
+            RtlQueryEnvironmentVariable_U( NULL, &nsi_optout, &optval ) != STATUS_VARIABLE_NOT_FOUND;
+    if (args->load_no_scm && !nsi_disabled)
+    {
+        UNICODE_STRING nsisvc;
+        NTSTATUS nst;
+        RtlInitUnicodeString( &nsisvc,
+            L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nsiproxy" );
+        nst = args->load_no_scm( &nsisvc );
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX nsiproxy-w5] wine_igamecx_load_driver_no_scm(Services\\nsiproxy) "
+                  "-> status=0x%lx (0x0 = nsiproxy.sys loaded + DriverEntry created "
+                  "\\Device\\Nsi + \\??\\Nsi symlink)\n",
+                  (unsigned long)nst );
+        igamecx_ndiag_log( dbg );
+    }
+    }
+
+    if (!args->do_enumerate)
+    {
+        igamecx_ndiag_log( "[iGameCX winebus-s4] enumerate step skipped "
+                           "(IGAMECX_WINEBUS_ENUMERATE unset = S3-R load-only mode, "
+                           "winehid preloaded so a probe-driven enumerate can attach)\n" );
+        return;
+    }
+    if (st != STATUS_SUCCESS || !args->enumerate_roots)
+    {
+        igamecx_ndiag_log( "[iGameCX winebus-s4] enumerate step skipped "
+                           "(winebus load did not succeed, or resolve failed)\n" );
+        return;
+    }
+
+    {
+        int spins = 0;
+        LARGE_INTEGER iv;
+        iv.QuadPart = -50000;
+        while (!(args->loop_ready && *args->loop_ready) && spins < 6000)
+        {
+            NtDelayExecution( FALSE, &iv );
+            spins++;
+        }
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX winebus-s4] device-loop readiness wait done "
+                  "(loop_ready=%ld spins=%d)\n",
+                  args->loop_ready ? (long)*args->loop_ready : -1, spins );
+        igamecx_ndiag_log( dbg );
+    }
+    if (!(args->loop_ready && *args->loop_ready))
+    {
+        igamecx_ndiag_log( "[iGameCX winebus-s4] enumerate step skipped "
+                           "(device loop not ready; no PnP manager)\n" );
+        return;
+    }
+
+    igamecx_ndiag_log( "[iGameCX winebus-s4] calling "
+                       "wine_enumerate_root_devices(winebus)\n" );
+    args->enumerate_roots( L"winebus" );
+    igamecx_ndiag_log( "[iGameCX winebus-s4] wine_enumerate_root_devices(winebus) "
+                       "returned — winebus root device enumeration attempted; "
+                       "hidclass attach proceeds async on the PnP enum thread\n" );
+}
+
+void igamecx_ntoskrnl_winebus_bootstrap( void )
+{
+    static LONG done = 0;
+    static const UNICODE_STRING env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_NTOSKRNL_BOOTSTRAP" );
+    static const UNICODE_STRING enum_env_name =
+        RTL_CONSTANT_STRING( L"IGAMECX_WINEBUS_ENUMERATE" );
+    static const WCHAR ntoskrnl_name[] = L"ntoskrnl.exe";
+    static struct igamecx_ndiag_args loop_args;
+    static struct igamecx_winebus_args winebus_args;
+    ANSI_STRING loop_fn_name = RTL_CONSTANT_STRING( "wine_ntoskrnl_main_loop" );
+    ANSI_STRING load_fn_name = RTL_CONSTANT_STRING( "wine_igamecx_load_driver_no_scm" );
+    ANSI_STRING enum_fn_name = RTL_CONSTANT_STRING( "wine_enumerate_root_devices" );
+    ANSI_STRING ready_name   = RTL_CONSTANT_STRING( "wine_igamecx_loop_ready" );
+    UNICODE_STRING env_val, mod_name_us;
+    NTSTATUS env_s, s;
+    HMODULE ntos_mod = NULL;
+    HANDLE loop_thread = NULL, load_thread = NULL, stop_event = NULL;
+    void *loop_entry = NULL, *load_entry = NULL, *enum_entry = NULL, *ready_entry = NULL;
+    int do_enumerate = 0;
+    char dbg[220];
+
+    if (InterlockedExchange( &done, 1 )) return;
+
+    env_val.MaximumLength = 0;
+    env_s = RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val );
+    if (env_s == STATUS_VARIABLE_NOT_FOUND) return;
+
+    env_val.MaximumLength = 0;
+    if (RtlQueryEnvironmentVariable_U( NULL, &enum_env_name, &env_val )
+        != STATUS_VARIABLE_NOT_FOUND)
+        do_enumerate = 1;
+
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] start (no-SCM winebus.sys in-process load; "
+              "S4 enumerate=%d)\n", do_enumerate );
+    igamecx_ndiag_log( dbg );
+
+    RtlInitUnicodeString( &mod_name_us, ntoskrnl_name );
+    s = LdrLoadDll( NULL, 0, &mod_name_us, &ntos_mod );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] LdrLoadDll(ntoskrnl.exe) -> 0x%lx mod=%p\n",
+              (unsigned long)s, ntos_mod );
+    igamecx_ndiag_log( dbg );
+    if (s || !ntos_mod) return;
+
+    s = LdrGetProcedureAddress( ntos_mod, &loop_fn_name, 0, &loop_entry );
+    if (s || !loop_entry)
+    {
+        igamecx_ndiag_log( "[iGameCX winebus-s3r] resolve wine_ntoskrnl_main_loop FAILED\n" );
+        return;
+    }
+    s = LdrGetProcedureAddress( ntos_mod, &load_fn_name, 0, &load_entry );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] resolve wine_igamecx_load_driver_no_scm "
+              "-> 0x%lx entry=%p\n", (unsigned long)s, load_entry );
+    igamecx_ndiag_log( dbg );
+    if (s || !load_entry) return;
+
+    if (do_enumerate)
+    {
+        if (LdrGetProcedureAddress( ntos_mod, &enum_fn_name, 0, &enum_entry )) enum_entry = NULL;
+        if (LdrGetProcedureAddress( ntos_mod, &ready_name, 0, &ready_entry )) ready_entry = NULL;
+        snprintf( dbg, sizeof(dbg),
+                  "[iGameCX winebus-s4] resolve wine_enumerate_root_devices=%p "
+                  "wine_igamecx_loop_ready=%p\n", enum_entry, ready_entry );
+        igamecx_ndiag_log( dbg );
+    }
+
+    s = NtCreateEvent( &stop_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE );
+    if (s || !stop_event) return;
+
+    loop_args.main_loop  = (NTSTATUS (*)( HANDLE ))loop_entry;
+    loop_args.stop_event = stop_event;
+    s = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                             (PRTL_THREAD_START_ROUTINE)igamecx_ntoskrnl_diag_worker,
+                             &loop_args, &loop_thread, NULL );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] device-loop worker -> 0x%lx thread=%p\n",
+              (unsigned long)s, loop_thread );
+    igamecx_ndiag_log( dbg );
+
+    winebus_args.load_no_scm     = (NTSTATUS (*)( const UNICODE_STRING * ))load_entry;
+    winebus_args.enumerate_roots = (void (*)( const WCHAR * ))enum_entry;
+    winebus_args.loop_ready      = (volatile LONG *)ready_entry;
+    winebus_args.do_enumerate    = do_enumerate;
+    s = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                             (PRTL_THREAD_START_ROUTINE)igamecx_winebus_load_worker,
+                             &winebus_args, &load_thread, NULL );
+    snprintf( dbg, sizeof(dbg),
+              "[iGameCX winebus-s3r] winebus-load worker -> 0x%lx thread=%p\n",
+              (unsigned long)s, load_thread );
+    igamecx_ndiag_log( dbg );
+
+    (void)loop_thread;
+    (void)load_thread;
+}
+
+struct igamecx_nsi_probe_args
+{
+    LONG refs;
+    NTSTATUS status;
+    IO_STATUS_BLOCK io;
+    struct nsiproxy_enumerate_all in;
+    NPI_MODULEID module;
+    DWORD count;
+};
+
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+struct igamecx_nsi_bootstrap_test_receipt
+{
+    LONG scenario, probe_status, load_status, caller_refs, worker_refs;
+    LONG allocations, frees, buffer_live, worker_exited, delayed_completion;
+    LONG loop_status, loop_ready, main_started;
+};
+static struct
+{
+    LONG scenario, allocations, frees, buffer_live, worker_exited;
+    LONG delayed_completion, release_retained, live_refs;
+} igamecx_nsi_test;
+#endif
+
+static void igamecx_nsi_probe_release( struct igamecx_nsi_probe_args *args )
+{
+    LONG refs = InterlockedDecrement( &args->refs );
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario) InterlockedExchange( &igamecx_nsi_test.live_refs, refs );
+#endif
+    if (!refs)
+    {
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+        if (igamecx_nsi_test.scenario) InterlockedIncrement( &igamecx_nsi_test.frees );
+#endif
+        RtlFreeHeap( GetProcessHeap(), 0, args );
+    }
+}
+
+static DWORD WINAPI igamecx_nsi_probe_worker( void *opaque )
+{
+    struct igamecx_nsi_probe_args *args = opaque;
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\??\\Nsi" );
+    OBJECT_ATTRIBUTES attr;
+    HANDLE device = 0;
+    LARGE_INTEGER retain_interval;
+
+    memset(&args->io, 0, sizeof(args->io));
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario == 1 || igamecx_nsi_test.scenario == 2)
+    {
+        device = (HANDLE)0x1234;
+        args->status = STATUS_SUCCESS;
+    }
+    else
+#endif
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (!(igamecx_nsi_test.scenario == 1 || igamecx_nsi_test.scenario == 2))
+#endif
+    args->status = NtOpenFile( &device, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                               &attr, &args->io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               FILE_SYNCHRONOUS_IO_NONALERT );
+    if (args->status) { igamecx_nsi_probe_release(args); return 0; }
+    memset( &args->in, 0, sizeof(args->in) );
+    args->module = NPI_MS_NDIS_MODULEID;
+    args->in.module = args->module;
+    args->in.first_arg = 1;
+    args->in.second_arg = 1;
+    args->in.table = NSI_NDIS_IFINFO_TABLE;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario == 1 || igamecx_nsi_test.scenario == 2)
+        args->status = STATUS_PENDING;
+    else
+#endif
+    args->status = NtDeviceIoControlFile( device, NULL, NULL, NULL, &args->io,
+                                          IOCTL_NSIPROXY_WINE_ENUMERATE_ALL,
+                                          &args->in, sizeof(args->in),
+                                          &args->count, sizeof(args->count) );
+    if (args->status == STATUS_PENDING)
+    {
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+        if (igamecx_nsi_test.scenario == 1)
+        {
+            InterlockedExchange( &igamecx_nsi_test.buffer_live,
+                                 !memcmp(&args->in.module, &args->module, sizeof(args->module)) );
+            retain_interval.QuadPart = -1000000LL;
+            NtDelayExecution( FALSE, &retain_interval );
+            args->io.Status = STATUS_BUFFER_OVERFLOW;
+            args->io.Information = sizeof(args->count);
+            InterlockedExchange( &igamecx_nsi_test.delayed_completion, 1 );
+            args->status = STATUS_SUCCESS;
+        }
+        else if (igamecx_nsi_test.scenario == 2) args->status = STATUS_UNSUCCESSFUL;
+        else
+#endif
+        args->status = NtWaitForSingleObject( device, FALSE, NULL );
+        if (args->status)
+        {
+            retain_interval.QuadPart = -10000000LL;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+            if (igamecx_nsi_test.scenario == 2)
+            {
+                retain_interval.QuadPart = -10000LL;
+                InterlockedExchange( &igamecx_nsi_test.buffer_live,
+                                     !memcmp(&args->in.module, &args->module, sizeof(args->module)) );
+                while (!InterlockedCompareExchange( &igamecx_nsi_test.release_retained, 0, 0 ))
+                    NtDelayExecution( FALSE, &retain_interval );
+                goto test_worker_done;
+            }
+#endif
+            for (;;) NtDelayExecution( FALSE, &retain_interval );
+        }
+        args->status = args->io.Status;
+    }
+    if (args->status == STATUS_BUFFER_OVERFLOW && args->io.Information == sizeof(args->count))
+        args->status = STATUS_SUCCESS;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+test_worker_done:
+    if (!(igamecx_nsi_test.scenario == 1 || igamecx_nsi_test.scenario == 2))
+#endif
+        NtClose( device );
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario) InterlockedExchange( &igamecx_nsi_test.worker_exited, 1 );
+#endif
+    igamecx_nsi_probe_release( args );
+    return 0;
+}
+
+static NTSTATUS igamecx_nsi_bounded_probe( void )
+{
+    struct igamecx_nsi_probe_args *args;
+    HANDLE thread = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+
+    if (!(args = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*args) )))
+        return STATUS_NO_MEMORY;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario) InterlockedIncrement( &igamecx_nsi_test.allocations );
+#endif
+    args->refs = 2;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario) InterlockedExchange( &igamecx_nsi_test.live_refs, 2 );
+#endif
+    args->status = STATUS_UNSUCCESSFUL;
+    status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                                  (PRTL_THREAD_START_ROUTINE)igamecx_nsi_probe_worker,
+                                  args, &thread, NULL );
+    if (status)
+    {
+        igamecx_nsi_probe_release(args);
+        igamecx_nsi_probe_release(args);
+        return status;
+    }
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    timeout.QuadPart = igamecx_nsi_test.scenario ? -500000LL : -50000000LL;
+#else
+    timeout.QuadPart = -50000000LL;
+#endif
+    status = NtWaitForSingleObject( thread, FALSE, &timeout );
+    if (status == STATUS_TIMEOUT)
+    {
+        NtClose(thread);
+        igamecx_nsi_probe_release(args);
+        return STATUS_IO_TIMEOUT;
+    }
+    if (status)
+    {
+        NtClose(thread);
+        igamecx_nsi_probe_release(args);
+        return status;
+    }
+    NtClose( thread );
+    status = args->status;
+    igamecx_nsi_probe_release(args);
+    return status;
+}
+
+struct igamecx_nsi_load_args
+{
+    LONG refs;
+    NTSTATUS status;
+    NTSTATUS (CDECL *load)(const UNICODE_STRING *);
+    UNICODE_STRING service;
+    WCHAR service_buffer[80];
+};
+
+static void igamecx_nsi_load_release( struct igamecx_nsi_load_args *args )
+{
+    LONG refs = InterlockedDecrement( &args->refs );
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario) InterlockedExchange( &igamecx_nsi_test.live_refs, refs );
+#endif
+    if (!refs)
+    {
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+        if (igamecx_nsi_test.scenario) InterlockedIncrement( &igamecx_nsi_test.frees );
+#endif
+        RtlFreeHeap( GetProcessHeap(), 0, args );
+    }
+}
+
+static DWORD WINAPI igamecx_nsi_load_worker( void *opaque )
+{
+    struct igamecx_nsi_load_args *args = opaque;
+    args->status = args->load( &args->service );
+    igamecx_nsi_load_release(args);
+    return 0;
+}
+
+static NTSTATUS igamecx_nsi_bounded_load( NTSTATUS (CDECL *load)(const UNICODE_STRING *) )
+{
+    static const WCHAR path[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nsiproxy";
+    struct igamecx_nsi_load_args *args;
+    HANDLE thread;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    if (!(args = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*args) )))
+        return STATUS_NO_MEMORY;
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    if (igamecx_nsi_test.scenario)
+    {
+        InterlockedIncrement( &igamecx_nsi_test.allocations );
+        InterlockedExchange( &igamecx_nsi_test.live_refs, 2 );
+    }
+#endif
+    args->refs = 2;
+    args->load = load;
+    memcpy(args->service_buffer, path, sizeof(path));
+    args->service.Buffer = args->service_buffer;
+    args->service.Length = sizeof(path) - sizeof(WCHAR);
+    args->service.MaximumLength = sizeof(path);
+    status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                                  (PRTL_THREAD_START_ROUTINE)igamecx_nsi_load_worker,
+                                  args, &thread, NULL );
+    if (status)
+    {
+        igamecx_nsi_load_release(args); igamecx_nsi_load_release(args);
+        return status;
+    }
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    timeout.QuadPart = igamecx_nsi_test.scenario ? -500000LL : -50000000LL;
+#else
+    timeout.QuadPart = -50000000LL;
+#endif
+    status = NtWaitForSingleObject( thread, FALSE, &timeout );
+    NtClose(thread);
+    if (status == STATUS_TIMEOUT)
+    {
+        igamecx_nsi_load_release(args);
+        return STATUS_IO_TIMEOUT;
+    }
+    if (status)
+    {
+        igamecx_nsi_load_release(args);
+        return status;
+    }
+    status = args->status;
+    igamecx_nsi_load_release(args);
+    return status;
+}
+
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+struct igamecx_nsi_loop_args
+{
+    NTSTATUS (CDECL *fn)(HANDLE);
+    HANDLE stop;
+    NTSTATUS status;
+    LONG exited;
+};
+static DWORD WINAPI igamecx_nsi_loop_worker( void * );
+static NTSTATUS igamecx_nsi_wait_loop_ready( HANDLE, struct igamecx_nsi_loop_args *,
+                                             LONG *, const char ** );
+
+static NTSTATUS CDECL igamecx_nsi_test_stalled_load( const UNICODE_STRING *service )
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -1000000LL;
+    if (!service || !service->Buffer) return STATUS_INVALID_PARAMETER;
+    NtDelayExecution( FALSE, &delay );
+    InterlockedExchange( &igamecx_nsi_test.worker_exited, 1 );
+    return STATUS_SUCCESS;
+}
+
+static DWORD WINAPI igamecx_nsi_test_early_loop_exit( void *arg )
+{
+    return STATUS_ACCESS_DENIED;
+}
+
+static DWORD WINAPI igamecx_nsi_test_success_loop_exit( void *arg )
+{
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CDECL wine_igamecx_test_nsi_bootstrap_workers(
+    LONG scenario, struct igamecx_nsi_bootstrap_test_receipt *receipt )
+{
+    LARGE_INTEGER settle;
+    NTSTATUS status;
+
+    memset( &igamecx_nsi_test, 0, sizeof(igamecx_nsi_test) );
+    memset( receipt, 0, sizeof(*receipt) );
+    igamecx_nsi_test.scenario = scenario;
+    receipt->scenario = scenario;
+    settle.QuadPart = -2000000LL;
+    if (scenario == 1 || scenario == 2)
+    {
+        status = igamecx_nsi_bounded_probe();
+        receipt->probe_status = status;
+        receipt->caller_refs = igamecx_nsi_test.live_refs;
+        if (scenario == 2) InterlockedExchange( &igamecx_nsi_test.release_retained, 1 );
+    }
+    else if (scenario == 3)
+    {
+        status = igamecx_nsi_bounded_load( igamecx_nsi_test_stalled_load );
+        receipt->load_status = status;
+        receipt->caller_refs = igamecx_nsi_test.live_refs;
+    }
+    else if (scenario == 4 || scenario == 6)
+    {
+        HANDLE thread = NULL;
+        struct igamecx_nsi_loop_args *loop_args;
+        LONG ready = 0;
+        const char *stage = NULL;
+        loop_args = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*loop_args) );
+        if (!loop_args) status = STATUS_NO_MEMORY;
+        else
+        {
+            loop_args->fn = scenario == 4 ?
+                (NTSTATUS (CDECL *)(HANDLE))igamecx_nsi_test_early_loop_exit :
+                (NTSTATUS (CDECL *)(HANDLE))igamecx_nsi_test_success_loop_exit;
+            status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                                          (PRTL_THREAD_START_ROUTINE)igamecx_nsi_loop_worker,
+                                          loop_args, &thread, NULL );
+            if (!status) status = igamecx_nsi_wait_loop_ready( thread, loop_args, &ready, &stage );
+            receipt->load_status = loop_args->status;
+            RtlFreeHeap( GetProcessHeap(), 0, loop_args );
+        }
+        if (thread) NtClose(thread);
+        receipt->loop_status = status;
+        receipt->loop_ready = ready;
+        InterlockedExchange( &igamecx_nsi_test.worker_exited, 1 );
+    }
+    else if (scenario == 5)
+    {
+        status = NtSetEvent( (HANDLE)0x1234, NULL );
+        receipt->loop_status = status;
+        receipt->main_started = 0;
+        InterlockedExchange( &igamecx_nsi_test.worker_exited, 1 );
+    }
+    else return STATUS_INVALID_PARAMETER;
+    NtDelayExecution( FALSE, &settle );
+    receipt->worker_refs = igamecx_nsi_test.live_refs;
+    receipt->allocations = igamecx_nsi_test.allocations;
+    receipt->frees = igamecx_nsi_test.frees;
+    receipt->buffer_live = igamecx_nsi_test.buffer_live;
+    receipt->worker_exited = igamecx_nsi_test.worker_exited;
+    receipt->delayed_completion = igamecx_nsi_test.delayed_completion;
+    igamecx_nsi_test.scenario = 0;
+    return status;
+}
+#endif
+
+static void igamecx_nsi_receipt( const char *stage, NTSTATUS status )
+{
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[iGameCX NSI bootstrap] pid=%lu session=%lu stage=%s status=0x%08lx\n",
+             GetCurrentProcessId(), NtCurrentTeb()->Peb->SessionId,
+             stage, (unsigned long)status);
+    igamecx_ndiag_log(line);
+}
+
+#ifdef IGAMECX_NSI_RACE_TEST
+static LONG igamecx_nsi_race_role;
+static LONG igamecx_nsi_race_call_counter;
+struct igamecx_nsi_race_call
+{
+    ULONG generation, pid, tid, session;
+    ULONG_PTR module_base;
+    LONG call_id;
+    ULONG owner_gate, route_gate, skip_gate, initial_gate, once_gate;
+};
+
+static ULONG igamecx_nsi_race_generation( void )
+{
+    static const WCHAR name[] = L"IGAMECX_NSI_RACE_HOST_GENERATION";
+    WCHAR buf[16]; UNICODE_STRING key, value; ULONG result = 0; unsigned int i;
+    RtlInitUnicodeString( &key, name );
+    value.Buffer = buf; value.Length = 0; value.MaximumLength = sizeof(buf);
+    if (RtlQueryEnvironmentVariable_U( NULL, &key, &value )) return 0;
+    for (i = 0; i < value.Length / sizeof(WCHAR); i++)
+    {
+        if (buf[i] < '0' || buf[i] > '9') return 0;
+        result = result * 10 + buf[i] - '0';
+    }
+    return result;
+}
+
+static void igamecx_nsi_race_init_call( struct igamecx_nsi_race_call *call )
+{
+    PVOID base = NULL;
+    memset( call, 0, sizeof(*call) );
+    call->generation = igamecx_nsi_race_generation();
+    call->pid = GetCurrentProcessId(); call->tid = GetCurrentThreadId();
+    call->session = NtCurrentTeb()->Peb->SessionId;
+    RtlPcToFileHeader( igamecx_nsi_race_init_call, &base );
+    call->module_base = (ULONG_PTR)base;
+    call->call_id = InterlockedIncrement( &igamecx_nsi_race_call_counter );
+}
+
+static void igamecx_nsi_race_receipt( const struct igamecx_nsi_race_call *call,
+                                      const char *role, const char *stage, NTSTATUS status )
+{
+    char line[320];
+    snprintf(line, sizeof(line),
+             "[iGameCX NSI race] generation=%lu pid=%lu tid=%lu session=%lu module=0x%lx call=%ld role=%s stage=%s status=0x%08lx\n",
+             call->generation, call->pid, call->tid, call->session,
+             (unsigned long)call->module_base, call->call_id, role, stage,
+             (unsigned long)status );
+    igamecx_ndiag_log(line);
+}
+
+void igamecx_nsi_race_transition_receipt( const void *opaque, const char *stage, NTSTATUS status )
+{
+    const struct igamecx_nsi_race_call *call = opaque;
+    igamecx_nsi_race_receipt( call, InterlockedCompareExchange( &igamecx_nsi_race_role, 0, 0 ) == 1 ? "owner" : "waiter", stage, status );
+}
+
+static void igamecx_nsi_race_scope_receipt( const struct igamecx_nsi_race_call *call,
+                                             const char *reason, NTSTATUS status )
+{
+    char line[400];
+    snprintf(line, sizeof(line),
+             "[iGameCX NSI race] generation=%lu pid=%lu tid=%lu session=%lu module=0x%lx call=%ld role=scope stage=bootstrap-scope owner=%lu route=%lu skip=%lu initial=%lu once=%lu reason=%s status=0x%08lx\n",
+             call->generation, call->pid, call->tid, call->session,
+             (unsigned long)call->module_base, call->call_id, call->owner_gate,
+             call->route_gate, call->skip_gate, call->initial_gate, call->once_gate,
+             reason, (unsigned long)status );
+    igamecx_ndiag_log(line);
+}
+#endif
+
+static BOOL igamecx_nsi_provider_absent( NTSTATUS status )
+{
+    return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
+           status == STATUS_NO_SUCH_DEVICE || status == STATUS_NO_SUCH_FILE;
+}
+
+static NTSTATUS igamecx_open_session_object_dir( HANDLE *dir )
+{
+    WCHAR buf[64], digits[11];
+    static const WCHAR prefix[] = L"\\Sessions\\", suffix[] = L"\\BaseNamedObjects";
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    ULONG session = NtCurrentTeb()->Peb->SessionId, value = session;
+    unsigned int len = 0, count = 0;
+    const WCHAR *p;
+
+    for (p = prefix; *p; ++p) buf[len++] = *p;
+    if (!value) digits[count++] = '0';
+    while (value) { digits[count++] = '0' + value % 10; value /= 10; }
+    while (count) buf[len++] = digits[--count];
+    for (p = suffix; *p; ++p) buf[len++] = *p;
+    buf[len] = 0;
+    RtlInitUnicodeString( &name, buf );
+    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+    return NtOpenDirectoryObject( dir, DIRECTORY_CREATE_OBJECT | DIRECTORY_TRAVERSE, &attr );
+}
+
+#ifdef IGAMECX_NSI_RACE_TEST
+static NTSTATUS igamecx_nsi_race_open_objects( HANDLE dir, HANDLE *arrivals, HANDLE *release )
+{
+    static const WCHAR arrivals_name[] = L"IGAMECX_NSI_TEST_ARRIVALS_V1";
+    static const WCHAR release_name[] = L"IGAMECX_NSI_TEST_RELEASE_V1";
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+    RtlInitUnicodeString( &name, arrivals_name );
+    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, dir, NULL );
+    status = NtCreateSemaphore( arrivals, SEMAPHORE_ALL_ACCESS, &attr, 0, 2 );
+    if (!NT_SUCCESS(status)) return status;
+    RtlInitUnicodeString( &name, release_name );
+    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, dir, NULL );
+    status = NtCreateEvent( release, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE );
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
+}
+
+static NTSTATUS igamecx_nsi_race_candidate_barrier( HANDLE dir, const struct igamecx_nsi_race_call *call )
+{
+    HANDLE arrivals = NULL, release = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    if ((status = igamecx_nsi_race_open_objects( dir, &arrivals, &release ))) return status;
+    status = NtReleaseSemaphore( arrivals, 1, NULL );
+    if (!status)
+    {
+        igamecx_nsi_race_receipt( call, "candidate", "test-candidate-connected", STATUS_SUCCESS );
+        timeout.QuadPart = -150000000LL;
+        status = NtWaitForSingleObject( release, FALSE, &timeout );
+    }
+    NtClose(arrivals); NtClose(release);
+    return status;
+}
+
+NTSTATUS CDECL wine_igamecx_test_nsi_race_control( LONG action )
+{
+    HANDLE dir = NULL, arrivals = NULL, release = NULL;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    if (action != 1) return STATUS_INVALID_PARAMETER;
+    if ((status = igamecx_open_session_object_dir( &dir ))) return status;
+    if ((status = igamecx_nsi_race_open_objects( dir, &arrivals, &release ))) goto done;
+    timeout.QuadPart = -150000000LL;
+    status = NtWaitForSingleObject( arrivals, FALSE, &timeout );
+    if (!status) status = NtWaitForSingleObject( arrivals, FALSE, &timeout );
+    if (!status) status = NtSetEvent( release, NULL );
+done:
+    if (release) NtClose(release);
+    if (arrivals) NtClose(arrivals);
+    if (dir) NtClose(dir);
+    return status;
+}
+#endif
+
+static BOOL igamecx_env_is_one( const WCHAR *name )
+{
+    WCHAR buffer[2];
+    UNICODE_STRING key, value;
+    RtlInitUnicodeString( &key, name );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    if (RtlQueryEnvironmentVariable_U( NULL, &key, &value )) return FALSE;
+    return value.Length == sizeof(WCHAR) && buffer[0] == '1';
+}
+
+#ifndef IGAMECX_NSI_BOOTSTRAP_TEST
+struct igamecx_nsi_loop_args
+{
+    NTSTATUS (CDECL *fn)(HANDLE);
+    HANDLE stop;
+    NTSTATUS status;
+    LONG exited;
+};
+#endif
+
+static DWORD WINAPI igamecx_nsi_loop_worker( void *opaque )
+{
+    struct igamecx_nsi_loop_args *args = opaque;
+    args->status = args->fn( args->stop );
+    InterlockedExchange( &args->exited, 1 );
+    return 0;
+}
+
+static NTSTATUS igamecx_nsi_wait_loop_ready( HANDLE loop_thread,
+                                             struct igamecx_nsi_loop_args *loop_args,
+                                             LONG *loop_ready,
+                                             const char **failure_stage )
+{
+    LARGE_INTEGER now, deadline, frequency, slice;
+    NTSTATUS status;
+
+    status = NtQueryPerformanceCounter( &deadline, &frequency );
+    if (status) { *failure_stage = "loop-clock-start"; return status; }
+    deadline.QuadPart += frequency.QuadPart * 5;
+    for (;;)
+    {
+        if (InterlockedCompareExchange( loop_ready, 0, 0 )) return STATUS_SUCCESS;
+        status = NtQueryPerformanceCounter( &now, NULL );
+        if (status) { *failure_stage = "loop-clock-read"; return status; }
+        if (now.QuadPart >= deadline.QuadPart)
+        {
+            *failure_stage = "loop-ready-timeout";
+            return STATUS_IO_TIMEOUT;
+        }
+        slice.QuadPart = -50000LL;
+        status = NtWaitForSingleObject( loop_thread, FALSE, &slice );
+        if (status == STATUS_TIMEOUT) continue;
+        if (status) { *failure_stage = "loop-thread-wait"; return status; }
+        status = InterlockedCompareExchange( &loop_args->exited, 0, 0 ) ?
+                 loop_args->status : STATUS_UNSUCCESSFUL;
+        igamecx_nsi_receipt( "loop-thread-exit-raw", loop_args->status );
+        if (!status) status = STATUS_UNSUCCESSFUL;
+        *failure_stage = "loop-thread-exit";
+        return status;
+    }
+}
+
+NTSTATUS igamecx_nsi_session_bootstrap( void *race_opaque )
+{
+    static LONG process_once;
+    static const WCHAR ready_name[] = L"IGAMECX_NSI_READY_V1";
+    static const WCHAR failed_name[] = L"IGAMECX_NSI_FAILED_V1";
+    static const WCHAR owner_name[] = L"IGAMECX_NSI_OWNER_V1";
+    UNICODE_STRING name, module_name;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE dir = NULL, ready = NULL, failed = NULL, owner = NULL;
+    HANDLE loop_thread = NULL, stop_event = NULL;
+    struct igamecx_nsi_loop_args *loop_args = NULL;
+    HMODULE ntos = NULL;
+    ANSI_STRING loop_name = RTL_CONSTANT_STRING( "wine_igamecx_nsi_main_loop" );
+    ANSI_STRING ready_var_name = RTL_CONSTANT_STRING( "wine_igamecx_nsi_loop_ready" );
+    ANSI_STRING load_name = RTL_CONSTANT_STRING( "wine_igamecx_load_driver_no_scm" );
+    NTSTATUS (CDECL *loop_fn)(HANDLE) = NULL;
+    NTSTATUS (CDECL *load_fn)(const UNICODE_STRING *) = NULL;
+    LONG *loop_ready = NULL;
+    NTSTATUS status, owner_status;
+    LARGE_INTEGER timeout, zero = {0};
+    HANDLE waits[3];
+    int is_owner = 0;
+    const char *failure_stage = "scope";
+#ifdef IGAMECX_NSI_RACE_TEST
+    struct igamecx_nsi_race_call *race_call = race_opaque;
+    if (race_call) igamecx_nsi_race_init_call( race_call );
+#else
+    (void)race_opaque;
+#endif
+
+#ifdef IGAMECX_NSI_BOOTSTRAP_TEST
+    return STATUS_NOT_SUPPORTED;
+#endif
+
+    {
+        BOOL owner_gate = igamecx_env_is_one( L"IGAMECX_NSI_SESSION_OWNER" );
+#ifdef IGAMECX_NSI_RACE_TEST
+        if (race_call) race_call->owner_gate = owner_gate ? 1 : 2;
+#endif
+        if (!owner_gate) goto scope_owner;
+    }
+    {
+        BOOL route_gate = igamecx_env_is_one( L"IGAMECX_NSI_MACOS_ROUTE" );
+#ifdef IGAMECX_NSI_RACE_TEST
+        if (race_call) race_call->route_gate = route_gate ? 1 : 2;
+#endif
+        if (!route_gate) goto scope_route;
+    }
+    {
+        BOOL skip_gate = igamecx_env_is_one( L"IGAMECX_SKIP_WINEBOOT" );
+#ifdef IGAMECX_NSI_RACE_TEST
+        if (race_call) race_call->skip_gate = skip_gate ? 1 : 2;
+#endif
+        if (!skip_gate) goto scope_skip;
+    }
+#ifdef IGAMECX_NSI_RACE_TEST
+    {
+        BOOL initial_gate = GetCurrentThreadId() == igamecx_initial_process_thread_id;
+        if (race_call) race_call->initial_gate = initial_gate ? 1 : 2;
+        if (!initial_gate) goto scope_initial;
+    }
+#else
+    if (GetCurrentThreadId() != igamecx_initial_process_thread_id) return STATUS_NOT_SUPPORTED;
+#endif
+    owner_status = InterlockedCompareExchange( &process_once, 1, 0 );
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) race_call->once_gate = owner_status ? 2 : 1;
+#endif
+    if (owner_status) goto scope_once;
+
+    status = igamecx_nsi_bounded_probe();
+    if (!status) { igamecx_nsi_receipt("existing-provider-ready", status); return STATUS_SUCCESS; }
+    if (!igamecx_nsi_provider_absent(status)) { igamecx_nsi_receipt("initial-probe", status); return status; }
+    failure_stage = "open-session-dir";
+    if ((status = igamecx_open_session_object_dir( &dir ))) { igamecx_nsi_receipt(failure_stage, status); return status; }
+#ifdef IGAMECX_NSI_RACE_TEST
+    failure_stage = "test-candidate-barrier";
+    if ((status = igamecx_nsi_race_candidate_barrier( dir, race_call ))) goto done;
+#endif
+
+    RtlInitUnicodeString( &name, ready_name );
+    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, dir, NULL );
+    status = NtCreateEvent( &ready, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE );
+    failure_stage = "create-ready-event";
+    if (!NT_SUCCESS(status)) goto done;
+    RtlInitUnicodeString( &name, failed_name );
+    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, dir, NULL );
+    status = NtCreateEvent( &failed, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE );
+    failure_stage = "create-failed-event";
+    if (!NT_SUCCESS(status)) goto done;
+    RtlInitUnicodeString( &name, owner_name );
+    InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, dir, NULL );
+    owner_status = NtCreateMutant( &owner, MUTANT_ALL_ACCESS, &attr, TRUE );
+    failure_stage = "create-owner-mutant";
+    if (!NT_SUCCESS(owner_status)) { status = owner_status; goto done; }
+    is_owner = owner_status == STATUS_SUCCESS;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (is_owner)
+    {
+        InterlockedExchange( &igamecx_nsi_race_role, 1 );
+        igamecx_nsi_race_receipt( race_call, "owner", "test-owner-acquired", STATUS_SUCCESS );
+    }
+#endif
+    if (!is_owner)
+    {
+        owner_status = NtWaitForSingleObject( owner, FALSE, &zero );
+        is_owner = owner_status == STATUS_SUCCESS || owner_status == STATUS_ABANDONED;
+        if (!is_owner && owner_status != STATUS_TIMEOUT)
+        {
+            status = owner_status;
+            failure_stage = "owner-zero-wait";
+            goto done;
+        }
+    }
+    if (!is_owner)
+    {
+#ifdef IGAMECX_NSI_RACE_TEST
+        InterlockedExchange( &igamecx_nsi_race_role, 2 );
+        igamecx_nsi_race_receipt( race_call, "waiter", "test-waiter-reached", STATUS_SUCCESS );
+#endif
+        waits[0] = ready; waits[1] = failed; waits[2] = owner;
+        timeout.QuadPart = -150000000LL;
+        status = NtWaitForMultipleObjects( 3, waits, WaitAny, FALSE, &timeout );
+        if (status == STATUS_WAIT_0)
+        {
+            status = igamecx_nsi_bounded_probe();
+            failure_stage = "waiter-ready-probe";
+        }
+        else if (status == STATUS_WAIT_1) { status = STATUS_UNSUCCESSFUL; failure_stage = "waiter-failed"; }
+        else if (status == STATUS_WAIT_2 || status == STATUS_ABANDONED_WAIT_0 + 2)
+        {
+            is_owner = 1;
+        }
+        else { failure_stage = status == STATUS_TIMEOUT ? "waiter-timeout" : "waiter-wait"; goto done; }
+        if (!is_owner) goto done;
+    }
+
+    failure_stage = "reset-ready";
+    if ((status = NtResetEvent( ready, NULL ))) goto owner_failed;
+    failure_stage = "reset-failed";
+    if ((status = NtResetEvent( failed, NULL ))) goto owner_failed;
+    status = igamecx_nsi_bounded_probe();
+    if (!status)
+    {
+        failure_stage = "publish-existing-ready";
+        if ((status = NtSetEvent( ready, NULL ))) goto owner_failed;
+        goto hold_owner;
+    }
+    if (!igamecx_nsi_provider_absent(status)) goto owner_failed;
+
+    RtlInitUnicodeString( &module_name, L"ntoskrnl.exe" );
+    failure_stage = "load-ntoskrnl";
+    if ((status = LdrLoadDll( NULL, 0, &module_name, &ntos ))) goto owner_failed;
+    failure_stage = "resolve-nsi-loop";
+    if ((status = LdrGetProcedureAddress( ntos, &loop_name, 0, (void **)&loop_fn ))) goto owner_failed;
+    failure_stage = "resolve-nsi-ready";
+    if ((status = LdrGetProcedureAddress( ntos, &ready_var_name, 0, (void **)&loop_ready ))) goto owner_failed;
+    failure_stage = "resolve-nsi-load";
+    if ((status = LdrGetProcedureAddress( ntos, &load_name, 0, (void **)&load_fn ))) goto owner_failed;
+    failure_stage = "create-loop-stop";
+    if ((status = NtCreateEvent( &stop_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))) goto owner_failed;
+    failure_stage = "start-loop-thread";
+    if (!(loop_args = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*loop_args) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto owner_failed;
+    }
+    loop_args->fn = loop_fn;
+    loop_args->stop = stop_event;
+    if ((status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                                       (PRTL_THREAD_START_ROUTINE)igamecx_nsi_loop_worker,
+                                       loop_args,
+                                       &loop_thread, NULL ))) goto owner_failed;
+    status = igamecx_nsi_wait_loop_ready( loop_thread, loop_args, loop_ready, &failure_stage );
+    if (status) goto owner_failed;
+    failure_stage = "load-nsiproxy";
+#ifdef IGAMECX_NSI_RACE_TEST
+    igamecx_nsi_race_receipt( race_call, "owner", "load-nsiproxy-start", STATUS_SUCCESS );
+#else
+    igamecx_nsi_receipt( "load-nsiproxy-start", STATUS_SUCCESS );
+#endif
+    status = igamecx_nsi_bounded_load( load_fn );
+    if (status && status != STATUS_IMAGE_ALREADY_LOADED) goto owner_failed;
+#ifdef IGAMECX_NSI_RACE_TEST
+    igamecx_nsi_race_receipt( race_call, "owner", "load-nsiproxy-complete", status );
+#else
+    igamecx_nsi_receipt( "load-nsiproxy-complete", status );
+#endif
+    failure_stage = "post-load-probe";
+    status = igamecx_nsi_bounded_probe();
+    if (status) goto owner_failed;
+    failure_stage = "publish-ready";
+    if ((status = NtSetEvent( ready, NULL ))) goto owner_failed;
+hold_owner:
+    igamecx_nsi_receipt("ready", STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+
+scope_owner:
+    status = STATUS_NOT_SUPPORTED;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) igamecx_nsi_race_scope_receipt( race_call, "owner", status );
+#endif
+    return status;
+scope_route:
+    status = STATUS_NOT_SUPPORTED;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) igamecx_nsi_race_scope_receipt( race_call, "route", status );
+#endif
+    return status;
+scope_skip:
+    status = STATUS_NOT_SUPPORTED;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) igamecx_nsi_race_scope_receipt( race_call, "skip", status );
+#endif
+    return status;
+scope_initial:
+    status = STATUS_NOT_SUPPORTED;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) igamecx_nsi_race_scope_receipt( race_call, "initial", status );
+#endif
+    return status;
+scope_once:
+    status = STATUS_ALREADY_REGISTERED;
+#ifdef IGAMECX_NSI_RACE_TEST
+    if (race_call) igamecx_nsi_race_scope_receipt( race_call, "once", status );
+#endif
+    return status;
+
+owner_failed:
+    igamecx_nsi_receipt(failure_stage, status);
+    {
+        NTSTATUS event_status = NtSetEvent( failed, NULL );
+        if (event_status) igamecx_nsi_receipt("publish-failed", event_status);
+    }
+done:
+    if (status) igamecx_nsi_receipt(failure_stage, status);
+    if (!is_owner)
+    {
+        if (owner) NtClose(owner);
+        if (ready) NtClose(ready);
+        if (failed) NtClose(failed);
+    }
+    if (dir) NtClose(dir);
+    return status;
+}
+
+
 /******************************************************************
  *		loader_init
  *
@@ -4453,6 +6136,8 @@ void loader_init( CONTEXT *context, void **entry )
         void *ntdll_module;
         unsigned int i;
 
+        igamecx_initial_process_thread_id = GetCurrentThreadId();
+
         peb->LdrData            = &ldr;
         peb->FastPebLock        = &peb_lock;
         peb->TlsBitmap          = &tls_bitmap;
@@ -4472,6 +6157,12 @@ void loader_init( CONTEXT *context, void **entry )
 
         for (i = 0; i < HASH_MAP_SIZE; i++)
             InitializeListHead( &hash_table[i] );
+
+        {
+            extern void igx_cs_make_fair( RTL_CRITICAL_SECTION * );
+            igx_cs_make_fair( &loader_section );
+            igx_cs_make_fair( &peb_lock );
+        }
 
         init_user_process_params();
         load_global_options();
@@ -4521,7 +6212,9 @@ void loader_init( CONTEXT *context, void **entry )
     else
     {
 #ifdef _WIN64
-        if (NtCurrentTeb()->WowTebOffset && !((ULONG_PTR)*entry >> 32)) init_wow64( context );
+        if (NtCurrentTeb()->WowTebOffset &&
+            (!((ULONG_PTR)*entry >> 32) || ((ULONG_PTR)*entry >> 32) == ((ULONG_PTR)NtCurrentTeb() >> 32)))
+            init_wow64( context );
 #endif
 #ifdef __arm64ec__
         arm64ec_thread_init();

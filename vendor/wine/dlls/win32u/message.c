@@ -41,11 +41,53 @@ WINE_DEFAULT_DEBUG_CHANNEL(msg);
 WINE_DECLARE_DEBUG_CHANNEL(key);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
 
+static int igamecx_msg_trace(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("IGAMECX_MSG_TRACE") ? 1 : 0;
+    return enabled;
+}
+
+static void igamecx_peek_call_trace( const char *fn, HWND hwnd, UINT first, UINT last,
+                                     UINT flags, int ret )
+{
+    static int enabled = -1;
+    static unsigned long c;
+    if (enabled < 0) enabled = getenv("IGAMECX_PEEK_TRACE") ? 1 : 0;
+    if (!enabled) return;
+    if (ret <= 0 && ((c++ & 0xff) != 1)) return;
+    fprintf( stderr, "[iGameCX PEEKCALL] %s tid=%04x hwnd=%p first=%04x last=%04x flags=%08x ret=%d\n",
+             fn, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+             hwnd, first, last, flags, ret );
+}
+
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
 #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+extern void *igamecx_get_user_shared_data_base(void);
+
+static const struct _KUSER_SHARED_DATA *igamecx_usd(void)
+{
+    static const struct _KUSER_SHARED_DATA *cached;
+    const struct _KUSER_SHARED_DATA *usd = cached;
+
+    if (!usd)
+    {
+        usd = igamecx_get_user_shared_data_base();
+        if (!usd) usd = (const struct _KUSER_SHARED_DATA *)0x7ffe0000;
+        cached = usd;
+    }
+    return usd;
+}
+#define user_shared_data igamecx_usd()
+#else
 static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
+#endif
 
 static LONG atomic_load_long( const volatile LONG *ptr )
 {
@@ -822,7 +864,7 @@ static BOOL unpack_message( HWND hwnd, UINT message, WPARAM *wparam, LPARAM *lpa
     case LB_FINDSTRING:
     case LB_FINDSTRINGEXACT:
     case LB_SELECTSTRING:
-        if (!*buffer) return TRUE;
+        if (!*buffer || !size) return TRUE;
         break;
     case CB_GETLBTEXT:
     {
@@ -1702,17 +1744,23 @@ size_t user_message_size( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
     case LB_DIR:
     case LB_ADDFILE:
     case EM_REPLACESEL:
+        if (other_process && lparam) size = string_size( lparam_ptr, ansi );
+        break;
     case CB_ADDSTRING:
     case CB_INSERTSTRING:
     case CB_FINDSTRING:
     case CB_FINDSTRINGEXACT:
     case CB_SELECTSTRING:
+        if (other_process && lparam && combobox_has_strings( hwnd ))
+            size = string_size( lparam_ptr, ansi );
+        break;
     case LB_ADDSTRING:
     case LB_INSERTSTRING:
     case LB_FINDSTRING:
     case LB_FINDSTRINGEXACT:
     case LB_SELECTSTRING:
-        if (other_process && lparam) size = string_size( lparam_ptr, ansi );
+        if (other_process && lparam && listbox_has_strings( hwnd ))
+            size = string_size( lparam_ptr, ansi );
         break;
     case WM_GETMINMAXINFO:
         size = sizeof(MINMAXINFO);
@@ -3441,8 +3489,32 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
     process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
-    do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
-    while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
+    {
+        unsigned int spins = 0;
+        do
+        {
+            ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+            if (ret != count - 1) break;
+            if (process_driver_events( QS_ALLINPUT, wake_mask, changed_mask )) break;
+            if (++spins == 10000)
+            {
+                struct object_lock lock = OBJECT_LOCK_INIT;
+                const queue_shm_t *queue_shm;
+                UINT wb = 0, cb = 0, ib = 0, wm = 0, cm = 0, status;
+
+                while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
+                {
+                    wb = queue_shm->wake_bits;    wm = queue_shm->wake_mask;
+                    cb = queue_shm->changed_bits; cm = queue_shm->changed_mask;
+                    ib = queue_shm->internal_bits;
+                }
+                ERR( "iGameCX: message wait spinning -- the server keeps reporting this queue "
+                     "signalled and the driver never acknowledges it. timeout %u wake_mask %#x "
+                     "changed_mask %#x | queue wake %#x/%#x changed %#x/%#x internal %#x\n",
+                     timeout, wake_mask, changed_mask, wb, wm, cb, cm, ib );
+            }
+        } while (1);
+    }
 
     if (HIWORD(ret)) /* is it an error code? */
     {
@@ -3492,7 +3564,8 @@ DWORD WINAPI NtUserMsgWaitForMultipleObjectsEx( DWORD count, const HANDLE *handl
                                                 DWORD timeout, DWORD mask, DWORD flags )
 {
     HANDLE wait_handles[MAXIMUM_WAIT_OBJECTS];
-    DWORD i;
+    DWORD i, result;
+    unsigned int diagnostic;
 
     if (count > MAXIMUM_WAIT_OBJECTS-1)
     {
@@ -3504,8 +3577,11 @@ DWORD WINAPI NtUserMsgWaitForMultipleObjectsEx( DWORD count, const HANDLE *handl
     for (i = 0; i < count; i++) wait_handles[i] = normalize_std_handle( handles[i] );
     wait_handles[count] = get_server_queue_handle();
 
-    return wait_objects( count+1, wait_handles, timeout,
-                         (flags & MWMO_INPUTAVAILABLE) ? mask : 0, mask, flags );
+    diagnostic = igx_popup_wait_begin( count, timeout, mask, flags );
+    result = wait_objects( count+1, wait_handles, timeout,
+                           (flags & MWMO_INPUTAVAILABLE) ? mask : 0, mask, flags );
+    if (diagnostic) ERR( "IGX_POPUP_WAIT seq=%u return=%lu\n", diagnostic, (unsigned long)result );
+    return result;
 }
 
 /***********************************************************************
@@ -3594,7 +3670,9 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
     user_check_not_lock();
     check_for_driver_events();
 
-    if ((ret = peek_message( &msg, &filter )) <= 0)
+    ret = peek_message( &msg, &filter );
+    igamecx_peek_call_trace( "PeekMessage", hwnd, first, last, flags, ret );
+    if (ret <= 0)
     {
         if (!ret)
         {
@@ -3627,6 +3705,12 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
         RtlSetLastWin32Error( ERROR_NOACCESS );
         return FALSE;
     }
+    if (igamecx_msg_trace())
+        fprintf( stderr, "[iGameCX MSG] PEEK tid=%04x hwnd=%p msg=0x%04x (%s) wp=%#lx lp=%#lx\n",
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, msg.hwnd,
+                 msg.message, debugstr_msg_name( msg.message, msg.hwnd ),
+                 (long)msg.wParam, msg.lParam );
+
     *msg_out = msg;
     return TRUE;
 }
@@ -3664,6 +3748,12 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
     if (ret < 0) return -1;
 
     check_for_driver_events();
+
+    if (igamecx_msg_trace())
+        fprintf( stderr, "[iGameCX MSG] GET tid=%04x hwnd=%p msg=0x%04x (%s) wp=%#lx lp=%#lx\n",
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, msg->hwnd,
+                 msg->message, debugstr_msg_name( msg->message, msg->hwnd ),
+                 (long)msg->wParam, msg->lParam );
 
     return msg->message != WM_QUIT;
 }

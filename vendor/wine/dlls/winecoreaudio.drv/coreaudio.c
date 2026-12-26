@@ -43,11 +43,23 @@
 #include <fenv.h>
 #include <unistd.h>
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreAudio/CoreAudioTypes.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <os/lock.h>
+#include <dlfcn.h>
+typedef UInt32 AudioDeviceID;
+enum { kAudioObjectUnknown = 0 };
+#define IGX_IOS_OUTPUT_DEV_ID 1
+#define IGX_IOS_OUTPUT_UID "ios-default-out"
+#else
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioFormat.h>
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
 #include <os/lock.h>
+#endif
 
 #undef LoadResource
 #undef CompareString
@@ -67,11 +79,14 @@
 #include "devpkey.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/igx_slot_heap.h"
 
 #include "unixlib.h"
 
+#if !TARGET_OS_IPHONE
 #if !defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0
 #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
+#endif
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
@@ -92,6 +107,9 @@ struct coreaudio_stream
     HANDLE timer_thread;
 
     BOOL playing, please_quit;
+#if TARGET_OS_IPHONE
+    int recover;
+#endif
     REFERENCE_TIME period;
     UINT32 period_frames;
     UINT32 bufsize_frames, resamp_bufsize_frames;
@@ -116,10 +134,14 @@ static HRESULT osstatus_to_hresult(OSStatus sc)
     switch(sc){
     case kAudioFormatUnsupportedDataFormatError:
     case kAudioFormatUnknownFormatError:
+#if !TARGET_OS_IPHONE
     case kAudioDeviceUnsupportedFormatError:
+#endif
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
+#if !TARGET_OS_IPHONE
     case kAudioHardwareBadDeviceError:
         return AUDCLNT_E_DEVICE_INVALIDATED;
+#endif
     }
     return E_FAIL;
 }
@@ -153,11 +175,14 @@ static int muldiv( int a, int b, int c )
     return ret;
 }
 
+#if !TARGET_OS_IPHONE
 static AudioObjectPropertyScope get_scope(EDataFlow flow)
 {
     return (flow == eRender) ? kAudioDevicePropertyScopeOutput : kAudioDevicePropertyScopeInput;
 }
+#endif
 
+#if !TARGET_OS_IPHONE
 static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
 {
     AudioObjectPropertyAddress addr;
@@ -198,7 +223,43 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
     free(buffers);
     return ret;
 }
+#endif
 
+#if TARGET_OS_IPHONE
+static NTSTATUS unix_get_endpoint_ids(void *args)
+{
+    struct get_endpoint_ids_params *params = args;
+    static const WCHAR nameW[] = {'i','O','S',' ','O','u','t','p','u','t',0};
+    static const char uid[] = IGX_IOS_OUTPUT_UID;
+    struct endpoint *endpoint = params->endpoints;
+    unsigned int needed, offset;
+
+    params->num = 0;
+    params->default_idx = 0;
+
+    if(params->flow != eRender){
+        params->result = S_OK;
+        return STATUS_SUCCESS;
+    }
+
+    params->num = 1;
+    offset = needed = sizeof(*endpoint) * params->num;
+    needed += sizeof(nameW) + ((sizeof(uid) + 1) & ~1);
+
+    if(needed <= params->size){
+        endpoint->name = offset;
+        memcpy((char *)params->endpoints + offset, nameW, sizeof(nameW));
+        offset += sizeof(nameW);
+        endpoint->device = offset;
+        memcpy((char *)params->endpoints + offset, uid, sizeof(uid));
+        params->result = S_OK;
+    }else{
+        params->size = needed;
+        params->result = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    return STATUS_SUCCESS;
+}
+#else
 static NTSTATUS unix_get_endpoint_ids(void *args)
 {
     struct get_endpoint_ids_params *params = args;
@@ -332,6 +393,7 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
 
     return STATUS_SUCCESS;
 }
+#endif
 
 static WAVEFORMATEX *clone_format(const WAVEFORMATEX *fmt)
 {
@@ -565,7 +627,11 @@ static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID ad
 
     memset(&desc, 0, sizeof(desc));
     desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+    desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
     desc.componentSubType = kAudioUnitSubType_HALOutput;
+#endif
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 
     if(!(comp = AudioComponentFindNext(NULL, &desc))){
@@ -601,6 +667,7 @@ static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID ad
         }
     }
 
+#if !TARGET_OS_IPHONE
     sc = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
             kAudioUnitScope_Global, 0, &adevid, sizeof(adevid));
     if(sc != noErr){
@@ -608,6 +675,7 @@ static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID ad
         AudioComponentInstanceDispose(unit);
         return NULL;
     }
+#endif
 
     return unit;
 }
@@ -662,6 +730,15 @@ static HRESULT ca_get_audiodesc(AudioStreamBasicDescription *desc,
     return S_OK;
 }
 
+#if TARGET_OS_IPHONE
+static AudioDeviceID dev_id_from_device(const char *device)
+{
+    if(!strcmp(device, IGX_IOS_OUTPUT_UID))
+        return IGX_IOS_OUTPUT_DEV_ID;
+    WARN("Unknown device UID %s\n", device);
+    return kAudioObjectUnknown;
+}
+#else
 static AudioDeviceID dev_id_from_device(const char *device)
 {
     AudioDeviceID id;
@@ -690,6 +767,7 @@ static AudioDeviceID dev_id_from_device(const char *device)
 
     return id;
 }
+#endif
 
 static UINT ca_channel_layout_to_channel_mask(const AudioChannelLayout *layout)
 {
@@ -846,6 +924,15 @@ static DWORD get_format_channel_mask(const WAVEFORMATEX *fmt)
     return get_channel_mask(fmt->nChannels);
 }
 
+#if TARGET_OS_IPHONE
+static HRESULT get_device_channel_mask(AudioDeviceID dev_id, EDataFlow flow, WORD *n_channels,
+                                       DWORD *channel_mask)
+{
+    *n_channels = 2;
+    *channel_mask = KSAUDIO_SPEAKER_STEREO;
+    return S_OK;
+}
+#else
 static HRESULT get_device_channel_mask(AudioDeviceID dev_id, EDataFlow flow, WORD *n_channels,
                                        DWORD *channel_mask)
 {
@@ -917,6 +1004,7 @@ static HRESULT get_device_channel_mask(AudioDeviceID dev_id, EDataFlow flow, WOR
 
     return S_OK;
 }
+#endif
 
 static BOOL use_mixer(AUDCLNT_SHAREMODE share, const WAVEFORMATEX *fmt, DWORD dev_channel_mask)
 {
@@ -1149,6 +1237,7 @@ mixer_failed:
     return S_OK;
 }
 
+#if !TARGET_OS_IPHONE
 static HRESULT get_device_period_frame_range(AudioDeviceID dev_id, EDataFlow flow,
                                              unsigned int *min_period_frames,
                                              unsigned int *max_period_frames)
@@ -1238,13 +1327,125 @@ static HRESULT get_device_sample_rate(AudioDeviceID dev_id, EDataFlow flow,
     *n_samples_per_sec = rate;
     return S_OK;
 }
+#endif
+
+static OSStatus ca_set_callback(struct coreaudio_stream *stream, AudioComponentInstance unit,
+                                AudioComponentInstance mixer_unit)
+{
+    AURenderCallbackStruct input;
+
+    input.inputProcRefCon = stream;
+    if(stream->flow == eCapture){
+        input.inputProc = ca_capture_cb;
+        return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback,
+                                    kAudioUnitScope_Output, 1, &input, sizeof(input));
+    }
+    input.inputProc = ca_render_cb;
+    return AudioUnitSetProperty(mixer_unit ? mixer_unit : unit, kAudioUnitProperty_SetRenderCallback,
+                                kAudioUnitScope_Input, 0, &input, sizeof(input));
+}
+
+#if TARGET_OS_IPHONE
+#define RECOVER_RESTART  1
+#define RECOVER_RECREATE 2
+
+static void ca_host_recover(void *context, int media_services_reset)
+{
+    struct coreaudio_stream *stream = context;
+    __atomic_fetch_or(&stream->recover, media_services_reset ? RECOVER_RECREATE : RECOVER_RESTART, __ATOMIC_SEQ_CST);
+}
+
+static void ca_host_register(struct coreaudio_stream *stream)
+{
+    void (*reg)(void (*)(void *, int), void *) = dlsym(RTLD_DEFAULT, "igx_audio_register");
+    if(reg) reg(ca_host_recover, stream);
+}
+
+static void ca_host_unregister(struct coreaudio_stream *stream)
+{
+    void (*unreg)(void *) = dlsym(RTLD_DEFAULT, "igx_audio_unregister");
+    if(unreg) unreg(stream);
+}
+
+static void ca_recreate_units(struct coreaudio_stream *stream)
+{
+    AudioComponentInstance unit, mixer_unit = NULL, old_unit, old_mixer;
+    AudioConverterRef converter = NULL, old_converter;
+    AudioStreamBasicDescription dev_desc = stream->dev_desc;
+    OSStatus sc = noErr;
+    HRESULT hr;
+
+    AudioOutputUnitStop(stream->unit);
+    if(!(unit = get_audiounit(stream->flow, stream->dev_id))){
+        ERR("audio stays silent: no new output unit after a media services reset\n");
+        return;
+    }
+    hr = ca_setup_audiounit(stream->dev_id, stream->flow, stream->share, unit, stream->fmt, &dev_desc,
+                            &mixer_unit, &converter);
+    if(SUCCEEDED(hr)){
+        sc = ca_set_callback(stream, unit, mixer_unit);
+        if(sc == noErr) sc = AudioUnitInitialize(unit);
+    }
+    if(FAILED(hr) || sc != noErr){
+        ERR("audio stays silent: unit not rebuilt after a media services reset (%x, %x)\n", (int)hr, (int)sc);
+        if(converter) AudioConverterDispose(converter);
+        AudioComponentInstanceDispose(unit);
+        if(mixer_unit) AudioComponentInstanceDispose(mixer_unit);
+        return;
+    }
+
+    os_unfair_lock_lock(&stream->lock);
+    old_unit = stream->unit;
+    old_mixer = stream->mixer_unit;
+    old_converter = stream->converter;
+    stream->unit = unit;
+    stream->mixer_unit = mixer_unit;
+    stream->converter = converter;
+    stream->dev_desc = dev_desc;
+    os_unfair_lock_unlock(&stream->lock);
+
+    AudioComponentInstanceDispose(old_unit);
+    if(old_mixer) AudioComponentInstanceDispose(old_mixer);
+    if(old_converter) AudioConverterDispose(old_converter);
+}
+
+static void ca_recover_stream(struct coreaudio_stream *stream)
+{
+    int what = __atomic_exchange_n(&stream->recover, 0, __ATOMIC_SEQ_CST);
+    OSStatus sc;
+
+    if(!what) return;
+    if(what & RECOVER_RECREATE) ca_recreate_units(stream);
+    else AudioOutputUnitStop(stream->unit);
+    sc = AudioOutputUnitStart(stream->unit);
+    if(sc != noErr) ERR("audio unit did not restart: %x\n", (int)sc);
+}
+#endif
+
+static void ca_retire_stream(void *context)
+{
+    struct coreaudio_stream *stream = context;
+#if TARGET_OS_IPHONE
+    ca_host_unregister(stream);
+#endif
+    AudioOutputUnitStop(stream->unit);
+    AudioComponentInstanceDispose(stream->unit);
+    if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
+    if(stream->converter) AudioConverterDispose(stream->converter);
+    free(stream->resamp_buffer);
+    free(stream->wrap_buffer);
+    free(stream->cap_buffer);
+    free(stream->fmt);
+    free(stream);
+}
 
 static NTSTATUS unix_create_stream(void *args)
 {
     struct create_stream_params *params = args;
+#if !TARGET_OS_IPHONE
     unsigned int min_period_frames, max_period_frames;
+#endif
     struct coreaudio_stream *stream;
-    AURenderCallbackStruct input;
     OSStatus sc;
     SIZE_T size;
 
@@ -1273,6 +1474,7 @@ static NTSTATUS unix_create_stream(void *args)
     stream->flags = params->flags;
     stream->share = params->share;
 
+#if !TARGET_OS_IPHONE
     if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
                                                               &min_period_frames,
                                                               &max_period_frames)))
@@ -1282,6 +1484,9 @@ static NTSTATUS unix_create_stream(void *args)
     stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
     if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
         goto end;
+#else
+    stream->period = params->period;
+#endif
 
     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
@@ -1297,17 +1502,7 @@ static NTSTATUS unix_create_stream(void *args)
                                         &stream->converter);
     if(FAILED(params->result)) goto end;
 
-    input.inputProcRefCon = stream;
-    if(stream->flow == eCapture){
-        input.inputProc = ca_capture_cb;
-        sc = AudioUnitSetProperty(stream->unit, kAudioOutputUnitProperty_SetInputCallback,
-                                  kAudioUnitScope_Output, 1, &input, sizeof(input));
-    }else{
-        AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
-        input.inputProc = ca_render_cb;
-        sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
-                                  kAudioUnitScope_Input, 0, &input, sizeof(input));
-    }
+    sc = ca_set_callback(stream, stream->unit, stream->mixer_unit);
     if(sc != noErr){
         WARN("Couldn't set callback: %x\n", (int)sc);
         params->result = osstatus_to_hresult(sc);
@@ -1353,7 +1548,10 @@ end:
         free(stream);
     } else {
         *params->channel_count = params->fmt->nChannels;
-        *params->stream = (stream_handle)(UINT_PTR)stream;
+        *params->stream = (stream_handle)igx_slot_own(stream, IGX_SLOT_AUDIO, ca_retire_stream);
+#if TARGET_OS_IPHONE
+        ca_host_register(stream);
+#endif
     }
 
     return STATUS_SUCCESS;
@@ -1370,6 +1568,10 @@ static NTSTATUS unix_release_stream( void *args )
         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
         NtClose(stream->timer_thread);
     }
+    igx_slot_disown((UINT_PTR)stream);
+#if TARGET_OS_IPHONE
+    ca_host_unregister(stream);
+#endif
 
     if(stream->unit){
         AudioOutputUnitStop(stream->unit);
@@ -1397,6 +1599,27 @@ static NTSTATUS unix_release_stream( void *args )
     return STATUS_SUCCESS;
 }
 
+#if TARGET_OS_IPHONE
+static NTSTATUS unix_get_mix_format(void *args)
+{
+    struct get_mix_format_params *params = args;
+
+    params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    params->fmt->Format.nChannels = 2;
+    params->fmt->dwChannelMask = 0x3;
+    params->fmt->Format.nSamplesPerSec = 48000;
+    params->fmt->Format.wBitsPerSample = 32;
+    params->fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    params->fmt->Format.nBlockAlign = (params->fmt->Format.wBitsPerSample *
+                                       params->fmt->Format.nChannels) / 8;
+    params->fmt->Format.nAvgBytesPerSec = params->fmt->Format.nSamplesPerSec *
+        params->fmt->Format.nBlockAlign;
+    params->fmt->Samples.wValidBitsPerSample = params->fmt->Format.wBitsPerSample;
+    params->fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+#else
 static NTSTATUS unix_get_mix_format(void *args)
 {
     struct get_mix_format_params *params = args;
@@ -1425,6 +1648,7 @@ static NTSTATUS unix_get_mix_format(void *args)
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
+#endif
 
 static NTSTATUS unix_is_format_supported(void *args)
 {
@@ -1449,13 +1673,21 @@ static NTSTATUS unix_is_format_supported(void *args)
 static NTSTATUS unix_get_device_period(void *args)
 {
     struct get_device_period_params *params = args;
+#if !TARGET_OS_IPHONE
     unsigned int n_samples_per_sec;
     AudioDeviceID dev_id;
 
     dev_id = dev_id_from_device(params->device);
     if (FAILED(params->result = get_device_sample_rate(dev_id, params->flow, &n_samples_per_sec)))
         return STATUS_SUCCESS;
+#endif
 
+#if TARGET_OS_IPHONE
+    if (params->def_period)
+        *params->def_period = 500000;
+    if (params->min_period)
+        *params->min_period = 200000;
+#else
     if (params->def_period)
     {
         unsigned int period_frames;
@@ -1476,6 +1708,7 @@ static NTSTATUS unix_get_device_period(void *args)
 
         *params->min_period = muldiv(min_period_frames, 10000000, n_samples_per_sec);
     }
+#endif
 
     params->result = S_OK;
 
@@ -1594,6 +1827,7 @@ static NTSTATUS unix_get_buffer_size(void *args)
     return STATUS_SUCCESS;
 }
 
+#if !TARGET_OS_IPHONE
 static HRESULT ca_get_max_stream_latency(struct coreaudio_stream *stream, UInt32 *max)
 {
     AudioObjectPropertyAddress addr;
@@ -1645,11 +1879,19 @@ static HRESULT ca_get_max_stream_latency(struct coreaudio_stream *stream, UInt32
 
     return S_OK;
 }
+#endif
 
 static NTSTATUS unix_get_latency(void *args)
 {
     struct get_latency_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+#if TARGET_OS_IPHONE
+    os_unfair_lock_lock(&stream->lock);
+    *params->latency = stream->period;
+    os_unfair_lock_unlock(&stream->lock);
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+#else
     UInt32 latency, stream_latency, size;
     AudioObjectPropertyAddress addr;
     OSStatus sc;
@@ -1683,6 +1925,7 @@ static NTSTATUS unix_get_latency(void *args)
     os_unfair_lock_unlock(&stream->lock);
     params->result = S_OK;
     return STATUS_SUCCESS;
+#endif
 }
 
 static UINT32 get_current_padding_nolock(struct coreaudio_stream *stream)
@@ -1714,6 +1957,9 @@ static void unix_timer_loop(void *args)
     next.QuadPart = last.QuadPart + stream->period;
 
     while(!stream->please_quit){
+#if TARGET_OS_IPHONE
+        ca_recover_stream(stream);
+#endif
         NtSetEvent(stream->event, NULL);
         NtDelayExecution(FALSE, &delay);
         NtQueryPerformanceCounter(&last, NULL);
@@ -1747,6 +1993,9 @@ static NTSTATUS unix_start(void *args)
     }
 
     os_unfair_lock_unlock(&stream->lock);
+#if TARGET_OS_IPHONE
+    if (!stream->timer_thread) ca_recover_stream(stream);
+#endif
     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
 
     return STATUS_SUCCESS;
@@ -2061,6 +2310,7 @@ static NTSTATUS unix_is_started(void *args)
     return STATUS_SUCCESS;
 }
 
+#if !TARGET_OS_IPHONE
 static NTSTATUS get_device_vid_pid(const char *device, DWORD *vid, DWORD *pid)
 {
     UInt32 type_property;
@@ -2098,10 +2348,15 @@ static NTSTATUS get_device_vid_pid(const char *device, DWORD *vid, DWORD *pid)
     }
     return STATUS_UNSUCCESSFUL;
 }
+#endif
 
 static NTSTATUS unix_get_prop_value(void *args)
 {
     struct get_prop_value_params *params = args;
+#if TARGET_OS_IPHONE
+    params->result = E_NOTIMPL;
+    return STATUS_SUCCESS;
+#else
     const PROPERTYKEY *prop = params->prop;
 
     if(IsEqualPropertyKey(*prop, DEVPKEY_Device_InstanceId)){
@@ -2132,8 +2387,15 @@ static NTSTATUS unix_get_prop_value(void *args)
 
     params->result = E_NOTIMPL;
     return STATUS_SUCCESS;
+#endif
 }
 
+#if TARGET_OS_IPHONE
+static NTSTATUS unix_set_volumes(void *args)
+{
+    return STATUS_SUCCESS;
+}
+#else
 static NTSTATUS unix_set_volumes(void *args)
 {
     struct set_volumes_params *params = args;
@@ -2166,6 +2428,7 @@ static NTSTATUS unix_set_volumes(void *args)
 
     return STATUS_SUCCESS;
 }
+#endif
 
 static NTSTATUS unix_set_event_handle(void *args)
 {

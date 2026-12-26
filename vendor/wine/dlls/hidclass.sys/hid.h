@@ -32,6 +32,16 @@
 #include "wine/list.h"
 #include "wine/hid.h"
 
+#include <stdio.h>
+
+extern void wine_igamecx_module_trace( const char *, const char * );
+
+#define IGX_HIDCLASS_TRACE(...) do { \
+        char igx_b[320]; \
+        snprintf( igx_b, sizeof(igx_b), __VA_ARGS__ ); \
+        wine_igamecx_module_trace( "IGAMECX_HIDCLASS_TRACE", igx_b ); \
+    } while (0)
+
 #define DEFAULT_POLL_INTERVAL 200
 #define MAX_POLL_INTERVAL_MSEC 10000
 

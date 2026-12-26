@@ -943,6 +943,35 @@ error:
     return ERROR_NOT_ENOUGH_SERVER_MEMORY;
 }
 
+static DWORD prepare_igamecx_pad_environment(WCHAR **child_environment)
+{
+    WCHAR profile[32], value[4], server[32];
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"IGAMECX_VIRTUAL_PAD");
+    UNICODE_STRING enabled = RTL_CONSTANT_STRING(L"1");
+    NTSTATUS status;
+    const WCHAR *end;
+    SIZE_T bytes;
+    DWORD length = GetEnvironmentVariableW(L"IGAMECX_SIM_SCM_PROFILE", profile, ARRAY_SIZE(profile));
+    if (!length) return ERROR_SUCCESS;
+    if (length >= ARRAY_SIZE(profile) || (wcscmp(profile, L"stock-fresh-v1") &&
+        wcscmp(profile, L"stock-session-v1"))) return ERROR_SUCCESS;
+    length = GetEnvironmentVariableW(L"IGAMECX_SIM_SERVER_PROFILE", server, ARRAY_SIZE(server));
+    if (!length || length >= ARRAY_SIZE(server) || wcscmp(server, L"standalone-v1"))
+        return ERROR_BAD_ENVIRONMENT;
+    length = GetEnvironmentVariableW(L"IGAMECX_VIRTUAL_PAD", value, ARRAY_SIZE(value));
+    if (length != 1 || value[0] != '1') return ERROR_SUCCESS;
+    if (!environment) return ERROR_BAD_ENVIRONMENT;
+    end = environment;
+    while (*end) end += wcslen(end) + 1;
+    bytes = (end - (const WCHAR *)environment + 1) * sizeof(WCHAR);
+    *child_environment = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!*child_environment) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(*child_environment, environment, bytes);
+    status = RtlSetEnvironmentVariable(child_environment, &name, &enabled);
+    if (status) { DestroyEnvironmentBlock(*child_environment); *child_environment = NULL; }
+    return RtlNtStatusToDosError(status);
+}
+
 static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
                                    BOOL *shared_process)
 {
@@ -951,7 +980,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
     STARTUPINFOW si;
     BOOL is_wow64 = FALSE;
     HANDLE token;
-    WCHAR *path;
+    WCHAR *path, *child_environment = NULL;
     DWORD err;
     BOOL r;
 
@@ -1077,6 +1106,14 @@ found:
         CloseHandle(token);
     }
 
+    if ((err = prepare_igamecx_pad_environment(&child_environment)))
+    {
+        service_unlock(service_entry);
+        free(path);
+        release_process(process);
+        return err;
+    }
+
     service_entry->status.dwCurrentState = SERVICE_START_PENDING;
     service_entry->status.dwControlsAccepted = 0;
     ResetEvent(service_entry->status_changed_event);
@@ -1087,11 +1124,13 @@ found:
     process->use_count++;
     service_unlock(service_entry);
 
-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
+    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                       child_environment ? child_environment : environment, NULL, &si, &pi);
+    err = r ? ERROR_SUCCESS : GetLastError();
+    if (child_environment) DestroyEnvironmentBlock(child_environment);
     free(path);
     if (!r)
     {
-        err = GetLastError();
         process_terminate(process);
         release_process(process);
         return err;

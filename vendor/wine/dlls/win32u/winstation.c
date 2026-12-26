@@ -26,6 +26,10 @@
 #include <stdarg.h>
 #include <stddef.h>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include <pthread.h>
 
 #include "ntstatus.h"
@@ -37,6 +41,7 @@
 #include "ntuser_private.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(winstation);
 WINE_DECLARE_DEBUG_CHANNEL(win);
@@ -125,8 +130,21 @@ static NTSTATUS map_shared_session_block( SIZE_T offset, SIZE_T size, struct ses
         WARN( "Failed to open shared session section, status %#x\n", status );
     else
     {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+        {
+            extern NTSTATUS WINAPI igamecx_NtMapViewOfSection_apple(
+                HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T,
+                const LARGE_INTEGER *, SIZE_T *, SECTION_INHERIT, ULONG, ULONG );
+            status = igamecx_NtMapViewOfSection_apple( handle, GetCurrentProcess(),
+                                                      (void **)&block->data, 0, 0,
+                                                      &off, &block->size,
+                                                      ViewUnmap, 0, PAGE_READONLY );
+        }
+        if (status)
+#else
         if ((status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, 0, 0,
                                           &off, &block->size, ViewUnmap, 0, PAGE_READONLY )))
+#endif
             WARN( "Failed to map shared session block, status %#x\n", status );
         else
         {
@@ -199,6 +217,12 @@ void shared_session_init(void)
         shared_session = (const session_shm_t *)block->data;
 }
 
+static NTSTATUS shared_object_gone( const shared_object_t **cache )
+{
+    *cache = NULL;
+    return STATUS_INVALID_HANDLE;
+}
+
 NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **desktop_shm )
 {
     struct session_thread_data *data = get_session_thread_data();
@@ -226,7 +250,7 @@ NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **des
     {
         shared_object_acquire_seqlock( object, &lock->seq );
         *desktop_shm = &object->shm.desktop;
-        lock->id = object->id;
+        if (!(lock->id = object->id)) return shared_object_gone( &data->shared_desktop );
         return STATUS_PENDING;
     }
 
@@ -259,7 +283,7 @@ NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **queue_s
     {
         shared_object_acquire_seqlock( object, &lock->seq );
         *queue_shm = &object->shm.queue;
-        lock->id = object->id;
+        if (!(lock->id = object->id)) return shared_object_gone( &data->shared_queue );
         return STATUS_PENDING;
     }
 
@@ -811,6 +835,9 @@ HWND get_desktop_window(void)
 
     /* don't create an actual explorer desktop window for services */
     is_service = is_service_process();
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    is_service = TRUE;
+#endif
 
     SERVER_START_REQ( get_desktop_window )
     {
@@ -914,7 +941,11 @@ HWND get_desktop_window(void)
     if (!thread_info->top_window) ERR_(win)( "failed to create desktop window\n" );
     else user_driver->pSetDesktopWindow( thread_info->top_window );
 
-    register_builtin_classes();
+    if (!register_builtin_classes())
+    {
+        thread_info->top_window = 0;
+        return 0;
+    }
     return thread_info->top_window;
 }
 

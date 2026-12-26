@@ -1,0 +1,27 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[System\\CurrentControlSet\\Services\\winebus] 1779173172
+#time=1dce75d019935f1
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\drivers\\winebus.sys"
+"Group"="WinePlugPlay"
+"DisplayName"="winebus"
+"Description"="Wine HID bus driver"
+
+[System\\CurrentControlSet\\Enum\\Root\\WINEBUS\\0000] 1779173172
+#time=1dce75d019935f3
+"Service"="winebus"
+"Class"="System"
+"ClassGUID"="{4d36e97d-e325-11ce-bfc1-08002be10318}"
+"HardwareID"=hex(7):72,00,6f,00,6f,00,74,00,5c,00,77,00,69,00,6e,00,65,00,62,00,75,00,73,00,00,00,00,00
+"DeviceDesc"="Wine HID bus driver"
+"ConfigFlags"=dword:00000000
+
+[System\\CurrentControlSet\\Control\\Class\\{4d36e97d-e325-11ce-bfc1-08002be10318}] 1779173172
+#time=1dce75d019935f4
+"Class"="System"

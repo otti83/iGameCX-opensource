@@ -1,6 +1,13 @@
 MODULE    = d3d9.dll
 IMPORTLIB = d3d9
-IMPORTS   = dxguid uuid wined3d
+IMPORTS   = dxguid uuid wined3d user32 gdi32
+EXTRAINCL = -I$(top_srcdir)/dlls/igxmt-transport
+
+UNIXLIB   = d3d9.so
+UNIX_CFLAGS = -I$(top_srcdir)/dlls/igxmt-transport \
+	-I$(top_srcdir)/../d12mt-dist/include-fe9 \
+	-I$(top_srcdir)/../d12mt-dist/include-fe11/vkd3d
+UNIX_LIBS = -lobjc
 
 VER_FILEDESCRIPTION_STR = "Wine Direct3D"
 VER_PRODUCTVERSION      = 5,3,1,904
@@ -10,6 +17,10 @@ SOURCES = \
 	d3d9_main.c \
 	device.c \
 	directx.c \
+	fe9_calls.c \
+	fe9_proxy.c \
+	fe9_res.c \
+	fe9_unix.c \
 	query.c \
 	shader.c \
 	stateblock.c \

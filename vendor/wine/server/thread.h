@@ -87,6 +87,10 @@ struct thread
     struct fd             *wait_fd;       /* fd to use to wake a sleeping client */
     enum run_state         state;         /* running state */
     int                    exit_code;     /* thread exit code */
+    int                    igx_dying;
+    timeout_t              igx_dying_start;
+    unsigned int           igx_dying_polls;
+    struct timeout_user   *igx_dying_timer;
     int                    unix_pid;      /* Unix pid of client */
     int                    unix_tid;      /* Unix tid of client */
     struct context        *context;       /* current context */

@@ -1,0 +1,12 @@
+#ifndef __WINE_D3D11_FE11_PROXY_H
+#define __WINE_D3D11_FE11_PROXY_H
+
+#include "windef.h"
+#include "d3d11.h"
+
+BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, UINT flags,
+        const D3D_FEATURE_LEVEL *feature_levels, UINT levels,
+        ID3D11Device **device_out, D3D_FEATURE_LEVEL *obtained_fl,
+        ID3D11DeviceContext **immediate_context, HRESULT *hr );
+
+#endif

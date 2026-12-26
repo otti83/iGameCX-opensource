@@ -1,7 +1,15 @@
 MODULE    = d3d11.dll
 IMPORTLIB = d3d11
 IMPORTS   = dxguid uuid dxgi wined3d
-EXTRAINCL = $(VKD3D_PE_CFLAGS)
+DELAYIMPORTS = gdi32
+EXTRAINCL = $(VKD3D_PE_CFLAGS) -I$(top_srcdir)/dlls/igxmt-transport
+UNIXLIB   = d3d11.so
+UNIX_CFLAGS = -I$(top_srcdir)/dlls/igxmt-transport \
+	-I$(top_srcdir)/../d12mt-dist/include-fe11 \
+	-I$(top_srcdir)/../d12mt-dist/include-fe11/vkd3d \
+	-I$(top_srcdir)/../d12mt-dist/include-fe11/vkd3d11 \
+	-I$(top_srcdir)/../d12mt/include
+UNIX_LIBS = -lobjc
 
 VER_FILEDESCRIPTION_STR = "Wine Direct3D"
 VER_PRODUCTVERSION      = 7,0,6002,18107
@@ -12,6 +20,10 @@ SOURCES = \
 	d3d11_main.c \
 	decoder.c \
 	device.c \
+	fe11_calls.c \
+	fe11_guestmem.c \
+	fe11_proxy.c \
+	fe11_unix.c \
 	inputlayout.c \
 	shader.c \
 	state.c \

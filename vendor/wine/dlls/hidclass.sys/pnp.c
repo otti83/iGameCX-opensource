@@ -114,6 +114,9 @@ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *b
     DWORD size;
     minidriver *minidriver;
 
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] driver_add_device (hidclass AddDevice): "
+                        "enter bus_pdo=%p\n", bus_pdo );
+
     if ((status = IoGetDevicePropertyData( bus_pdo, &DEVPKEY_Device_InstanceId, LOCALE_NEUTRAL, 0,
                     sizeof(device_id), device_id, &size, &type )))
     {
@@ -145,6 +148,8 @@ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *b
     else fdo->base.class_guid = &GUID_DEVINTERFACE_HID;
 
     status = minidriver->AddDevice( minidriver->minidriver.DriverObject, device );
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] driver_add_device: minidriver AddDevice -> "
+                        "status=%#lx\n", (unsigned long)status );
     if (status != STATUS_SUCCESS)
     {
         ERR( "Minidriver AddDevice failed (%lx)\n", status );
@@ -155,6 +160,8 @@ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *b
     IoAttachDeviceToDeviceStack( device, bus_pdo );
     device->Flags &= ~DO_DEVICE_INITIALIZING;
 
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] driver_add_device: hidclass FDO=%p attached "
+                        "-> STATUS_SUCCESS\n", device );
     return STATUS_SUCCESS;
 }
 
@@ -497,13 +504,20 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
         }
 
         case IRP_MN_START_DEVICE:
+            IGX_HIDCLASS_TRACE( "[hidclass-trace] pnp: IRP_MN_START_DEVICE (hidclass PDO "
+                                "START) device=%p\n", device );
             send_wm_input_device_change( pdo, GIDC_ARRIVAL );
 
             if ((status = IoRegisterDeviceInterface( device, pdo->base.class_guid, NULL, &pdo->link_name )))
             {
                 ERR( "Failed to register interface, status %#lx.\n", status );
+                IGX_HIDCLASS_TRACE( "[hidclass-trace] pnp: IoRegisterDeviceInterface "
+                                    "FAILED status=%#lx (stop, no HID symlink)\n",
+                                    (unsigned long)status );
                 break;
             }
+            IGX_HIDCLASS_TRACE( "[hidclass-trace] pnp: IoRegisterDeviceInterface ok "
+                                "-> HID device interface registered\n" );
 
             /* FIXME: This should probably be done in mouhid.sys. */
             if (desc->UsagePage == HID_USAGE_PAGE_GENERIC && desc->Usage == HID_USAGE_GENERIC_MOUSE)
@@ -520,6 +534,9 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
             IoSetDeviceInterfaceState( &pdo->link_name, TRUE );
             if (pdo->is_mouse) IoSetDeviceInterfaceState( &pdo->mouse_link_name, TRUE );
             if (pdo->is_keyboard) IoSetDeviceInterfaceState( &pdo->keyboard_link_name, TRUE );
+            IGX_HIDCLASS_TRACE( "[hidclass-trace] pnp: IoSetDeviceInterfaceState(TRUE) done "
+                                "-> HID symlink should now be live (is_mouse=%d)\n",
+                                pdo->is_mouse );
 
             pdo->removed = FALSE;
             status = STATUS_SUCCESS;
@@ -665,6 +682,9 @@ NTSTATUS WINAPI HidRegisterMinidriver(HID_MINIDRIVER_REGISTRATION *registration)
 {
     minidriver *driver;
 
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] HidRegisterMinidriver: enter — a HID "
+                        "minidriver is registering with hidclass\n" );
+
     if (!(driver = calloc(1, sizeof(*driver))))
         return STATUS_NO_MEMORY;
 
@@ -687,6 +707,8 @@ NTSTATUS WINAPI HidRegisterMinidriver(HID_MINIDRIVER_REGISTRATION *registration)
     driver->minidriver = *registration;
     list_add_tail(&minidriver_list, &driver->entry);
 
+    IGX_HIDCLASS_TRACE( "[hidclass-trace] HidRegisterMinidriver: leave -> STATUS_SUCCESS "
+                        "(hidclass minidriver hooked into the driver)\n" );
     return STATUS_SUCCESS;
 }
 

@@ -224,6 +224,10 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     NTSTATUS status;
     ULONG_PTR frame;
     DWORD res;
+#ifdef __APPLE__
+    ULONG64 igx_prev_sp = 0;
+    int igx_sp_stagnation = 0;
+#endif
 
     context = *orig_context;
     dispatch.TargetPc      = 0;
@@ -238,6 +242,27 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
+#ifdef __APPLE__
+        if (context.Pc == 0)
+        {
+            ERR( "iGameCX F10: SEH frame Pc=0, breaking unwind\n" );
+            break;
+        }
+        if (context.Sp == igx_prev_sp)
+        {
+            if (++igx_sp_stagnation >= 4)
+            {
+                ERR( "iGameCX F10: SEH frame Sp stagnation (sp=%I64x), breaking unwind\n",
+                     (unsigned long long)context.Sp );
+                break;
+            }
+        }
+        else
+        {
+            igx_prev_sp = context.Sp;
+            igx_sp_stagnation = 0;
+        }
+#endif
 
         if (!is_valid_frame( dispatch.EstablisherFrame ))
         {
@@ -363,7 +388,14 @@ __ASM_GLOBAL_FUNC( KiUserCallbackDispatcher,
                    ".seh_handler user_callback_handler, @except\n\t"
                    "ldr x0, [sp]\n\t"             /* args */
                    "ldp w1, w2, [sp, #0x08]\n\t"  /* len, id */
+#ifdef __IGAMECX_TEB_VIA_TPIDR
+                   "mrs x3, TPIDRRO_EL0\n\t"
+                   "and x3, x3, #~7\n\t"
+                   "ldr x3, [x3, #48]\n\t"
+                   "ldr x3, [x3, 0x60]\n\t"       /* peb */
+#else
                    "ldr x3, [x18, 0x60]\n\t"      /* peb */
+#endif
                    "ldr x3, [x3, 0x58]\n\t"       /* peb->KernelCallbackTable */
                    "ldr x15, [x3, x2, lsl #3]\n\t"
                    "blr x15\n\t"
@@ -764,7 +796,14 @@ __ASM_GLOBAL_FUNC( RtlRaiseException,
                    "ldr w2, [x1]\n\t"            /* context->ContextFlags */
                    "orr w2, w2, #0x20000000\n\t" /* CONTEXT_UNWOUND_TO_CALL */
                    "str w2, [x1]\n\t"
+#ifdef __IGAMECX_TEB_VIA_TPIDR
+                   "mrs x3, TPIDRRO_EL0\n\t"
+                   "and x3, x3, #~7\n\t"
+                   "ldr x3, [x3, #48]\n\t"
+                   "ldr x3, [x3, #0x60]\n\t"     /* peb */
+#else
                    "ldr x3, [x18, #0x60]\n\t"    /* peb */
+#endif
                    "ldrb w2, [x3, #2]\n\t"       /* peb->BeingDebugged */
                    "cbnz w2, 1f\n\t"
                    "bl dispatch_exception\n"
@@ -868,7 +907,14 @@ __ASM_GLOBAL_FUNC( DbgUiRemoteBreakin,
                    ".seh_save_fplr_x 16\n\t"
                    ".seh_endprologue\n\t"
                    ".seh_handler DbgUiRemoteBreakin_handler, @except\n\t"
+#ifdef __IGAMECX_TEB_VIA_TPIDR
+                   "mrs x0, TPIDRRO_EL0\n\t"
+                   "and x0, x0, #~7\n\t"
+                   "ldr x0, [x0, #48]\n\t"
+                   "ldr x0, [x0, #0x60]\n\t"        /* NtCurrentTeb()->Peb */
+#else
                    "ldr x0, [x18, #0x60]\n\t"       /* NtCurrentTeb()->Peb */
+#endif
                    "ldrb w0, [x0, 0x02]\n\t"        /* peb->BeingDebugged */
                    "cbz w0, 1f\n\t"
                    "bl DbgBreakPoint\n"

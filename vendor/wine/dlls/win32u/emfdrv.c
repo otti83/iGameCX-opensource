@@ -24,6 +24,7 @@
 #endif
 
 #include "ntgdi_private.h"
+#include "igamecx_zone_win32u.h"
 
 
 typedef struct

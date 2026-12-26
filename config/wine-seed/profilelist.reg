@@ -1,0 +1,12 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList] 1797466529
+#time=1dd8dbbb91d28ce
+"ProfilesDirectory"=str(2):"C:\\users"
+
+[Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList] 1797466529
+#time=1dd8dbbb91d28ce
+"ProfilesDirectory"=str(2):"C:\\users"

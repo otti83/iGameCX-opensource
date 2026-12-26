@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <stdio.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -45,7 +46,20 @@ DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
+extern void wine_igamecx_module_trace( const char *, const char * );
+
+#define IGX_WINEBUS_TRACE(...) do { \
+        char igx_b[320]; \
+        snprintf( igx_b, sizeof(igx_b), __VA_ARGS__ ); \
+        wine_igamecx_module_trace( "IGAMECX_WINEBUS_TRACE", igx_b ); \
+    } while (0)
+
 static DRIVER_OBJECT *driver_obj;
+
+static DEVICE_OBJECT *mouse_obj;
+static DEVICE_OBJECT *gamepad_obj;
+static void igx_gamepad_feed_start(void);
+static DEVICE_OBJECT *keyboard_obj;
 
 /* The root-enumerated device stack. */
 static DEVICE_OBJECT *bus_pdo;
@@ -367,6 +381,7 @@ static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 uni
     SHA_CTX ctx;
 
     TRACE("desc %s, parent %s, unix_device %#I64x\n", debugstr_device_desc(desc), debugstr_w(desc->parent), unix_device);
+    IGX_WINEBUS_TRACE( "[winebus-trace] bus_create_hid_device: enter\n" );
 
     swprintf(dev_name, ARRAY_SIZE(dev_name), L"\\Device\\WINEBUS#%p", unix_device);
     RtlInitUnicodeString(&nameW, dev_name);
@@ -374,8 +389,12 @@ static DEVICE_OBJECT *bus_create_hid_device(struct device_desc *desc, UINT64 uni
     if (status)
     {
         FIXME("failed to create device error %#lx\n", status);
+        IGX_WINEBUS_TRACE( "[winebus-trace] bus_create_hid_device: IoCreateDevice failed "
+                           "status=%#lx -> NULL\n", (unsigned long)status );
         return NULL;
     }
+    IGX_WINEBUS_TRACE( "[winebus-trace] bus_create_hid_device: HID PDO created device=%p\n",
+                       device );
 
     RtlEnterCriticalSection(&device_list_cs);
 
@@ -862,18 +881,129 @@ static NTSTATUS handle_IRP_MN_QUERY_DEVICE_TEXT(DEVICE_OBJECT *device, IRP *irp)
 static void mouse_device_create(void)
 {
     struct device_create_params params = {{0}};
+    NTSTATUS igx_st;
 
-    if (winebus_call(mouse_create, &params)) return;
-    bus_create_hid_device(&params.desc, params.device);
+    IGX_WINEBUS_TRACE( "[winebus-trace] mouse_device_create: enter\n" );
+    if ((igx_st = winebus_call(mouse_create, &params)))
+    {
+        IGX_WINEBUS_TRACE( "[winebus-trace] mouse_device_create: winebus_call(mouse_create) "
+                           "-> %#lx (stop, no synthetic mouse)\n", (unsigned long)igx_st );
+        return;
+    }
+    mouse_obj = bus_create_hid_device(&params.desc, params.device);
+    IGX_WINEBUS_TRACE( "[winebus-trace] mouse_device_create: mouse_obj=%p -> "
+                       "IoInvalidateDeviceRelations(BusRelations)\n", mouse_obj );
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
+}
+
+static void gamepad_device_create(void)
+{
+    struct device_create_params params = {{0}};
+    const char *arm = getenv( "IGAMECX_VIRTUAL_PAD" );
+    NTSTATUS igx_st;
+
+    if (!arm || strcmp( arm, "1" ))
+    {
+        IGX_WINEBUS_TRACE( "[winebus-trace] gamepad_device_create: not armed "
+                           "(IGAMECX_VIRTUAL_PAD != 1)\n" );
+        return;
+    }
+    IGX_WINEBUS_TRACE( "[winebus-trace] gamepad_device_create: enter\n" );
+    if ((igx_st = winebus_call(gamepad_create, &params)))
+    {
+        ERR( "iGameCX virtual pad: winebus_call(gamepad_create) failed %#lx -- "
+             "no controller will appear\n", (unsigned long)igx_st );
+        return;
+    }
+    gamepad_obj = bus_create_hid_device(&params.desc, params.device);
+    if (!gamepad_obj)
+        ERR( "iGameCX virtual pad: bus_create_hid_device returned NULL -- "
+             "the PDO was not created\n" );
+    else
+        ERR( "iGameCX virtual pad: HID gamepad PDO created (%p), is_gamepad=%d. "
+             "The feed thread starts next; its first report says so.\n", gamepad_obj, params.desc.is_gamepad );
+    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
+
+    igx_gamepad_feed_start();
+}
+
+static HANDLE gamepad_feed_thread;
+static BOOL gamepad_feed_stop;
+
+static DWORD CALLBACK gamepad_feed_proc(void *arg)
+{
+    struct gamepad_poll_params params;
+    unsigned int reported = 0, refused = 0, said_device = 0;
+    NTSTATUS status;
+
+    IGX_WINEBUS_TRACE( "[winebus-trace] gamepad feed: thread up (8ms poll)\n" );
+
+    while (!gamepad_feed_stop)
+    {
+        Sleep( 8 );
+        if (!gamepad_obj) continue;
+
+        memset( &params, 0, sizeof(params) );
+        params.device = (UINT_PTR)((struct device_extension *)gamepad_obj->DeviceExtension)->unix_device;
+        if (!said_device)
+        {
+            said_device = 1;
+            ERR( "iGameCX virtual pad: feed targets PDO %p unix_device %#I64x\n",
+                 gamepad_obj,
+                 ((struct device_extension *)gamepad_obj->DeviceExtension)->unix_device );
+        }
+        status = winebus_call( gamepad_poll, &params );
+        if (status)
+        {
+            if (status != STATUS_DEVICE_NOT_READY && !refused)
+            {
+                refused = 1;
+                ERR( "iGameCX virtual pad: gamepad_poll returned %#lx -- the pad will "
+                     "not report until this is fixed\n", (unsigned long)status );
+            }
+            continue;
+        }
+        if (!params.changed) continue;
+
+        RtlEnterCriticalSection( &device_list_cs );
+        if (gamepad_obj) process_hid_report( gamepad_obj, params.report, params.report_len );
+        RtlLeaveCriticalSection( &device_list_cs );
+
+        if (!reported)
+        {
+            reported = 1;
+            ERR( "iGameCX virtual pad: FIRST input report delivered (%u bytes). The pad "
+                 "is now feeding; whether the TITLE reacts is a separate question.\n",
+                 (unsigned)params.report_len );
+        }
+    }
+    return 0;
+}
+
+static void igx_gamepad_feed_start(void)
+{
+    if (!gamepad_obj || gamepad_feed_thread) return;
+    gamepad_feed_thread = CreateThread( NULL, 0, gamepad_feed_proc, NULL, 0, NULL );
+    if (!gamepad_feed_thread)
+        ERR( "iGameCX virtual pad: CreateThread(feed) failed -- the device exists "
+             "but nothing will ever move it\n" );
 }
 
 static void keyboard_device_create(void)
 {
     struct device_create_params params = {{0}};
+    NTSTATUS igx_st;
 
-    if (winebus_call(keyboard_create, &params)) return;
-    bus_create_hid_device(&params.desc, params.device);
+    IGX_WINEBUS_TRACE( "[winebus-trace] keyboard_device_create: enter\n" );
+    if ((igx_st = winebus_call(keyboard_create, &params)))
+    {
+        IGX_WINEBUS_TRACE( "[winebus-trace] keyboard_device_create: winebus_call "
+                           "-> %#lx (stop)\n", (unsigned long)igx_st );
+        return;
+    }
+    keyboard_obj = bus_create_hid_device(&params.desc, params.device);
+    IGX_WINEBUS_TRACE( "[winebus-trace] keyboard_device_create: keyboard_obj=%p\n",
+                       keyboard_obj );
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
@@ -1328,10 +1458,13 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         irp->IoStatus.Status = handle_IRP_MN_QUERY_DEVICE_RELATIONS(irp);
         break;
     case IRP_MN_START_DEVICE:
+        IGX_WINEBUS_TRACE( "[winebus-trace] fdo_pnp_dispatch: IRP_MN_START_DEVICE "
+                           "(winebus FDO START) — creating synthetic mouse/keyboard\n" );
         bus_options_init();
 
         mouse_device_create();
         keyboard_device_create();
+        gamepad_device_create();
 
         if (!sdl_driver_init()) options.disable_input = TRUE;
         udev_driver_init();
@@ -1726,10 +1859,14 @@ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *p
     NTSTATUS ret;
 
     TRACE("driver %p, pdo %p.\n", driver, pdo);
+    IGX_WINEBUS_TRACE( "[winebus-trace] driver_add_device (winebus AddDevice): enter "
+                       "driver=%p pdo=%p\n", driver, pdo );
 
     if ((ret = IoCreateDevice(driver, 0, NULL, FILE_DEVICE_BUS_EXTENDER, 0, FALSE, &bus_fdo)))
     {
         ERR("Failed to create FDO, status %#lx.\n", ret);
+        IGX_WINEBUS_TRACE( "[winebus-trace] driver_add_device: IoCreateDevice FDO failed "
+                           "status=%#lx (stop)\n", (unsigned long)ret );
         return ret;
     }
 
@@ -1738,6 +1875,8 @@ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *p
 
     bus_fdo->Flags &= ~DO_DEVICE_INITIALIZING;
 
+    IGX_WINEBUS_TRACE( "[winebus-trace] driver_add_device: winebus FDO=%p attached to "
+                       "PDO=%p -> STATUS_SUCCESS\n", bus_fdo, pdo );
     return STATUS_SUCCESS;
 }
 
@@ -1752,8 +1891,14 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     NTSTATUS ret;
 
     TRACE( "(%p, %s)\n", driver, debugstr_w(path->Buffer) );
+    IGX_WINEBUS_TRACE( "[winebus-trace] DriverEntry: enter driver=%p\n", driver );
 
-    if ((ret = __wine_init_unix_call())) return ret;
+    if ((ret = __wine_init_unix_call()))
+    {
+        IGX_WINEBUS_TRACE( "[winebus-trace] DriverEntry: __wine_init_unix_call failed "
+                           "ret=%#lx (leave)\n", (unsigned long)ret );
+        return ret;
+    }
 
     attr.Length = sizeof(attr);
     attr.ObjectName = path;
@@ -1768,5 +1913,7 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     driver->DriverExtension->AddDevice = driver_add_device;
     driver->DriverUnload = driver_unload;
 
+    IGX_WINEBUS_TRACE( "[winebus-trace] DriverEntry: leave -> STATUS_SUCCESS "
+                       "(AddDevice routine registered)\n" );
     return STATUS_SUCCESS;
 }

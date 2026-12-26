@@ -684,13 +684,33 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
     return STATUS_SUCCESS;
 }
 
-/******************************************************************************
- *           NtGdiDdDDIOpenAdapterFromHdc    (win32u.@)
- */
 NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc )
 {
-    FIXME( "(%p): stub\n", desc );
-    return STATUS_NO_MEMORY;
+    static const WCHAR primary_display[] = { '\\','\\','.','\\','D','I','S','P','L','A','Y','1', 0 };
+    D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME gdi_desc;
+    NTSTATUS status;
+
+    if (!desc) return STATUS_INVALID_PARAMETER;
+
+    memset( &gdi_desc, 0, sizeof(gdi_desc) );
+    memcpy( gdi_desc.DeviceName, primary_display, sizeof(primary_display) );
+
+    status = NtUserCallOneParam( (ULONG_PTR)&gdi_desc,
+                                 NtUserCallOneParam_D3DKMTOpenAdapterFromGdiDisplayName );
+    if (status)
+    {
+        WARN( "primary-display fallback failed: 0x%lx\n", (long)status );
+        return status;
+    }
+
+    desc->hAdapter     = gdi_desc.hAdapter;
+    desc->AdapterLuid  = gdi_desc.AdapterLuid;
+    desc->VidPnSourceId = gdi_desc.VidPnSourceId;
+    TRACE( "hDc=%p -> hAdapter=0x%x LUID={%lx,%lx} VidPnSourceId=%u\n",
+           desc->hDc, desc->hAdapter,
+           (long)desc->AdapterLuid.HighPart, (long)desc->AdapterLuid.LowPart,
+           desc->VidPnSourceId );
+    return STATUS_SUCCESS;
 }
 
 static struct d3dkmt_object *get_allocation_resource_object( struct d3dkmt_object *object )

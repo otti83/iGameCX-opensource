@@ -18,6 +18,14 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#ifdef WINE_UNIX_LIB
+#include "wine/igamecx_guest_ptr.h"
+#undef UlongToPtr
+#define UlongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+#endif
+
 #include "../mmdevapi/unixlib.h"
 
 NTSTATUS unix_midi_init( void * );

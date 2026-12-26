@@ -50,6 +50,70 @@ static inline const char *debugstr_propkey( const DEVPROPKEY *id )
 
 #define MAX_SERVICE_NAME 260
 
+static int igamecx_env_is_set( const char *name_a )
+{
+    const WCHAR *env = NtCurrentTeb()->Peb->ProcessParameters->Environment;
+
+    if (!env) return 0;
+    while (*env)
+    {
+        const WCHAR *p = env;
+        const char *q = name_a;
+        while (*q && *p && (WCHAR)(unsigned char)*q == *p) { q++; p++; }
+        if (!*q && *p == '=') return 1;
+        while (*env) env++;
+        env++;
+    }
+    return 0;
+}
+
+void wine_igamecx_module_trace( const char *env_name, const char *msg )
+{
+    HANDLE h;
+    IO_STATUS_BLOCK io = {{0}};
+    SIZE_T n = 0;
+
+    if (!igamecx_env_is_set( env_name )) return;
+    h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    while (msg[n]) n++;
+    NtWriteFile( h, NULL, NULL, NULL, &io, (void *)msg, (ULONG)n, NULL, NULL );
+}
+
+void wine_igamecx_trace_kv( const char *env_name, const char *prefix,
+                            const char *l1, unsigned long long v1,
+                            const char *l2, unsigned long long v2,
+                            const char *l3, unsigned long long v3 )
+{
+    static const char hd[] = "0123456789abcdef";
+    const char *labels[3];
+    unsigned long long vals[3];
+    char buf[320], *p = buf;
+    int k, i, started;
+
+    if (!igamecx_env_is_set( env_name )) return;
+
+    labels[0] = l1; labels[1] = l2; labels[2] = l3;
+    vals[0] = v1; vals[1] = v2; vals[2] = v3;
+    for (i = 0; prefix[i] && p < buf + 200; i++) *p++ = prefix[i];
+    for (k = 0; k < 3 && labels[k]; k++)
+    {
+        const char *l = labels[k];
+        *p++ = ' ';
+        while (*l && p < buf + 290) *p++ = *l++;
+        *p++ = '='; *p++ = '0'; *p++ = 'x';
+        started = 0;
+        for (i = 15; i >= 0; i--)
+        {
+            unsigned nib = (unsigned)((vals[k] >> (i * 4)) & 0xf);
+            if (nib || started || !i) { *p++ = hd[nib]; started = 1; }
+        }
+    }
+    *p++ = '\n';
+    *p = 0;
+    wine_igamecx_module_trace( env_name, buf );
+}
+
 struct device_interface
 {
     struct wine_rb_entry entry;
@@ -223,38 +287,72 @@ static NTSTATUS get_device_caps( DEVICE_OBJECT *device, DEVICE_CAPABILITIES *cap
 
 static void load_function_driver( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device )
 {
+    static const WCHAR driverW[] = L"\\Driver\\";
     WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(servicesW)];
     WCHAR driver[MAX_SERVICE_NAME] = {0};
     DRIVER_OBJECT *driver_obj;
     UNICODE_STRING string;
     NTSTATUS status;
+    BOOL igamecx_already_loaded = FALSE;
+
+    wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnp-noscm] load_function_driver: entered\n" );
 
     if (!SetupDiGetDeviceRegistryPropertyW( set, sp_device, SPDRP_SERVICE,
             NULL, (BYTE *)driver, sizeof(driver), NULL ))
     {
         WARN("No driver registered for device %p.\n", device);
+        wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+            "[pnp-noscm] load_function_driver: no SPDRP_SERVICE -> return\n" );
         return;
     }
 
-    lstrcpyW( buffer, servicesW );
-    lstrcatW( buffer, driver );
-    RtlInitUnicodeString( &string, buffer );
-    status = ZwLoadDriver( &string );
-    if (status != STATUS_SUCCESS && status != STATUS_IMAGE_ALREADY_LOADED)
+    if (igamecx_env_is_set( "IGAMECX_NTOSKRNL_BOOTSTRAP" ))
     {
-        ERR("Failed to load driver %s, status %#lx.\n", debugstr_w(driver), status);
-        return;
+        lstrcpyW( buffer, driverW );
+        lstrcatW( buffer, driver );
+        RtlInitUnicodeString( &string, buffer );
+        if (ObReferenceObjectByName( &string, OBJ_CASE_INSENSITIVE, NULL,
+                                     0, NULL, KernelMode, NULL, (void **)&driver_obj ) == STATUS_SUCCESS)
+        {
+            igamecx_already_loaded = TRUE;
+            wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                "[pnp-noscm] load_function_driver: driver object already exists -- "
+                "skipping ZwLoadDriver (SCM gate), using the existing \\Driver object\n" );
+        }
+        else
+        {
+            wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+                "[pnp-noscm] load_function_driver: \\Driver object not found "
+                "(driver not yet loaded) -- falling through to ZwLoadDriver\n" );
+        }
     }
 
-    swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", driver );
-    RtlInitUnicodeString( &string, buffer );
-    if (ObReferenceObjectByName( &string, OBJ_CASE_INSENSITIVE, NULL,
-                                 0, NULL, KernelMode, NULL, (void **)&driver_obj ) != STATUS_SUCCESS)
+    if (!igamecx_already_loaded)
     {
-        ERR("Failed to locate loaded driver %s.\n", debugstr_w(driver));
-        return;
+        lstrcpyW( buffer, servicesW );
+        lstrcatW( buffer, driver );
+        RtlInitUnicodeString( &string, buffer );
+        status = ZwLoadDriver( &string );
+        if (status != STATUS_SUCCESS && status != STATUS_IMAGE_ALREADY_LOADED)
+        {
+            ERR("Failed to load driver %s, status %#lx.\n", debugstr_w(driver), status);
+            return;
+        }
+
+        lstrcpyW( buffer, driverW );
+        lstrcatW( buffer, driver );
+        RtlInitUnicodeString( &string, buffer );
+        if (ObReferenceObjectByName( &string, OBJ_CASE_INSENSITIVE, NULL,
+                                     0, NULL, KernelMode, NULL, (void **)&driver_obj ) != STATUS_SUCCESS)
+        {
+            ERR("Failed to locate loaded driver %s.\n", debugstr_w(driver));
+            return;
+        }
     }
 
+    wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnp-noscm] load_function_driver: driver object referenced -- calling AddDevice\n" );
     TRACE("Calling AddDevice routine %p.\n", driver_obj->DriverExtension->AddDevice);
     if (driver_obj->DriverExtension->AddDevice)
         status = driver_obj->DriverExtension->AddDevice( driver_obj, device );
@@ -1759,6 +1857,9 @@ static NTSTATUS WINAPI pnp_manager_driver_entry( DRIVER_OBJECT *driver, UNICODE_
 {
     pnp_manager = driver;
     driver->MajorFunction[IRP_MJ_PNP] = pnp_manager_device_pnp;
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] pnp_manager_driver_entry: pnp_manager set",
+        "driver", (unsigned long long)(ULONG_PTR)driver, NULL, 0, NULL, 0 );
     return STATUS_SUCCESS;
 }
 
@@ -1795,8 +1896,15 @@ void pnp_manager_start(void)
     NTSTATUS status;
     RPC_STATUS err;
 
+    wine_igamecx_module_trace( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] pnp_manager_start: enter\n" );
+
     if ((status = IoCreateDriver( &driver_nameU, pnp_manager_driver_entry )))
         ERR("Failed to create PnP manager driver, status %#lx.\n", status);
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] pnp_manager_start: IoCreateDriver(PnpManager) done",
+        "status", (unsigned long long)(ULONG)status,
+        "pnp_manager", (unsigned long long)(ULONG_PTR)pnp_manager, NULL, 0 );
 
     if ((err = RpcStringBindingComposeW( NULL, protseq, NULL, endpoint, NULL, &binding_str )))
     {
@@ -1809,6 +1917,9 @@ void pnp_manager_start(void)
         ERR("RpcBindingFromStringBinding() failed, error %#lx\n", err);
 
     CreateThread( NULL, 0, device_enum_thread_proc, NULL, 0, NULL );
+    wine_igamecx_trace_kv( "IGAMECX_NTOSKRNL_BOOTSTRAP",
+        "[pnpman-trace] pnp_manager_start: leave",
+        "pnp_manager", (unsigned long long)(ULONG_PTR)pnp_manager, NULL, 0, NULL, 0 );
 }
 
 void pnp_manager_stop_driver( struct wine_driver *driver )

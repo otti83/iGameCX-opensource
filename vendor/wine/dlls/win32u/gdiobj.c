@@ -39,6 +39,7 @@
 #include "ntgdi_private.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "igamecx_zone_win32u.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(gdi);
 
@@ -565,6 +566,8 @@ static void init_gdi_shared(void)
 {
     SIZE_T size = sizeof(*gdi_shared);
 
+    if (gdi_shared) return;
+
     if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, zero_bits,
                                  &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
         return;
@@ -581,6 +584,18 @@ static void init_gdi_shared(void)
 #endif
     /* NOTE: Windows uses 32-bit for 32-bit kernel */
     RtlGetCurrentPeb()->GdiSharedHandleTable = gdi_shared;
+}
+
+NTSTATUS WINAPI DECLSPEC_EXPORT igamecx_force_init_gdi_shared(void)
+{
+#ifndef STATUS_SUCCESS
+# define STATUS_SUCCESS    ((NTSTATUS)0)
+#endif
+#ifndef STATUS_NO_MEMORY
+# define STATUS_NO_MEMORY  ((NTSTATUS)0xC0000017L)
+#endif
+    init_gdi_shared();
+    return gdi_shared ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
 /***********************************************************************

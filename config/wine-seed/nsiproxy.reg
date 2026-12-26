@@ -1,0 +1,14 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[System\\CurrentControlSet\\Services\\nsiproxy] 1779173172
+#time=1dce75d019935f6
+"Type"=dword:00000001
+"Start"=dword:00000003
+"ErrorControl"=dword:00000001
+"ImagePath"="C:\\windows\\system32\\drivers\\nsiproxy.sys"
+"Group"="NDIS"
+"DisplayName"="nsiproxy"
+"Description"="Wine NSI proxy driver"

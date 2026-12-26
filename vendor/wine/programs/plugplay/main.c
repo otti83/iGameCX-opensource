@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <dbt.h>
 #include "winsvc.h"
+#include "winternl.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "plugplay.h"
@@ -265,5 +266,73 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
     };
 
     StartServiceCtrlDispatcherW( service_table );
+    return 0;
+}
+
+static void igamecx_plugplay_inproc_log( const char *s )
+{
+    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
+    IO_STATUS_BLOCK io = {{0}};
+    SIZE_T n = 0;
+    if (h == INVALID_HANDLE_VALUE || h == NULL) return;
+    while (s[n]) n++;
+    NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)s, (ULONG)n, NULL, NULL );
+}
+
+__declspec(dllexport) DWORD WINAPI igamecx_plugplay_inproc_run( void *param )
+{
+    unsigned char endpoint[] = "\\pipe\\wine_plugplay";
+    unsigned char protseq[]  = "ncacn_np";
+    RPC_STATUS err;
+    HANDLE ready_evt;
+    char buf[200];
+
+    igamecx_plugplay_inproc_log( "[iGameCX plugplay-inproc] entry hit\n" );
+
+    err = RpcServerUseProtseqEpA( protseq, 0, endpoint, NULL );
+    snprintf( buf, sizeof(buf),
+              "[iGameCX plugplay-inproc] RpcServerUseProtseqEpA(ncacn_np, %s) -> %lu\n",
+              endpoint, err );
+    igamecx_plugplay_inproc_log( buf );
+    if (err)
+        return err;
+
+    err = RpcServerRegisterIf( plugplay_v0_0_s_ifspec, NULL, NULL );
+    snprintf( buf, sizeof(buf),
+              "[iGameCX plugplay-inproc] RpcServerRegisterIf(plugplay_v0_0_s_ifspec) -> %lu\n",
+              err );
+    igamecx_plugplay_inproc_log( buf );
+    if (err)
+        return err;
+
+    err = RpcServerListen( 1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE );
+    snprintf( buf, sizeof(buf),
+              "[iGameCX plugplay-inproc] RpcServerListen(1, MAX, TRUE) -> %lu (DontWait=TRUE)\n",
+              err );
+    igamecx_plugplay_inproc_log( buf );
+    if (err)
+        return err;
+
+    ready_evt = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"IGAMECX_PLUGPLAY_READY" );
+    if (ready_evt)
+    {
+        SetEvent( ready_evt );
+        CloseHandle( ready_evt );
+        igamecx_plugplay_inproc_log(
+            "[iGameCX plugplay-inproc] IGAMECX_PLUGPLAY_READY signaled\n" );
+    }
+    else
+    {
+        snprintf( buf, sizeof(buf),
+                  "[iGameCX plugplay-inproc] OpenEventW(IGAMECX_PLUGPLAY_READY) -> %lu\n",
+                  GetLastError() );
+        igamecx_plugplay_inproc_log( buf );
+    }
+
+    igamecx_plugplay_inproc_log(
+        "[iGameCX plugplay-inproc] RPC server up; parking thread (SleepEx INFINITE)\n" );
+    SleepEx( INFINITE, FALSE );
+    igamecx_plugplay_inproc_log(
+        "[iGameCX plugplay-inproc] SleepEx returned (unexpected)\n" );
     return 0;
 }

@@ -28,6 +28,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#ifdef __APPLE__
+# include "wine/igx_fw.h"
+#else
+# define igx_dlopen dlopen
+#endif
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <Security/Security.h>
@@ -43,6 +48,7 @@
 #include "wincrypt.h"
 #include "bcrypt.h"
 #include "crypt32_private.h"
+#include "wine/igamecx_guest_ptr.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
@@ -108,7 +114,7 @@ static NTSTATUS process_attach( void *args )
         setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
     }
 
-    if (!(libgnutls_handle = dlopen( SONAME_LIBGNUTLS, RTLD_NOW )))
+    if (!(libgnutls_handle = igx_dlopen( SONAME_LIBGNUTLS, RTLD_NOW )))
     {
         ERR_(winediag)( "failed to load libgnutls, no support for pfx import/export\n" );
         return STATUS_DLL_NOT_FOUND;
@@ -952,6 +958,7 @@ static const char * const CRYPT_knownLocations[] = {
  "/usr/local/share/certs/",
  "/etc/sfw/openssl/certs",
  "/etc/security/cacerts",  /* Android */
+ "/etc/ssl/cert.pem",
 };
 
 static void load_root_certs(void)
@@ -959,6 +966,9 @@ static void load_root_certs(void)
     unsigned int i;
 
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const SecTrustSettingsDomain domains[] = {
         kSecTrustSettingsDomainSystem,
         kSecTrustSettingsDomainAdmin,
@@ -1115,9 +1125,9 @@ static NTSTATUS wow64_enum_root_certs( void *args )
 
     struct enum_root_certs_params params =
     {
-        ULongToPtr( params32->buffer ),
+        igamecx_guest_to_host32( params32->buffer ),
         params32->size,
-        ULongToPtr( params32->needed )
+        igamecx_guest_to_host32( params32->needed )
     };
 
     return enum_root_certs( &params );

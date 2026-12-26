@@ -522,8 +522,8 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
   WIN32_FILE_ATTRIBUTE_DATA fileInfo;
   WCHAR  outputparam[MAXSTRING];
   WCHAR  finaloutput[MAXSTRING];
-  WCHAR  fullfilename[MAX_PATH];
-  WCHAR  thisoutput[MAX_PATH];
+  WCHAR  fullfilename[WCMD_PATH_BUFFER];
+  WCHAR  thisoutput[WCMD_PATH_BUFFER];
   WCHAR  *filepart       = NULL;
   WCHAR  *pos            = *start+1;
   WCHAR  *firstModifier  = pos;
@@ -632,7 +632,7 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
   /* After this, we need full information on the file,
     which is valid not to exist.  */
   if (!skipFileParsing) {
-    if (!WCMD_get_fullpath(outputparam, MAX_PATH, fullfilename, &filepart)) {
+    if (!WCMD_get_fullpath(outputparam, ARRAY_SIZE(fullfilename), fullfilename, &filepart)) {
       exists = FALSE;
       fullfilename[0] = 0x00;
     } else {
@@ -724,14 +724,15 @@ void WCMD_HandleTildeModifiers(WCHAR **start, BOOL atExecute)
     } else {
 
       WCHAR drive[10];
-      WCHAR dir[MAX_PATH];
-      WCHAR fname[MAX_PATH];
-      WCHAR ext[MAX_PATH];
+      WCHAR dir[WCMD_PATH_BUFFER];
+      WCHAR fname[WCMD_PATH_BUFFER];
+      WCHAR ext[WCMD_PATH_BUFFER];
       BOOL doneFileModifier = FALSE;
       BOOL addSpace = (finaloutput[0] != 0x00);
 
       /* Split into components */
-      _wsplitpath(fullfilename, drive, dir, fname, ext);
+      _wsplitpath_s(fullfilename, drive, ARRAY_SIZE(drive), dir, ARRAY_SIZE(dir),
+                    fname, ARRAY_SIZE(fname), ext, ARRAY_SIZE(ext));
 
       /* 5. Handle 'd' : Drive Letter */
       if (wmemchr(firstModifier, 'd', modifierLen) != NULL) {

@@ -1,8 +1,10 @@
 MODULE    = wow64cpu.dll
+UNIXLIB   = wow64cpu.so
 IMPORTS   = wow64 ntdll
-ENABLE_ARCHS = x86_64
+ENABLE_ARCHS = aarch64 x86_64
 
 EXTRADLLFLAGS = -nodefaultlibs -Wl,--image-base,0x10000000
 
 SOURCES = \
-	cpu.c
+	cpu.c \
+	unixlib.c

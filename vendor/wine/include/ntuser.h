@@ -1077,6 +1077,7 @@ enum
     /* temporary exports */
     NtUserExitingThread,
     NtUserThreadDetach,
+    NtUserCallNoParam_RegisterBuiltinClasses,
 };
 
 static inline HWND NtUserGetDesktopWindow(void)

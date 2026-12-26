@@ -30,27 +30,29 @@ static inline struct d2d_wic_render_target *impl_from_IUnknown(IUnknown *iface)
 static HRESULT d2d_wic_render_target_present(IUnknown *outer_unknown)
 {
     struct d2d_wic_render_target *render_target = impl_from_IUnknown(outer_unknown);
-    D3D10_MAPPED_TEXTURE2D mapped_texture;
-    ID3D10Resource *src_resource;
+    D3D11_MAPPED_SUBRESOURCE mapped_texture;
+    ID3D11Resource *src_resource;
     IWICBitmapLock *bitmap_lock;
     UINT dst_size, dst_pitch;
-    ID3D10Device *device;
+    ID3D11DeviceContext *context = NULL;
+    ID3D11Device *device;
     WICRect dst_rect;
     BYTE *src, *dst;
     unsigned int i;
     HRESULT hr;
 
     if (FAILED(hr = IDXGISurface_QueryInterface(render_target->dxgi_surface,
-            &IID_ID3D10Resource, (void **)&src_resource)))
+            &IID_ID3D11Resource, (void **)&src_resource)))
     {
         ERR("Failed to get source resource interface, hr %#lx.\n", hr);
         goto end;
     }
 
-    ID3D10Texture2D_GetDevice(render_target->readback_texture, &device);
-    ID3D10Device_CopyResource(device, (ID3D10Resource *)render_target->readback_texture, src_resource);
-    ID3D10Device_Release(device);
-    ID3D10Resource_Release(src_resource);
+    ID3D11Texture2D_GetDevice(render_target->readback_texture, &device);
+    ID3D11Device_GetImmediateContext(device, &context);
+    ID3D11Device_Release(device);
+    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)render_target->readback_texture, src_resource);
+    ID3D11Resource_Release(src_resource);
 
     dst_rect.X = 0;
     dst_rect.Y = 0;
@@ -76,7 +78,8 @@ static HRESULT d2d_wic_render_target_present(IUnknown *outer_unknown)
         goto end;
     }
 
-    if (FAILED(hr = ID3D10Texture2D_Map(render_target->readback_texture, 0, D3D10_MAP_READ, 0, &mapped_texture)))
+    if (FAILED(hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)render_target->readback_texture, 0, D3D11_MAP_READ, 0,
+            &mapped_texture)))
     {
         ERR("Failed to map readback texture, hr %#lx.\n", hr);
         IWICBitmapLock_Release(bitmap_lock);
@@ -92,10 +95,12 @@ static HRESULT d2d_wic_render_target_present(IUnknown *outer_unknown)
         dst += dst_pitch;
     }
 
-    ID3D10Texture2D_Unmap(render_target->readback_texture, 0);
+    ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)render_target->readback_texture, 0);
     IWICBitmapLock_Release(bitmap_lock);
 
 end:
+    if (context)
+        ID3D11DeviceContext_Release(context);
     return S_OK;
 }
 
@@ -128,7 +133,7 @@ static ULONG STDMETHODCALLTYPE d2d_wic_render_target_Release(IUnknown *iface)
     if (!refcount)
     {
         IWICBitmap_Release(render_target->bitmap);
-        ID3D10Texture2D_Release(render_target->readback_texture);
+        ID3D11Texture2D_Release(render_target->readback_texture);
         IUnknown_Release(render_target->dxgi_inner);
         IDXGISurface_Release(render_target->dxgi_surface);
         free(render_target);
@@ -184,12 +189,12 @@ static HRESULT d2d_wic_resolve_pixel_format(D2D1_PIXEL_FORMAT *pixel_format,
 }
 
 HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, ID2D1Factory1 *factory,
-        ID3D10Device1 *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc)
+        ID3D11Device *d3d_device, IWICBitmap *bitmap, const D2D1_RENDER_TARGET_PROPERTIES *desc)
 {
     D2D1_RENDER_TARGET_PROPERTIES rt_desc;
-    D3D10_TEXTURE2D_DESC texture_desc;
+    D3D11_TEXTURE2D_DESC texture_desc;
     WICPixelFormatGUID bitmap_format;
-    ID3D10Texture2D *texture;
+    ID3D11Texture2D *texture;
     IDXGIDevice *dxgi_device;
     ID2D1Device *device;
     HRESULT hr;
@@ -235,42 +240,42 @@ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, 
 
     texture_desc.SampleDesc.Count = 1;
     texture_desc.SampleDesc.Quality = 0;
-    texture_desc.Usage = D3D10_USAGE_DEFAULT;
-    texture_desc.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     texture_desc.CPUAccessFlags = 0;
     texture_desc.MiscFlags = desc->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE ?
-            D3D10_RESOURCE_MISC_GDI_COMPATIBLE : 0;
+            D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0;
 
-    if (FAILED(hr = ID3D10Device1_CreateTexture2D(d3d_device, &texture_desc, NULL, &texture)))
+    if (FAILED(hr = ID3D11Device_CreateTexture2D(d3d_device, &texture_desc, NULL, &texture)))
     {
         WARN("Failed to create texture, hr %#lx.\n", hr);
         return hr;
     }
 
-    hr = ID3D10Texture2D_QueryInterface(texture, &IID_IDXGISurface, (void **)&render_target->dxgi_surface);
-    ID3D10Texture2D_Release(texture);
+    hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGISurface, (void **)&render_target->dxgi_surface);
+    ID3D11Texture2D_Release(texture);
     if (FAILED(hr))
     {
         WARN("Failed to get DXGI surface interface, hr %#lx.\n", hr);
         return hr;
     }
 
-    texture_desc.Usage = D3D10_USAGE_STAGING;
+    texture_desc.Usage = D3D11_USAGE_STAGING;
     texture_desc.BindFlags = 0;
-    texture_desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+    texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     texture_desc.MiscFlags = 0;
 
-    if (FAILED(hr = ID3D10Device1_CreateTexture2D(d3d_device, &texture_desc, NULL, &render_target->readback_texture)))
+    if (FAILED(hr = ID3D11Device_CreateTexture2D(d3d_device, &texture_desc, NULL, &render_target->readback_texture)))
     {
         WARN("Failed to create readback texture, hr %#lx.\n", hr);
         IDXGISurface_Release(render_target->dxgi_surface);
         return hr;
     }
 
-    if (FAILED(hr = ID3D10Device1_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
+    if (FAILED(hr = ID3D11Device_QueryInterface(d3d_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {
         WARN("Failed to get DXGI device, hr %#lx.\n", hr);
-        ID3D10Texture2D_Release(render_target->readback_texture);
+        ID3D11Texture2D_Release(render_target->readback_texture);
         IDXGISurface_Release(render_target->dxgi_surface);
         return hr;
     }
@@ -280,7 +285,7 @@ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, 
     if (FAILED(hr))
     {
         WARN("Failed to create D2D device, hr %#lx.\n", hr);
-        ID3D10Texture2D_Release(render_target->readback_texture);
+        ID3D11Texture2D_Release(render_target->readback_texture);
         IDXGISurface_Release(render_target->dxgi_surface);
         return hr;
     }
@@ -292,7 +297,7 @@ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, 
     if (FAILED(hr))
     {
         WARN("Failed to create DXGI surface render target, hr %#lx.\n", hr);
-        ID3D10Texture2D_Release(render_target->readback_texture);
+        ID3D11Texture2D_Release(render_target->readback_texture);
         IDXGISurface_Release(render_target->dxgi_surface);
         return hr;
     }
@@ -302,7 +307,7 @@ HRESULT d2d_wic_render_target_init(struct d2d_wic_render_target *render_target, 
     {
         WARN("Failed to retrieve ID2D1RenderTarget interface, hr %#lx.\n", hr);
         IUnknown_Release(render_target->dxgi_inner);
-        ID3D10Texture2D_Release(render_target->readback_texture);
+        ID3D11Texture2D_Release(render_target->readback_texture);
         IDXGISurface_Release(render_target->dxgi_surface);
         return hr;
     }

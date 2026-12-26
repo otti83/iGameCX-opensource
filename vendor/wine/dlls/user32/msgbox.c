@@ -383,11 +383,53 @@ static INT_PTR CALLBACK MSGBOX_DlgProc( HWND hwnd, UINT message,
 }
 
 
+static void igamecx_trace_msgbox_caller( const char *entry, const void *pc )
+{
+    static int enabled = -1;
+    HMODULE mod = NULL;
+    IMAGE_NT_HEADERS *nt;
+    WCHAR path[MAX_PATH];
+    char secbuf[IMAGE_SIZEOF_SHORT_NAME + 1] = "<unknown>";
+    DWORD rva;
+
+    if (enabled < 0)
+    {
+        char v[8];
+        enabled = (GetEnvironmentVariableA( "IGAMECX_TRACE_DIALOG_CALLER", v, sizeof(v) )
+                   && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    if (!enabled) return;
+
+    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (const WCHAR *)pc, &mod ) || !mod)
+    {
+        ERR( "[iGameCX DLGCALLER] %s pc=%p module=<none>\n", entry, pc );
+        return;
+    }
+
+    if (!GetModuleFileNameW( mod, path, ARRAY_SIZE(path) )) path[0] = 0;
+    rva = (DWORD)((const BYTE *)pc - (const BYTE *)mod);
+    if ((nt = RtlImageNtHeader( mod )))
+    {
+        IMAGE_SECTION_HEADER *sec = RtlImageRvaToSection( nt, mod, rva );
+        if (sec)
+        {
+            memcpy( secbuf, sec->Name, IMAGE_SIZEOF_SHORT_NAME );
+            secbuf[IMAGE_SIZEOF_SHORT_NAME] = 0;
+        }
+    }
+    ERR( "[iGameCX DLGCALLER] %s pc=%p module=%s base=%p rva=0x%x section=%s\n",
+         entry, pc, wine_dbgstr_w(path), mod, rva, secbuf );
+}
+
+
 /**************************************************************************
  *		MessageBoxA (USER32.@)
  */
 INT WINAPI MessageBoxA(HWND hWnd, LPCSTR text, LPCSTR title, UINT type)
 {
+    igamecx_trace_msgbox_caller( "MessageBoxA", __builtin_return_address(0) );
     return MessageBoxExA(hWnd, text, title, type, LANG_NEUTRAL);
 }
 
@@ -397,6 +439,7 @@ INT WINAPI MessageBoxA(HWND hWnd, LPCSTR text, LPCSTR title, UINT type)
  */
 INT WINAPI MessageBoxW( HWND hwnd, LPCWSTR text, LPCWSTR title, UINT type )
 {
+    igamecx_trace_msgbox_caller( "MessageBoxW", __builtin_return_address(0) );
     return MessageBoxExW(hwnd, text, title, type, LANG_NEUTRAL);
 }
 
@@ -408,6 +451,8 @@ INT WINAPI MessageBoxExA( HWND hWnd, LPCSTR text, LPCSTR title,
                               UINT type, WORD langid )
 {
     MSGBOXPARAMSA msgbox;
+
+    igamecx_trace_msgbox_caller( "MessageBoxExA", __builtin_return_address(0) );
 
     msgbox.cbSize = sizeof(msgbox);
     msgbox.hwndOwner = hWnd;
@@ -430,6 +475,8 @@ INT WINAPI MessageBoxExW( HWND hWnd, LPCWSTR text, LPCWSTR title,
                               UINT type, WORD langid )
 {
     MSGBOXPARAMSW msgbox;
+
+    igamecx_trace_msgbox_caller( "MessageBoxExW", __builtin_return_address(0) );
 
     msgbox.cbSize = sizeof(msgbox);
     msgbox.hwndOwner = hWnd;
@@ -470,6 +517,8 @@ INT WINAPI MessageBoxTimeoutW( HWND hWnd, LPCWSTR text, LPCWSTR title,
  */
 INT WINAPI MessageBoxIndirectA( LPMSGBOXPARAMSA msgbox )
 {
+    igamecx_trace_msgbox_caller( "MessageBoxIndirectA", __builtin_return_address(0) );
+
     MSGBOXPARAMSW msgboxW;
     UNICODE_STRING textW, captionW, iconW;
     int ret;
@@ -517,6 +566,8 @@ INT WINAPI MessageBoxIndirectA( LPMSGBOXPARAMSA msgbox )
  */
 INT WINAPI MessageBoxIndirectW( LPMSGBOXPARAMSW msgbox )
 {
+    igamecx_trace_msgbox_caller( "MessageBoxIndirectW", __builtin_return_address(0) );
+
     LPVOID tmplate;
     HRSRC hRes;
     int ret;

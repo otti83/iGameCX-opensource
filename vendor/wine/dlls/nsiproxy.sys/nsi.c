@@ -32,6 +32,9 @@
 #include <linux/rtnetlink.h>
 #endif
 #ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
 #endif
@@ -247,11 +250,11 @@ static NTSTATUS poll_events(void)
     }
     return STATUS_SUCCESS;
 }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
+static int sock = -1;
+
 static NTSTATUS poll_events(void)
 {
-    static int sock = -1;
-
     if (sock == -1)
     {
         static const struct kev_request req =
@@ -282,7 +285,16 @@ static NTSTATUS poll_events(void)
         NTSTATUS status;
         int len;
 
+#ifdef __APPLE__
+        {
+            extern void igx_unix_safe_wait_begin(void), igx_unix_safe_wait_end(void);
+            igx_unix_safe_wait_begin();
+            len = recv( sock, &msg, sizeof(msg), 0 );
+            igx_unix_safe_wait_end();
+        }
+#else
         len = recv( sock, &msg, sizeof(msg), 0 );
+#endif
         if (len < sizeof(msg))
         {
             if (errno == EINTR) continue;
@@ -319,6 +331,11 @@ static NTSTATUS poll_events(void)
 
     return STATUS_SUCCESS;
 }
+#else
+static NTSTATUS poll_events(void)
+{
+    return STATUS_NOT_SUPPORTED;
+}
 #endif
 
 static NTSTATUS unix_nsi_get_notification( void *args )
@@ -338,6 +355,17 @@ static NTSTATUS unix_nsi_get_notification( void *args )
 static NTSTATUS unix_nsi_get_notification( void *args )
 {
     return STATUS_NOT_IMPLEMENTED;
+}
+#endif
+
+#ifdef __APPLE__
+__attribute__((visibility("default"))) void igx_slot_image_teardown(void)
+{
+#if !TARGET_OS_IPHONE
+    if (sock != -1) close( sock );
+    sock = -1;
+#endif
+    icmp_close_pipe();
 }
 #endif
 

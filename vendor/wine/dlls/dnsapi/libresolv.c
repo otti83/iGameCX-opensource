@@ -57,6 +57,10 @@
 #include "wine/debug.h"
 #include "dnsapi.h"
 
+#include "wine/igamecx_guest_ptr.h"
+#undef ULongToPtr
+#define ULongToPtr(x) igamecx_guest_to_host32( (unsigned int)(ULONG_PTR)(x) )
+
 WINE_DEFAULT_DEBUG_CHANNEL(dnsapi);
 
 /* call res_init() just once because of a bug in Mac OS X 10.4 */
