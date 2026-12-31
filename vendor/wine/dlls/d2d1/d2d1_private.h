@@ -170,6 +170,14 @@ struct d2d_indexed_objects
     size_t count;
 };
 
+struct d2d_layer_entry
+{
+    ID2D1Image *target;
+    ID2D1Bitmap1 *bitmap;
+    D2D1_LAYER_PARAMETERS1 parameters;
+    D2D1_MATRIX_3X2_F transform;
+};
+
 struct d2d_device_context
 {
     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
@@ -219,6 +227,8 @@ struct d2d_device_context
     D2D1_RENDER_TARGET_PROPERTIES desc;
     D2D1_SIZE_U pixel_size;
     struct d2d_clip_stack clip_stack;
+    struct d2d_layer_entry *layers;
+    size_t layer_count, layer_capacity;
 
     struct d2d_indexed_objects vertex_buffers;
 };
@@ -685,6 +695,8 @@ HRESULT d2d_geometry_realization_init(struct d2d_geometry_realization *realizati
         ID2D1Factory *factory, ID2D1Geometry *geometry);
 struct d2d_geometry_realization *unsafe_impl_from_ID2D1GeometryRealization(ID2D1GeometryRealization *iface);
 
+#define D2D_EFFECT_SHADER_COUNT 8
+
 struct d2d_device
 {
     ID2D1Device6 ID2D1Device6_iface;
@@ -697,7 +709,13 @@ struct d2d_device
     ID3D10Blob *precompiled_shape_ps;
 
     struct d2d_indexed_objects shaders;
+
+    ID3D11VertexShader *effect_vs;
+    ID3D11PixelShader *effect_ps[D2D_EFFECT_SHADER_COUNT];
 };
+
+HRESULT d2d_effect_render(struct d2d_device_context *context, ID2D1Image *image, const D2D1_RECT_F *wanted,
+        BOOL unbounded, struct d2d_bitmap **bitmap, D2D1_POINT_2F *origin);
 
 struct d2d_device *unsafe_impl_from_ID2D1Device(ID2D1Device1 *iface);
 HRESULT d2d_device_add_indexed_object(struct d2d_indexed_objects *objects, const GUID *id,
@@ -928,6 +946,9 @@ struct d2d_command_list
 
 HRESULT d2d_command_list_create(ID2D1Factory *factory, struct d2d_command_list **command_list);
 struct d2d_command_list *unsafe_impl_from_ID2D1CommandList(ID2D1CommandList *iface);
+HRESULT d2d_command_list_replay(ID2D1CommandList *command_list, ID2D1DeviceContext *context,
+        const D2D1_MATRIX_3X2_F *base);
+HRESULT d2d_gdi_metafile_create(ID2D1Factory *factory, IStream *stream, ID2D1GdiMetafile **metafile);
 void d2d_command_list_begin_draw(struct d2d_command_list *command_list, const struct d2d_device_context *context);
 void d2d_command_list_set_antialias_mode(struct d2d_command_list *command_list, D2D1_ANTIALIAS_MODE mode);
 void d2d_command_list_set_primitive_blend(struct d2d_command_list *command_list,

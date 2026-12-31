@@ -28,6 +28,9 @@
 
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
@@ -593,6 +596,54 @@ static HRESULT surface_cpu_blt_compressed(const BYTE *src_data, BYTE *dst_data,
     return E_NOTIMPL;
 }
 
+#ifdef __SSE2__
+
+static unsigned int surface_colorkey_row_sse2(uint8_t *dst, const uint8_t *src,
+        unsigned int width, unsigned int bpp, uint32_t keymask, uint32_t key)
+{
+    unsigned int i, count = width * bpp / 16;
+    __m128i mask, k, s, eq;
+    unsigned int m;
+
+    if (bpp == 1)
+    {
+        mask = _mm_set1_epi8(keymask);
+        k = _mm_set1_epi8(key);
+    }
+    else if (bpp == 2)
+    {
+        mask = _mm_set1_epi16(keymask);
+        k = _mm_set1_epi16(key);
+    }
+    else
+    {
+        mask = _mm_set1_epi32(keymask);
+        k = _mm_set1_epi32(key);
+    }
+
+    for (i = 0; i < count; ++i, src += 16, dst += 16)
+    {
+        s = _mm_loadu_si128((const __m128i *)src);
+        eq = _mm_and_si128(s, mask);
+        if (bpp == 4)
+            eq = _mm_cmpeq_epi32(eq, k);
+        else if (bpp == 2)
+            eq = _mm_cmpeq_epi16(eq, k);
+        else
+            eq = _mm_cmpeq_epi8(eq, k);
+
+        if (!(m = _mm_movemask_epi8(eq)))
+            _mm_storeu_si128((__m128i *)dst, s);
+        else if (m != 0xffff)
+            _mm_storeu_si128((__m128i *)dst, _mm_or_si128(_mm_andnot_si128(eq, s),
+                    _mm_and_si128(eq, _mm_loadu_si128((const __m128i *)dst))));
+    }
+
+    return count * 16 / bpp;
+}
+
+#endif
+
 static HRESULT surface_cpu_blt_plane(const struct wined3d_map_desc *dst_map,
         const struct wined3d_format *dst_format, const struct wined3d_box *dst_box,
         const struct wined3d_map_desc *src_map, const struct wined3d_format *src_format,
@@ -802,6 +853,9 @@ do { \
         int dstyinc = dst_map->row_pitch, dstxinc = bpp;
         uint32_t keylow = 0xffffffff, keyhigh = 0, keymask = 0xffffffff;
         uint32_t destkeylow = 0x0, destkeyhigh = 0xffffffff, destkeymask = 0xffffffff;
+#ifdef __SSE2__
+        bool single_key;
+#endif
 
         if (flags & (WINED3D_BLT_SRC_CKEY | WINED3D_BLT_DST_CKEY
                 | WINED3D_BLT_SRC_CKEY_OVERRIDE | WINED3D_BLT_DST_CKEY_OVERRIDE))
@@ -942,6 +996,15 @@ do { \
             flags &= ~WINED3D_BLT_FX;
         }
 
+#ifdef __SSE2__
+        single_key = xinc == 0x10000 && dstxinc == bpp && !destkeylow && destkeyhigh == 0xffffffff
+                && keylow == keyhigh && !(keylow & ~keymask) && (bpp == 4 || !(keylow >> (bpp * 8)));
+#define COLORKEY_ROW(d, s) (single_key && (uintptr_t)(d) - (uintptr_t)(s) - 1 >= 15 \
+        ? surface_colorkey_row_sse2((uint8_t *)(d), (const uint8_t *)(s), dst_width, bpp, keymask, keylow) : 0)
+#else
+#define COLORKEY_ROW(d, s) 0
+#endif
+
 #define COPY_COLORKEY_FX(type) \
 do { \
     const type *s; \
@@ -949,8 +1012,9 @@ do { \
     for (y = sy = 0; y < dst_height; ++y, sy += yinc) \
     { \
         s = (const type *)(sbase + (sy >> 16) * src_map->row_pitch); \
-        dx = d; \
-        for (x = sx = 0; x < dst_width; ++x, sx += xinc) \
+        x = COLORKEY_ROW(d, s); \
+        dx = d + x; \
+        for (sx = x << 16; x < dst_width; ++x, sx += xinc) \
         { \
             tmp = s[sx >> 16]; \
             if (((tmp & keymask) < keylow || (tmp & keymask) > keyhigh) \
@@ -1009,6 +1073,7 @@ do { \
                 hr = WINED3DERR_NOTAVAILABLE;
                 goto out;
 #undef COPY_COLORKEY_FX
+#undef COLORKEY_ROW
         }
     }
 
@@ -1496,6 +1561,10 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
     }
 
     flags &= ~(WINED3D_BLT_SYNCHRONOUS | WINED3D_BLT_DO_NOT_WAIT | WINED3D_BLT_WAIT);
+
+    if (src_texture->resource.format->id == WINED3DFMT_P8_UINT
+            || (flags & (WINED3D_BLT_SRC_CKEY | WINED3D_BLT_SRC_CKEY_OVERRIDE)))
+        filter = WINED3D_TEXF_POINT;
 
     if (flags & ~simple_blit)
     {

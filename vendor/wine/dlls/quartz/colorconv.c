@@ -191,7 +191,7 @@ static HRESULT create_context(struct color_converter *filter)
         goto failed;
 
     av_opt_set(sws_ctx, "sws_flags", "neighbor", 0);
-    av_opt_set_int(sws_ctx, "threads", 0, 0);
+    av_opt_set_int(sws_ctx, "threads", 1, 0);
     av_opt_set_int(sws_ctx, "srcw", width, 0);
     av_opt_set_int(sws_ctx, "srch", height, 0);
     av_opt_set_pixel_fmt(sws_ctx, "src_format", sink_subtype->ff_fmt, 0);

@@ -426,6 +426,9 @@ struct wg_muxer_read_data_params
     UINT64 offset;
 };
 
+#include "unixlib_vfw.h"
+#include "unixlib_dxva.h"
+
 enum unix_funcs
 {
     unix_wg_init_gstreamer,
@@ -476,7 +479,18 @@ enum unix_funcs
     unix_wg_muxer_read_data,
     unix_wg_muxer_finalize,
 
+    unix_wg_vfw_open,
+    unix_wg_vfw_decode,
+    unix_wg_vfw_close,
+
+    unix_wg_dxva_open,
+    unix_wg_dxva_decode,
+    unix_wg_dxva_close,
+
     unix_wg_funcs_count,
 };
+
+C_ASSERT(unix_wg_vfw_open == IGX_WG_VFW_FIRST);
+C_ASSERT(unix_wg_dxva_open == IGX_WG_DXVA_FIRST);
 
 #endif /* __WINE_WINEGSTREAMER_UNIXLIB_H */

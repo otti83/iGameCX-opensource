@@ -3,14 +3,16 @@ UNIXLIB   = winegstreamer.so
 IMPORTLIB = winegstreamer
 IMPORTS   = strmbase ole32 oleaut32 msdmo user32
 DELAYIMPORTS = mfplat mf
-UNIX_CFLAGS  = $(GSTREAMER_CFLAGS)
-UNIX_LIBS    = $(GSTREAMER_LIBS) $(PTHREAD_LIBS)
+UNIX_CFLAGS  = $(GSTREAMER_CFLAGS) $(FFMPEG_CFLAGS)
+UNIX_LIBS    = $(GSTREAMER_LIBS) $(FFMPEG_LIBS) $(PTHREAD_LIBS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 
 VER_FILEDESCRIPTION_STR = "Wine GStreamer"
 VER_OLESELFREGISTER     = 1
 
 SOURCES = \
 	aac_decoder.c \
+	ff_unix.c \
+	ff_vt.c \
 	main.c \
 	media_sink.c \
 	media_source.c \

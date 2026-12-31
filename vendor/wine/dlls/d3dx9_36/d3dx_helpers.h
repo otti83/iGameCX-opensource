@@ -464,6 +464,10 @@ struct d3dx_subresource_data
     UINT slice_pitch;
 };
 
+HRESULT d3dx_save_texture_to_buffer(uint32_t dxgi_format, BOOL is_3d, BOOL cube, uint32_t width, uint32_t height,
+        uint32_t depth, uint32_t mips, uint32_t layers, const struct d3dx_subresource_data *levels,
+        enum d3dx_image_file_format file_format, const struct d3dx_buffer_wrapper *wrapper, struct d3dx_buffer *dst);
+
 HRESULT d3dx_create_subresource_data_for_texture(uint32_t width, uint32_t height, uint32_t depth,
         uint32_t mip_levels, uint32_t layer_count, const struct pixel_format_desc *fmt_desc,
         struct d3dx_subresource_data **out_sub_rsrc_data);

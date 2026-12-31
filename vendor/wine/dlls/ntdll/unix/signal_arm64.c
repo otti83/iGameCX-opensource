@@ -155,7 +155,7 @@ static DWORD64 make_esr( ULONG ec, ULONG info )
 
 /* All Registers access - only for local access */
 # define REG_sig(reg_name, context) ((context)->uc_mcontext->__ss.__ ## reg_name)
-# define REGn_sig(reg_num, context) ((context)->uc_mcontext->__ss.__x[reg_num])
+# define REGn_sig(reg_num, context) (((__uint64_t *)&(context)->uc_mcontext->__ss)[reg_num])
 
 /* Special Registers access  */
 # define SP_sig(context)            REG_sig(sp, context)    /* Stack pointer */
@@ -1412,6 +1412,16 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     case sizeof(I386_CONTEXT): machine = IMAGE_FILE_MACHINE_I386; break;
     case sizeof(ARM_CONTEXT): machine = IMAGE_FILE_MACHINE_ARMNT; break;
     default: return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    if (machine == IMAGE_FILE_MACHINE_I386)
+    {
+        const I386_CONTEXT *context = ctx;
+        if ((context->ContextFlags & CONTEXT_I386_DEBUG_REGISTERS) == CONTEXT_I386_DEBUG_REGISTERS && (context->Dr7 & 0xff))
+        {
+            ERR( "iGameCX: hardware breakpoints are not supported (Dr7 %x)\n", (unsigned int)context->Dr7 );
+            return STATUS_NOT_SUPPORTED;
+        }
     }
 
     if (!self)
@@ -2953,12 +2963,22 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
         TRACE( "returning to handler\n" );
         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
         REGn_sig(1, context) = 1;
-        PC_sig(context)      = (ULONG_PTR)longjmp;
+        PC_sig(context)      = (ULONG_PTR)__wine_unix_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }
     if ((frame = get_syscall_frame( data )))
     {
+        extern BOOL igx_virtual_release_after_fault(void);
+
+        data->igx_park_jmp = NULL;
+        if (igx_virtual_release_after_fault())
+        {
+            unsigned int sig;
+            for (sig = 1; sig < NSIG; sig++)
+                if (sigismember( &server_block_set, sig )) sigdelset( &context->uc_sigmask, sig );
+            ERR( "iGameCX: the system call that faulted held the memory lock; given back\n" );
+        }
         {
             static unsigned int igx_seen;
             if (igx_seen < 24)
@@ -2993,6 +3013,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
 static int g_igx_unix_try_en = 1;
 static int g_igx_unix_try_tr = 0;
 int g_igx_syscall_fault_en = 1;
+static int g_igx_fault_hold;
 
 static void igamecx_unix_try_recovery_init(void)
 {
@@ -3005,6 +3026,7 @@ static void igamecx_unix_try_recovery_init(void)
     else if (d && *d && *d != '0') { g_igx_unix_try_en = 0;           why = "IGAMECX_DISABLE_UNIX_TRY_RECOVERY"; }
     else                           { g_igx_unix_try_en = 1;           why = "built-in default"; }
     g_igx_unix_try_tr = (t && *t && *t != '0') ? 1 : 0;
+    { const char *fh = getenv( "IGAMECX_FOREIGN_FAULT_HOLD" ); g_igx_fault_hold = fh && fh[0] == '1'; }
     { const char *sf = getenv( "IGAMECX_SYSCALL_FAULT" ); g_igx_syscall_fault_en = !(sf && sf[0] == '0'); }
 
     fprintf( stderr, "[iGameCX P6-174] unix __TRY recovery %s (%s) — a guarded host fault "
@@ -3018,6 +3040,27 @@ static void igamecx_unix_try_recovery_init(void)
 #endif
 
 #if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static void igx_print_fault_context( ucontext_t *context )
+{
+    uintptr_t pc = PC_sig( context ), fp = FP_sig( context ), low = SP_sig( context );
+    unsigned int i;
+    Dl_info info;
+
+    for (i = 0; i < 29; i++) fprintf( stderr, "%sx%u=%#llx", i % 6 ? " " : "\n[iGameCX]   ", i, (unsigned long long)REGn_sig( i, context ) );
+    fprintf( stderr, "\n" );
+    for (i = 0; i < 24; i++)
+    {
+        memset( &info, 0, sizeof(info) );
+        dladdr( (void *)pc, &info );
+        fprintf( stderr, "[iGameCX]   #%u %#lx %s (%s)\n", i, (unsigned long)pc, info.dli_sname ? info.dli_sname : "?",
+                 info.dli_fname ? info.dli_fname : "?" );
+        if (fp <= low || fp - low > 0x800000 || (fp & 15)) break;
+        pc = ((uintptr_t *)fp)[1];
+        if (((uintptr_t *)fp)[0] <= fp) break;
+        fp = ((uintptr_t *)fp)[0];
+    }
+}
+
 static struct igx_hook_zone *igx_hook_zone_for_fault( struct thread_data *data, ULONG_PTR sp )
 {
     struct igx_hook_zone *zone = data->igx_hook_zone;
@@ -3065,9 +3108,16 @@ static BOOL igamecx_unix_try_recovery( ucontext_t *context, siginfo_t *siginfo, 
     if (!jmp)
     {
         if (!status) status = STATUS_ACCESS_VIOLATION;
+        if (g_igx_fault_hold)
+        {
+            fprintf( stderr, "[iGameCX] fault at %p in host code below a program's call\n", siginfo->si_addr );
+            igx_print_fault_context( context );
+            for (;;) pause();
+        }
         zone->fault_pc = PC_sig(context);
         zone->fault_addr = (ULONG_PTR)siginfo->si_addr;
         data->igx_hook_zone = NULL;
+        data->igx_park_jmp = NULL;
         REGn_sig(0, context) = (ULONG_PTR)zone->jb;
         REGn_sig(1, context) = (ULONG_PTR)(unsigned int)status;
         PC_sig(context)      = (ULONG_PTR)_longjmp;
@@ -3084,7 +3134,7 @@ static BOOL igamecx_unix_try_recovery( ucontext_t *context, siginfo_t *siginfo, 
     }
     REGn_sig(0, context) = (ULONG_PTR)jmp;
     REGn_sig(1, context) = 1;
-    PC_sig(context)      = (ULONG_PTR)longjmp;
+    PC_sig(context)      = (ULONG_PTR)__wine_unix_longjmp;
     data->jmp_buf = NULL;
     return TRUE;
 }
@@ -3185,12 +3235,58 @@ static inline void *igamecx_apple_x18_read_tsd(void) { return (void *)-1; }
 #endif
 
 
+#ifdef __APPLE__
+static void igx_foreign_fault( int sig, siginfo_t *siginfo, void *sigcontext )
+{
+    static struct { _Atomic uintptr_t thread, pc, addr, since, last; } seen[16];
+    ucontext_t *context = sigcontext;
+    uintptr_t thread = pthread_mach_thread_np( pthread_self() ), pc = PC_sig( context ), addr = (uintptr_t)siginfo->si_addr;
+    uintptr_t now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) / 1000000;
+    unsigned int slot = (thread >> 8) % ARRAY_SIZE(seen);
+    struct sigaction dfl;
+
+    if (seen[slot].thread != thread || seen[slot].pc != pc || seen[slot].addr != addr || now - seen[slot].last > 100)
+    {
+        seen[slot].thread = thread;
+        seen[slot].pc = pc;
+        seen[slot].addr = addr;
+        seen[slot].since = seen[slot].last = now;
+        return;
+    }
+    seen[slot].last = now;
+    if (now - seen[slot].since < 1000) return;
+
+    fprintf( stderr, "[iGameCX] fault %d at %p that nothing repairs, on a thread that is not a program's (main %d)\n", sig, siginfo->si_addr,
+             pthread_main_np() );
+    igx_print_fault_context( context );
+    if (g_igx_fault_hold) for (;;) pause();
+    memset( &dfl, 0, sizeof(dfl) );
+    dfl.sa_handler = SIG_DFL;
+    (sigaction)( sig, &dfl, NULL );
+}
+#endif
+
 /**********************************************************************
  *		segv_handler
  *
  * Handler for SIGSEGV and related errors.
  */
 #if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static void igamecx_usd_move_base( ucontext_t *context, unsigned int Rn, int64_t by )
+{
+    if (Rn == 31) SP_sig(context) += by;
+    else REGn_sig(Rn, context) += by;
+}
+
+static void igamecx_usd_writeback( ucontext_t *context, uint32_t inst )
+{
+    int imm9 = (int)((inst >> 12) & 0x1ff);
+
+    if ((inst & 0x01200400U) != 0x00000400U) return;
+    if (imm9 & 0x100) imm9 |= ~0x1ff;
+    igamecx_usd_move_base( context, (inst >> 5) & 0x1f, imm9 );
+}
+
 static int igamecx_usd_emulate( ucontext_t *context, void *fault_addr )
 {
     if (!user_shared_data) return 0;
@@ -3208,6 +3304,7 @@ static int igamecx_usd_emulate( ucontext_t *context, void *fault_addr )
     }
     if (addr < 0x7ffe0000UL || addr >= 0x7ffe1000UL) return 0;
 
+    static volatile int unknown_logged;
     uint32_t inst = *(volatile uint32_t *)PC_sig( context );
     unsigned int Rt = inst & 0x1f;
     unsigned int Rn = (inst >> 5) & 0x1f;
@@ -3254,36 +3351,59 @@ static int igamecx_usd_emulate( ucontext_t *context, void *fault_addr )
         return 1;
     }
 
-    if ((inst & 0x7FC00000U) == 0x29400000U || (inst & 0xFFC00000U) == 0xA9400000U)
+    if ((inst & 0x3A400000U) == 0x28400000U)
     {
-        int is64 = ((inst & 0x80000000U) != 0);
+        unsigned int opc = inst >> 30, mode = (inst >> 23) & 3, vector = (inst >> 26) & 1;
+        unsigned int size = vector ? 4u << opc : opc == 2 ? 8 : 4;
         int imm7 = (int)((inst >> 15) & 0x7f);
+        if (opc == 3 || (!vector && opc == 1 && mode == 0) || src + 2 * size > (uintptr_t)user_shared_data + 0x1000)
+            goto usd_decline;
         if (imm7 & 0x40) imm7 |= ~0x7f;
-        int64_t off = (int64_t)imm7 * (is64 ? 8 : 4);
-        uint64_t base = REGn_sig(Rn, context);
-        uintptr_t fa = (uintptr_t)base + off;
-        if (fa < 0x7ffe0000UL || fa >= 0x7ffe1000UL) return 0;
-        src = (uintptr_t)user_shared_data + (fa - 0x7ffe0000UL);
-        if (is64)
+        if (vector)
         {
-            uint64_t v1 = *(volatile uint64_t *)src;
-            uint64_t v2 = *(volatile uint64_t *)(src + 8);
-            if (Rt  != 31) REGn_sig(Rt,  context) = v1;
-            if (Rt2 != 31) REGn_sig(Rt2, context) = v2;
+            __uint128_t *v = (__uint128_t *)context->uc_mcontext->__ns.__v;
+            v[Rt] = 0;  memcpy( &v[Rt],  (const void *)src, size );
+            v[Rt2] = 0; memcpy( &v[Rt2], (const void *)(src + size), size );
         }
         else
         {
-            uint32_t v1 = *(volatile uint32_t *)src;
-            uint32_t v2 = *(volatile uint32_t *)(src + 4);
+            uint64_t v1 = 0, v2 = 0;
+            memcpy( &v1, (const void *)src, size );
+            memcpy( &v2, (const void *)(src + size), size );
+            if (opc == 1) { v1 = (int64_t)(int32_t)v1; v2 = (int64_t)(int32_t)v2; }
             if (Rt  != 31) REGn_sig(Rt,  context) = v1;
             if (Rt2 != 31) REGn_sig(Rt2, context) = v2;
         }
+        if (mode & 1) igamecx_usd_move_base( context, Rn, (int64_t)imm7 * (int)size );
         PC_sig( context ) += 4;
         return 1;
     }
 
-    static volatile int unknown_logged;
-    if ((inst & 0x3E000000U) == 0x38000000U)
+    if ((inst & 0x3E400000U) == 0x3C400000U)
+    {
+        __uint128_t *v = (__uint128_t *)context->uc_mcontext->__ns.__v;
+        unsigned int size = (inst >> 30) & 3, nbytes = inst & 0x00800000U ? 16 : 1u << size;
+        if ((nbytes == 16 && size) || src + nbytes > (uintptr_t)user_shared_data + 0x1000) goto usd_decline;
+        v[Rt] = 0; memcpy( &v[Rt], (const void *)src, nbytes );
+        igamecx_usd_writeback( context, inst );
+        PC_sig( context ) += 4;
+        return 1;
+    }
+
+    if (((inst & 0x3F200C00U) == 0x19000000U && (inst & 0x00C00000U)) || (inst & 0x3FFFFC00U) == 0x38BFC000U)
+    {
+        unsigned int size = (inst >> 30) & 3, opc = (inst & 0x20000000U) ? 1 : (inst >> 22) & 3, bits = 8u << size;
+        uint64_t v = 0;
+        if ((opc == 2 && size == 3) || (opc == 3 && size >= 2)) goto usd_decline;
+        memcpy( &v, (const void *)src, 1u << size );
+        if (opc & 2) v = (uint64_t)((int64_t)(v << (64 - bits)) >> (64 - bits));
+        if (opc == 3) v &= 0xffffffffULL;
+        if (Rt != 31) REGn_sig(Rt, context) = v;
+        PC_sig( context ) += 4;
+        return 1;
+    }
+
+    if ((inst & 0x3E000000U) == 0x38000000U && !((inst & 0x01200C00U) == 0x00200000U))
     {
         unsigned int size = (inst >> 30) & 3;
         unsigned int opc  = (inst >> 22) & 3;
@@ -3308,6 +3428,7 @@ static int igamecx_usd_emulate( ucontext_t *context, void *fault_addr )
         }
         else v = raw;
         if (Rt != 31) REGn_sig(Rt, context) = v;
+        igamecx_usd_writeback( context, inst );
         PC_sig( context ) += 4;
         return 1;
     }
@@ -3367,6 +3488,7 @@ static void igx_suspend_log( const char *action, void *host_pc, int parked )
     if (n > 0) { if (n > (int)sizeof(b)) n = sizeof(b); (void)write( 2, b, n ); }
 }
 
+static void park_in_handler( ucontext_t *sigcontext );
 static void handle_suspend_signal( ucontext_t *ucontext )
 {
     CONTEXT context;
@@ -3468,7 +3590,7 @@ static int igamecx_handle_interrupt_fault_page( siginfo_t *siginfo, ucontext_t *
         if (igx_defer_trace())
             fprintf( stderr, "[iGameCX P6-119 defer] replaying deferred suspend at section exit (pc=0x%llx)\n",
                      (unsigned long long)PC_sig(context) );
-        handle_suspend_signal( context );
+        park_in_handler( context );
     }
     return 1;
 }
@@ -3506,7 +3628,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                  (void *)LR_sig((ucontext_t *)sigcontext),
                  (void *)SP_sig((ucontext_t *)sigcontext) );
 }
-    if (!igamecx_apple_x18_read_tsd()) return;
+    if (!igamecx_apple_x18_read_tsd())
+    {
+        igx_foreign_fault( signal, siginfo, sigcontext );
+        return;
+    }
     IGAMECX_F9_RESTORE_X18();
     igamecx_apple_x18_fixup_frame( sigcontext );
     igx_sigtrace( signal, "enter", (void *)PC_sig( (ucontext_t *)sigcontext ),
@@ -3857,7 +3983,11 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                         g_igx_fex_smc_set_fault_pc_fn( PC_sig(uc) );
                     frec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
                     status = igamecx_prepare_unaligned_write( address, size, &frec, (void *)SP_sig(uc) );
-                    if (status == STATUS_RETRY) return;
+                    if (status == STATUS_RETRY)
+                    {
+                        igamecx_smc_write_served( uc, write_esr );
+                        return;
+                    }
                     if (status != STATUS_SUCCESS)
                     {
                         write_info.si_addr = (void *)frec.ExceptionInformation[1];
@@ -4655,6 +4785,12 @@ void DECLSPEC_NORETURN igx_quit_abort_here(void)
     igx_abort_now( data );
 }
 
+__attribute__((visibility("default")))
+const volatile UINT *igamecx_syscall_frame_restore_flags(void)
+{
+    return &get_syscall_frame( get_thread_data() )->restore_flags;
+}
+
 __attribute__((visibility("default"))) void igx_unix_safe_wait_begin(void) { igx_safe_wait_begin(); }
 __attribute__((visibility("default"))) void igx_unix_safe_wait_end(void) { igx_safe_wait_end(); }
 __attribute__((visibility("default"))) void igx_unix_quit_poll(void) { igx_quit_poll(); }
@@ -5027,6 +5163,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     igamecx_apple_x18_fixup_frame( sigcontext );
     IGX_EXITDBG( "quit_handler entry: pc, thread data", PC_sig(sigcontext), (uint64_t)(uintptr_t)get_thread_data() );
     if (!(data = get_thread_data())) { errno = saved_errno; return; }
+    if (data->igx_ending) { errno = saved_errno; return; }
 
     if (__builtin_expect( igx_exitdbg_on, 0 )) igx_exitdbg_quit( sigcontext, is_inside_syscall( data, SP_sig(sigcontext) ));
     if (!(igx_exitfix_enabled & 1))
@@ -5136,6 +5273,54 @@ void igx_suspend_coop_register( void *set_fns, void *defer_fn )
     ((void (*)( volatile int *(*)(void), void (*)(void) ))set_fns)( igx_susp_word, igx_suspend_safe_point );
 }
 
+static void igx_quit_register(void);
+static void DECLSPEC_NORETURN igx_abort_now( struct thread_data *data );
+
+static void park_in_handler( ucontext_t *sigcontext )
+{
+    struct thread_data *data = get_thread_data();
+    const int safe = data->igx_safe_wait, keep = igx_held_sections(), saved_errno = errno;
+    void *const outer = data->igx_park_jmp, *const outer_try = data->jmp_buf;
+    jmp_buf jmp;
+
+    if (!(igx_exitfix_enabled & 1))
+    {
+        handle_suspend_signal( sigcontext );
+        return;
+    }
+    data->igx_safe_wait = 0;
+    data->jmp_buf = NULL;
+    if (_setjmp( jmp ))
+    {
+        data->jmp_buf = outer_try;
+        igx_release_held_sections_above( keep );
+        __atomic_sub_fetch( &g_igx_parked, 1, __ATOMIC_SEQ_CST );
+        data->igx_park_jmp = outer;
+        if (safe) igx_abort_now( data );
+        data->igx_quit_pending = 1;
+        __atomic_signal_fence( __ATOMIC_SEQ_CST );
+        igx_quit_register();
+        if (data->igx_fex_th && g_igx_fex_quit_arm_fn) g_igx_fex_quit_arm_fn( data->igx_fex_th );
+        errno = saved_errno;
+        return;
+    }
+    data->igx_park_jmp = &jmp;
+    handle_suspend_signal( sigcontext );
+    data->igx_park_jmp = outer;
+    data->jmp_buf = outer_try;
+    data->igx_safe_wait = safe;
+}
+
+void igx_park_leave(void)
+{
+    struct thread_data *data = get_thread_data();
+    void *jmp = data->igx_park_jmp;
+
+    if (!jmp) return;
+    data->igx_park_jmp = NULL;
+    _longjmp( *(jmp_buf *)jmp, 1 );
+}
+
 static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
@@ -5171,7 +5356,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         return;
     }
 
-    handle_suspend_signal( (ucontext_t *)sigcontext );
+    park_in_handler( (ucontext_t *)sigcontext );
 }
 
 

@@ -997,3 +997,92 @@ HRESULT WINAPI D3DX10CreateThreadPump(UINT io_threads, UINT proc_threads, ID3DX1
     *pump = &object->ID3DX10ThreadPump_iface;
     return S_OK;
 }
+
+static HRESULT compile_data(const void *data, SIZE_T size, const char *filename, const D3D10_SHADER_MACRO *defines,
+        ID3D10Include *include, const char *entry_point, const char *target, UINT sflags, UINT eflags,
+        ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages)
+{
+    if (pump)
+        FIXME("Unimplemented ID3DX10ThreadPump handling.\n");
+    return D3DCompile(data, size, filename, defines, include, entry_point, target, sflags, eflags,
+            shader, error_messages);
+}
+
+HRESULT WINAPI D3DX10CompileFromFileW(const WCHAR *filename, const D3D10_SHADER_MACRO *defines,
+        ID3D10Include *include, const char *entry_point, const char *target, UINT sflags, UINT eflags,
+        ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages, HRESULT *hresult)
+{
+    char filename_a[MAX_PATH];
+    void *data = NULL;
+    DWORD size;
+    HRESULT hr;
+
+    TRACE("filename %s, target %s.\n", debugstr_w(filename), debugstr_a(target));
+
+    if (!filename)
+        return E_INVALIDARG;
+    WideCharToMultiByte(CP_ACP, 0, filename, -1, filename_a, sizeof(filename_a), NULL, NULL);
+    if (SUCCEEDED(hr = load_file(filename, &data, &size)))
+    {
+        hr = compile_data(data, size, filename_a, defines, include ? include : D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                entry_point, target, sflags, eflags, pump, shader, error_messages);
+        free(data);
+    }
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CompileFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,
+        ID3D10Include *include, const char *entry_point, const char *target, UINT sflags, UINT eflags,
+        ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages, HRESULT *hresult)
+{
+    WCHAR filename_w[MAX_PATH];
+
+    if (!filename)
+        return E_INVALIDARG;
+    MultiByteToWideChar(CP_ACP, 0, filename, -1, filename_w, ARRAY_SIZE(filename_w));
+    return D3DX10CompileFromFileW(filename_w, defines, include, entry_point, target, sflags, eflags,
+            pump, shader, error_messages, hresult);
+}
+
+HRESULT WINAPI D3DX10CompileFromResourceA(HMODULE module, const char *resource, const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, target %s.\n", module, debugstr_a(resource), debugstr_a(target));
+
+    if (SUCCEEDED(hr = d3dx_load_resource_a(module, resource, &data, &size)))
+        hr = compile_data(data, size, filename, defines, include, entry_point, target, sflags, eflags,
+                pump, shader, error_messages);
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CompileFromResourceW(HMODULE module, const WCHAR *resource, const WCHAR *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    char filename_a[MAX_PATH];
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, target %s.\n", module, debugstr_w(resource), debugstr_a(target));
+
+    if (filename)
+        WideCharToMultiByte(CP_ACP, 0, filename, -1, filename_a, sizeof(filename_a), NULL, NULL);
+    if (SUCCEEDED(hr = d3dx_load_resource_w(module, resource, &data, &size)))
+        hr = compile_data(data, size, filename ? filename_a : NULL, defines, include, entry_point, target,
+                sflags, eflags, pump, shader, error_messages);
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}

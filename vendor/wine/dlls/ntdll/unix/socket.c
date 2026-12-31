@@ -1961,7 +1961,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_GET_EVENTS:
         {
             struct afd_get_events_params *params = out_buffer;
-            HANDLE reset_event = in_buffer; /* sic */
+            HANDLE reset_event = in_wow64_call() ? LongToHandle( (LONG)(LONG_PTR)in_buffer ) : in_buffer;
 
             TRACE( "reset_event %p\n", reset_event );
             if (in_size) FIXME( "unexpected input size %u\n", in_size );

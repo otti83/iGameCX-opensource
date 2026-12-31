@@ -139,9 +139,9 @@ struct thread_data
     void        *jmp_buf;           /* setjmp buffer for exception handling */
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
-    volatile int igx_quit_pending;
-    void        *igx_pend;
+    volatile int igx_quit_pending __attribute__((aligned(8)));
     volatile int igx_susp_pending;
+    void        *igx_pend;
     int          igx_susp_exact;
     volatile int igx_safe_wait;
     void        *igx_fex_th;
@@ -151,6 +151,8 @@ struct thread_data
     char        *igx_stack_high;
     int          igx_l2_bypass;
     int          igx_killed;
+    volatile int igx_ending;
+    void        *igx_park_jmp;
     struct igx_hook_zone * volatile igx_hook_zone;
     ULONG        igx_wow_stack_low;
     ULONG        igx_wow_stack_high;
@@ -181,14 +183,15 @@ extern void igx_exitdbg_event( const char *what, uint64_t a, uint64_t b );
 extern void DECLSPEC_NORETURN igx_quit_abort_here(void);
 static inline void igx_quit_poll(void)
 {
-    if (__builtin_expect( get_thread_data()->igx_quit_pending, 0 )) igx_quit_abort_here();
+    struct thread_data *data = get_thread_data();
+    if (__builtin_expect( data->igx_quit_pending, 0 ) && !data->igx_park_jmp) igx_quit_abort_here();
 }
 static inline void igx_safe_wait_begin(void)
 {
     struct thread_data *data = get_thread_data();
     data->igx_safe_wait = 1;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
-    if (__builtin_expect( data->igx_quit_pending, 0 )) igx_quit_abort_here();
+    igx_quit_poll();
 }
 static inline void igx_safe_wait_end(void)
 {
@@ -196,7 +199,7 @@ static inline void igx_safe_wait_end(void)
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
     data->igx_safe_wait = 0;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
-    if (__builtin_expect( data->igx_quit_pending, 0 )) igx_quit_abort_here();
+    igx_quit_poll();
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -317,6 +320,9 @@ extern void start_server( BOOL debug );
 
 extern unsigned int server_call_unlocked( void *req_ptr );
 extern void igx_release_held_sections(void);
+extern int igx_held_sections(void);
+extern int igx_release_held_sections_above( int keep );
+extern void igx_park_leave(void);
 extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
@@ -382,6 +388,7 @@ extern NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, US
 extern unsigned int alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
                                              data_size_t *ret_len );
 extern NTSTATUS system_time_precise( void *args );
+extern NTSTATUS counter_params( void *args );
 
 extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *anon_mmap_alloc( size_t size, int prot );
@@ -454,6 +461,7 @@ enum ntdll_syscall_semantic
 };
 
 extern BOOL ntdll_syscall_is( const void *func, enum ntdll_syscall_semantic semantic );
+extern BOOL ntdll_syscall_is_special( const void *func );
 extern NTSTATUS igx_send_debug_event_amd64( EXCEPTION_RECORD *rec, AMD64_CONTEXT *context,
                                            BOOL first_chance, UINT64 *ymm );
 extern void __wine_syscall_dispatcher(void);

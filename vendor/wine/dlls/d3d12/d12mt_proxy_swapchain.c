@@ -8,6 +8,7 @@
 #include "dxgi1_5.h"
 
 #include "wine/debug.h"
+#include "wine/list.h"
 #include "igx_covered_window.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
@@ -43,6 +44,9 @@ struct d12mt_dxgi_swapchain
     UINT32 present_flags_seen;
     UINT32 present_sync_seen;
     UINT last_present_count;
+    LARGE_INTEGER last_present_time;
+    UINT source_width, source_height;
+    struct list private_data;
     CRITICAL_SECTION fs_cs;
     LONG in_set_fullscreen;
     BOOL fullscreen;
@@ -169,6 +173,8 @@ static ULONG STDMETHODCALLTYPE d12mt_dxgisc_AddRef( IDXGISwapChain3 *iface )
     return InterlockedIncrement( &sc->refcount );
 }
 
+static void private_data_free( struct d12mt_dxgi_swapchain *sc );
+
 static ULONG STDMETHODCALLTYPE d12mt_dxgisc_Release( IDXGISwapChain3 *iface )
 {
     struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
@@ -200,6 +206,7 @@ static ULONG STDMETHODCALLTYPE d12mt_dxgisc_Release( IDXGISwapChain3 *iface )
         if (sc->window_thread) CloseHandle( sc->window_thread );
         covered_window_release( sc->covered );
         DeleteCriticalSection( &sc->fs_cs );
+        private_data_free( sc );
         if (sc->queue) ID3D12CommandQueue_Release( sc->queue );
         if (sc->factory) IUnknown_Release( sc->factory );
         free( sc );
@@ -207,25 +214,116 @@ static ULONG STDMETHODCALLTYPE d12mt_dxgisc_Release( IDXGISwapChain3 *iface )
     return refcount;
 }
 
+struct swapchain_private_data
+{
+    struct list entry;
+    GUID guid;
+    IUnknown *object;
+    UINT size;
+    BYTE data[1];
+};
+
+static struct swapchain_private_data *private_data_find( struct d12mt_dxgi_swapchain *sc, REFGUID guid )
+{
+    struct swapchain_private_data *entry;
+    LIST_FOR_EACH_ENTRY( entry, &sc->private_data, struct swapchain_private_data, entry )
+        if (IsEqualGUID( &entry->guid, guid )) return entry;
+    return NULL;
+}
+
+static void private_data_remove( struct swapchain_private_data *entry )
+{
+    list_remove( &entry->entry );
+    if (entry->object) IUnknown_Release( entry->object );
+    free( entry );
+}
+
+static void private_data_free( struct d12mt_dxgi_swapchain *sc )
+{
+    while (!list_empty( &sc->private_data ))
+        private_data_remove( LIST_ENTRY( list_head( &sc->private_data ), struct swapchain_private_data, entry ) );
+}
+
+static HRESULT private_data_set( struct d12mt_dxgi_swapchain *sc, REFGUID guid, UINT size, const void *data,
+        IUnknown *object )
+{
+    struct swapchain_private_data *entry, *old;
+
+    EnterCriticalSection( &sc->fs_cs );
+    old = private_data_find( sc, guid );
+    if (!data && !object)
+    {
+        if (old) private_data_remove( old );
+        LeaveCriticalSection( &sc->fs_cs );
+        return old ? S_OK : S_FALSE;
+    }
+    if (!(entry = calloc( 1, FIELD_OFFSET( struct swapchain_private_data, data ) + size )))
+    {
+        LeaveCriticalSection( &sc->fs_cs );
+        return E_OUTOFMEMORY;
+    }
+    entry->guid = *guid;
+    entry->size = size;
+    if (object)
+    {
+        entry->object = object;
+        IUnknown_AddRef( object );
+    }
+    else memcpy( entry->data, data, size );
+    if (old) private_data_remove( old );
+    list_add_tail( &sc->private_data, &entry->entry );
+    LeaveCriticalSection( &sc->fs_cs );
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_SetPrivateData( IDXGISwapChain3 *iface,
         REFGUID guid, UINT data_size, const void *data )
 {
-    FIXME( "iface %p stub (d12mt M2).\n", iface );
-    return E_NOTIMPL;
+    TRACE( "iface %p, guid %s, size %u.\n", iface, debugstr_guid(guid), data_size );
+    return private_data_set( impl_from_IDXGISwapChain3( iface ), guid, data ? data_size : 0, data, NULL );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_SetPrivateDataInterface( IDXGISwapChain3 *iface,
         REFGUID guid, const IUnknown *data )
 {
-    FIXME( "iface %p stub (d12mt M2).\n", iface );
-    return E_NOTIMPL;
+    TRACE( "iface %p, guid %s.\n", iface, debugstr_guid(guid) );
+    return private_data_set( impl_from_IDXGISwapChain3( iface ), guid, data ? sizeof(data) : 0, NULL,
+                             (IUnknown *)data );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetPrivateData( IDXGISwapChain3 *iface,
         REFGUID guid, UINT *data_size, void *data )
 {
-    FIXME( "iface %p stub (d12mt M2).\n", iface );
-    return E_NOTIMPL;
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
+    struct swapchain_private_data *entry;
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, guid %s.\n", iface, debugstr_guid(guid) );
+    if (!data_size) return E_INVALIDARG;
+    EnterCriticalSection( &sc->fs_cs );
+    if (!(entry = private_data_find( sc, guid )))
+    {
+        *data_size = 0;
+        hr = DXGI_ERROR_NOT_FOUND;
+    }
+    else if (!data) *data_size = entry->size;
+    else if (*data_size < entry->size)
+    {
+        *data_size = entry->size;
+        hr = DXGI_ERROR_MORE_DATA;
+    }
+    else
+    {
+        *data_size = entry->size;
+        if (entry->object)
+        {
+            IUnknown_AddRef( entry->object );
+            *(IUnknown **)data = entry->object;
+        }
+        else memcpy( data, entry->data, entry->size );
+    }
+    LeaveCriticalSection( &sc->fs_cs );
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetParent( IDXGISwapChain3 *iface,
@@ -281,6 +379,8 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_Present( IDXGISwapChain3 *iface,
         params.minimum_display_duration_ns = (uint64_t)sync_interval * D12MT_NS_PER_60HZ_FRAME;
         params.flags = 0;
         params.hr = (UINT32)E_FAIL;
+        params.source_width = sc->source_width;
+        params.source_height = sc->source_height;
         if ((status = D12MT_CALL( swapchain_present, &params )))
         {
             ERR( "present dispatch failed, status %#lx.\n", (long)status );
@@ -298,7 +398,11 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_Present( IDXGISwapChain3 *iface,
                  sc->desc.Width, sc->desc.Height );
             return DXGI_ERROR_INVALID_CALL;
         }
-        if (SUCCEEDED((HRESULT)params.hr)) sc->last_present_count++;
+        if (SUCCEEDED((HRESULT)params.hr))
+        {
+            sc->last_present_count++;
+            QueryPerformanceCounter( &sc->last_present_time );
+        }
         return (HRESULT)params.hr;
     }
     {
@@ -425,11 +529,28 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetDesc( IDXGISwapChain3 *iface,
     return S_OK;
 }
 
+static const GUID igx_composition_window =
+        {0x9c1d4a52, 0x6f1e, 0x4b6a, {0x9d, 0x0e, 0x1a, 0x5b, 0x2c, 0x7e, 0x4f, 0x10}};
+
+static void resize_composition_window( struct d12mt_dxgi_swapchain *sc, UINT old_width, UINT old_height )
+{
+    UINT size = sizeof(HWND);
+    RECT client;
+    HWND window;
+
+    if (!old_width || !old_height || (sc->desc.Width == old_width && sc->desc.Height == old_height)) return;
+    if (FAILED(d12mt_dxgisc_GetPrivateData( &sc->IDXGISwapChain3_iface, &igx_composition_window, &size, &window ))) return;
+    if (!GetClientRect( window, &client )) return;
+    SetWindowPos( window, 0, 0, 0, MulDiv( client.right, sc->desc.Width, old_width ), MulDiv( client.bottom, sc->desc.Height, old_height ),
+                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS );
+}
+
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_ResizeBuffers( IDXGISwapChain3 *iface,
         UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags )
 {
     struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
     struct d12mt_swapchain_resize_params params;
+    UINT old_width, old_height;
     NTSTATUS status;
     UINT i, new_count;
 
@@ -485,11 +606,15 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_ResizeBuffers( IDXGISwapChain3 *if
         return (HRESULT)params.hr;
     }
 
+    old_width = sc->desc.Width;
+    old_height = sc->desc.Height;
     sc->desc.Width = width;
     sc->desc.Height = height;
+    sc->source_width = sc->source_height = 0;
     sc->desc.Format = format;
     sc->desc.BufferCount = new_count;
     sc->buffer_count = new_count;
+    resize_composition_window( sc, old_width, old_height );
     return swapchain_fetch_buffers( sc );
 }
 
@@ -566,12 +691,49 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetContainingOutput( IDXGISwapChai
     return DXGI_ERROR_NOT_FOUND;
 }
 
+static HRESULT swapchain_display( struct d12mt_dxgi_swapchain *sc, struct d12mt_swapchain_display_params *params,
+        UINT op, UINT value, UINT value2 )
+{
+    NTSTATUS status;
+
+    memset( params, 0, sizeof(*params) );
+    params->swapchain = sc->handle;
+    params->op = op;
+    params->value = value;
+    params->value2 = value2;
+    if ((status = D12MT_CALL( swapchain_display, params )))
+    {
+        ERR( "swapchain_display dispatch failed, status %#lx.\n", (long)status );
+        return E_FAIL;
+    }
+    return (HRESULT)params->hr;
+}
+
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetFrameStatistics( IDXGISwapChain3 *iface,
         DXGI_FRAME_STATISTICS *stats )
 {
-    static LONG once;
-    if (!InterlockedExchange( &once, 1 )) FIXME( "iface %p: no frame statistics.\n", iface );
-    return E_NOTIMPL;
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
+    struct d12mt_swapchain_display_params params;
+    LARGE_INTEGER frequency, time;
+    UINT count;
+
+    TRACE( "iface %p, stats %p.\n", iface, stats );
+    if (!stats) return E_INVALIDARG;
+    memset( stats, 0, sizeof(*stats) );
+    if (!sc->last_present_count) return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+    QueryPerformanceFrequency( &frequency );
+    count = sc->last_present_count;
+    time = sc->last_present_time;
+    if (swapchain_display( sc, &params, D12MT_DISPLAY_SHOWN, 0, 0 ) == S_OK && params.behind < count)
+    {
+        count -= params.behind;
+        QueryPerformanceCounter( &time );
+        time.QuadPart -= (LONGLONG)(params.age_ns / 1000000000.0 * frequency.QuadPart);
+    }
+    stats->PresentCount = count;
+    stats->PresentRefreshCount = stats->SyncRefreshCount = (UINT)(time.QuadPart / (frequency.QuadPart / 60));
+    stats->SyncQPCTime = time;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetLastPresentCount( IDXGISwapChain3 *iface,
@@ -675,16 +837,21 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetRotation( IDXGISwapChain3 *ifac
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_SetSourceSize( IDXGISwapChain3 *iface,
         UINT width, UINT height )
 {
-    FIXME( "iface %p stub (d12mt M2).\n", iface );
-    return E_NOTIMPL;
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
+
+    TRACE( "iface %p, %ux%u.\n", iface, width, height );
+    if (!width || !height || width > sc->desc.Width || height > sc->desc.Height) return E_INVALIDARG;
+    sc->source_width = width;
+    sc->source_height = height;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_GetSourceSize( IDXGISwapChain3 *iface,
         UINT *width, UINT *height )
 {
     struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
-    if (width) *width = sc->desc.Width;
-    if (height) *height = sc->desc.Height;
+    if (width) *width = sc->source_width ? sc->source_width : sc->desc.Width;
+    if (height) *height = sc->source_height ? sc->source_height : sc->desc.Height;
     return S_OK;
 }
 
@@ -761,11 +928,26 @@ static UINT STDMETHODCALLTYPE d12mt_dxgisc_GetCurrentBackBufferIndex( IDXGISwapC
     return params.index;
 }
 
+static BOOL swapchain_shows_colour_space( struct d12mt_dxgi_swapchain *sc, DXGI_COLOR_SPACE_TYPE colour_space )
+{
+    struct d12mt_swapchain_display_params params;
+
+    if (sc->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        return colour_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    if (colour_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) return TRUE;
+    return colour_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            && sc->desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+            && swapchain_display( sc, &params, D12MT_DISPLAY_HEADROOM, 0, 0 ) == S_OK && params.behind > 1000;
+}
+
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_CheckColorSpaceSupport( IDXGISwapChain3 *iface,
         DXGI_COLOR_SPACE_TYPE colour_space, UINT *support )
 {
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
+
     TRACE( "iface %p, colour_space %u.\n", iface, colour_space );
-    if (support) *support = (colour_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+    if (!support) return E_INVALIDARG;
+    *support = swapchain_shows_colour_space( sc, colour_space )
             ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
 }
@@ -773,13 +955,18 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_CheckColorSpaceSupport( IDXGISwapC
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_SetColorSpace1( IDXGISwapChain3 *iface,
         DXGI_COLOR_SPACE_TYPE colour_space )
 {
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( iface );
+    struct d12mt_swapchain_display_params params;
+    HRESULT hr;
+
     TRACE( "iface %p, colour_space %u.\n", iface, colour_space );
-    if (colour_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+    if (!swapchain_shows_colour_space( sc, colour_space ))
     {
-        FIXME( "unsupported colour space %u (d12mt M2 v1 = sRGB only).\n", colour_space );
+        WARN( "colour space %u is not shown for this format.\n", colour_space );
         return E_INVALIDARG;
     }
-    return S_OK;
+    hr = swapchain_display( sc, &params, D12MT_DISPLAY_COLOR_SPACE, colour_space, 0 );
+    return hr == E_NOTIMPL && !colour_space ? S_OK : hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_ResizeBuffers1( IDXGISwapChain3 *iface,
@@ -793,10 +980,16 @@ static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_ResizeBuffers1( IDXGISwapChain3 *i
 static HRESULT STDMETHODCALLTYPE d12mt_dxgisc_SetHDRMetaData( IDXGISwapChain4 *iface,
         DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata )
 {
-    FIXME( "iface %p, type %#x, size %u: HDR metadata is unsupported.\n", iface, type, size );
-    return E_NOTIMPL;
-}
+    struct d12mt_dxgi_swapchain *sc = impl_from_IDXGISwapChain3( (IDXGISwapChain3 *)iface );
+    struct d12mt_swapchain_display_params params;
+    const DXGI_HDR_METADATA_HDR10 *hdr10 = metadata;
 
+    TRACE( "iface %p, type %#x, size %u, metadata %p.\n", iface, type, size, metadata );
+    if (type == DXGI_HDR_METADATA_TYPE_NONE) return S_OK;
+    if (type != DXGI_HDR_METADATA_TYPE_HDR10 || size != sizeof(*hdr10) || !metadata) return E_INVALIDARG;
+    return swapchain_display( sc, &params, D12MT_DISPLAY_METADATA, hdr10->MinMasteringLuminance,
+            hdr10->MaxMasteringLuminance );
+}
 C_ASSERT( offsetof(IDXGISwapChain4Vtbl, SetHDRMetaData) == 40 * sizeof(void *) );
 #define SC4_(fn) (void *)d12mt_dxgisc_##fn
 static const IDXGISwapChain4Vtbl d12mt_dxgisc_vtbl =
@@ -866,10 +1059,11 @@ HRESULT d12mt_swapchain_proxy_create( UINT64 queue_handle, ID3D12CommandQueue *q
         desc->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
         desc->Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
         desc->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
-        desc->Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+        desc->Format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+        desc->Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
-        WARN( "unsupported swapchain format %u (d12mt capability set v1.2 = "
-              "RGBA8(28) / RGBA8_SRGB(29) / BGRA8(87) / BGRA8_SRGB(91) / RGB10A2(24)).\n", desc->Format );
+        WARN( "unsupported swapchain format %u (d12mt capability set = "
+              "RGBA8(28) / RGBA8_SRGB(29) / BGRA8(87) / BGRA8_SRGB(91) / RGB10A2(24) / RGBA16F(10)).\n", desc->Format );
         return DXGI_ERROR_UNSUPPORTED;
     }
 
@@ -937,6 +1131,7 @@ HRESULT d12mt_swapchain_proxy_create( UINT64 queue_handle, ID3D12CommandQueue *q
     }
     sc->IDXGISwapChain3_iface.lpVtbl = (const IDXGISwapChain3Vtbl *)&d12mt_dxgisc_vtbl;
     sc->refcount = 1;
+    list_init( &sc->private_data );
     InitializeCriticalSection( &sc->fs_cs );
     if (fullscreen_desc) sc->fullscreen_desc = *fullscreen_desc;
     sc->fullscreen_desc.Windowed = TRUE;
@@ -948,6 +1143,7 @@ HRESULT d12mt_swapchain_proxy_create( UINT64 queue_handle, ID3D12CommandQueue *q
     sc->desc = *desc;
     sc->desc.Width = width;
     sc->desc.Height = height;
+    sc->source_width = sc->source_height = 0;
     sc->desc.BufferCount = count;
     sc->buffer_count = count;
     if (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)

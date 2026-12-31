@@ -520,6 +520,8 @@ struct hlsl_ir_var
 
     /* Pointer to the temp copy of the variable, in case it is uniform. */
     struct hlsl_ir_var *temp_copy;
+    bool sm1_int;
+    unsigned int sm1_int_register;
 
     /* A dynamic array containing the state block on the variable's declaration, if any.
      * An array variable may contain multiple state blocks.

@@ -1924,6 +1924,25 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Blt(IDirectDrawSurface *i
     }
 }
 
+static HRESULT ddraw_surface_blt_own_dst_key(struct ddraw_surface *dst, RECT *dst_rect,
+        struct ddraw_surface *src, RECT *src_rect, DWORD flags, DDBLTFX *fx)
+{
+    DDBLTFX keyed = {sizeof(keyed)};
+
+    if ((flags & DDBLT_KEYDEST) && !(flags & DDBLT_KEYDESTOVERRIDE)
+            && (dst->surface_desc.dwFlags & DDSD_CKDESTBLT) && (!fx || fx->dwSize == sizeof(*fx)))
+    {
+        if (fx)
+            keyed = *fx;
+        keyed.ddckDestColorkey = dst->surface_desc.ddckCKDestBlt;
+        flags = (flags & ~DDBLT_KEYDEST) | DDBLT_KEYDESTOVERRIDE;
+        fx = &keyed;
+    }
+
+    return ddraw_surface1_Blt(&dst->IDirectDrawSurface_iface, dst_rect,
+            src ? &src->IDirectDrawSurface_iface : NULL, src_rect, flags, fx);
+}
+
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_Blt(IDirectDrawSurface7 *iface, RECT *dst_rect,
         IDirectDrawSurface7 *src_surface, RECT *src_rect, DWORD flags, DDBLTFX *fx)
 {
@@ -1933,8 +1952,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_Blt(IDirectDrawSurface7 *
     TRACE("iface %p, dst_rect %s, src_surface %p, src_rect %s, flags %#lx, fx %p.\n",
             iface, wine_dbgstr_rect(dst_rect), src_surface, wine_dbgstr_rect(src_rect), flags, fx);
 
-    return ddraw_surface1_Blt(&dst->IDirectDrawSurface_iface, dst_rect,
-            src ? &src->IDirectDrawSurface_iface : NULL, src_rect, flags, fx);
+    return ddraw_surface_blt_own_dst_key(dst, dst_rect, src, src_rect, flags, fx);
 }
 
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface4_Blt(IDirectDrawSurface4 *iface, RECT *dst_rect,
@@ -1946,8 +1964,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface4_Blt(IDirectDrawSurface4 *
     TRACE("iface %p, dst_rect %s, src_surface %p, src_rect %s, flags %#lx, fx %p.\n",
             iface, wine_dbgstr_rect(dst_rect), src_surface, wine_dbgstr_rect(src_rect), flags, fx);
 
-    return ddraw_surface1_Blt(&dst->IDirectDrawSurface_iface, dst_rect,
-            src ? &src->IDirectDrawSurface_iface : NULL, src_rect, flags, fx);
+    return ddraw_surface_blt_own_dst_key(dst, dst_rect, src, src_rect, flags, fx);
 }
 
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface3_Blt(IDirectDrawSurface3 *iface, RECT *dst_rect,
@@ -4560,18 +4577,14 @@ static HRESULT WINAPI ddraw_surface7_GetLOD(IDirectDrawSurface7 *iface, DWORD *M
  *  DD_OK on success, error code otherwise.
  *
  *****************************************************************************/
-static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurface7 *iface,
-        DWORD dst_x, DWORD dst_y, IDirectDrawSurface7 *src_surface, RECT *src_rect, DWORD trans)
+static HRESULT ddraw_surface_blt_fast(struct ddraw_surface *dst_impl, DWORD dst_x, DWORD dst_y,
+        struct ddraw_surface *src_impl, RECT *src_rect, DWORD trans, BOOL own_dst_key)
 {
-    struct ddraw_surface *dst_impl = impl_from_IDirectDrawSurface7(iface);
-    struct ddraw_surface *src_impl = unsafe_impl_from_IDirectDrawSurface7(src_surface);
+    struct wined3d_blt_fx fx = {0};
     DWORD flags = WINED3D_BLT_SYNCHRONOUS;
     DWORD src_w, src_h, dst_w, dst_h;
     HRESULT hr = DD_OK;
     RECT dst_rect, s;
-
-    TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
-            iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), trans);
 
     dst_w = dst_impl->surface_desc.dwWidth;
     dst_h = dst_impl->surface_desc.dwHeight;
@@ -4595,7 +4608,18 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurfac
     if (trans & DDBLTFAST_SRCCOLORKEY)
         flags |= WINED3D_BLT_SRC_CKEY;
     if (trans & DDBLTFAST_DESTCOLORKEY)
-        flags |= WINED3D_BLT_DST_CKEY;
+    {
+        if (own_dst_key && (dst_impl->surface_desc.dwFlags & DDSD_CKDESTBLT))
+        {
+            fx.dst_color_key.color_space_low_value = dst_impl->surface_desc.ddckCKDestBlt.dwColorSpaceLowValue;
+            fx.dst_color_key.color_space_high_value = dst_impl->surface_desc.ddckCKDestBlt.dwColorSpaceHighValue;
+            flags |= WINED3D_BLT_DST_CKEY_OVERRIDE;
+        }
+        else
+        {
+            flags |= WINED3D_BLT_DST_CKEY;
+        }
+    }
     if (trans & DDBLTFAST_WAIT)
         flags |= WINED3D_BLT_WAIT;
     if (trans & DDBLTFAST_DONOTWAIT)
@@ -4615,7 +4639,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurfac
         hr = wined3d_device_context_blt(dst_impl->ddraw->immediate_context,
                 ddraw_surface_get_any_texture(dst_impl, DDRAW_SURFACE_RW), dst_impl->sub_resource_idx, &dst_rect,
                 ddraw_surface_get_any_texture(src_impl,DDRAW_SURFACE_READ), src_impl->sub_resource_idx, src_rect,
-                flags, NULL, WINED3D_TEXF_POINT);
+                flags, &fx, WINED3D_TEXF_POINT);
     if (SUCCEEDED(hr) && (dst_impl->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE))
         hr = ddraw_surface_update_frontbuffer(dst_impl, &dst_rect, FALSE, 0);
     wined3d_mutex_unlock();
@@ -4627,6 +4651,16 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurfac
     }
 }
 
+static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurface7 *iface,
+        DWORD dst_x, DWORD dst_y, IDirectDrawSurface7 *src_surface, RECT *src_rect, DWORD flags)
+{
+    TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
+            iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), flags);
+
+    return ddraw_surface_blt_fast(impl_from_IDirectDrawSurface7(iface), dst_x, dst_y,
+            unsafe_impl_from_IDirectDrawSurface7(src_surface), src_rect, flags, TRUE);
+}
+
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface4_BltFast(IDirectDrawSurface4 *iface, DWORD dst_x, DWORD dst_y,
         IDirectDrawSurface4 *src_surface, RECT *src_rect, DWORD flags)
 {
@@ -4636,8 +4670,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface4_BltFast(IDirectDrawSurfac
     TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
             iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), flags);
 
-    return ddraw_surface7_BltFast(&dst_impl->IDirectDrawSurface7_iface, dst_x, dst_y,
-            src_impl ? &src_impl->IDirectDrawSurface7_iface : NULL, src_rect, flags);
+    return ddraw_surface_blt_fast(dst_impl, dst_x, dst_y, src_impl, src_rect, flags, TRUE);
 }
 
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface3_BltFast(IDirectDrawSurface3 *iface, DWORD dst_x, DWORD dst_y,
@@ -4649,8 +4682,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface3_BltFast(IDirectDrawSurfac
     TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
             iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), flags);
 
-    return ddraw_surface7_BltFast(&dst_impl->IDirectDrawSurface7_iface, dst_x, dst_y,
-            src_impl ? &src_impl->IDirectDrawSurface7_iface : NULL, src_rect, flags);
+    return ddraw_surface_blt_fast(dst_impl, dst_x, dst_y, src_impl, src_rect, flags, FALSE);
 }
 
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface2_BltFast(IDirectDrawSurface2 *iface, DWORD dst_x, DWORD dst_y,
@@ -4662,8 +4694,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface2_BltFast(IDirectDrawSurfac
     TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
             iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), flags);
 
-    return ddraw_surface7_BltFast(&dst_impl->IDirectDrawSurface7_iface, dst_x, dst_y,
-            src_impl ? &src_impl->IDirectDrawSurface7_iface : NULL, src_rect, flags);
+    return ddraw_surface_blt_fast(dst_impl, dst_x, dst_y, src_impl, src_rect, flags, FALSE);
 }
 
 static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_BltFast(IDirectDrawSurface *iface, DWORD dst_x, DWORD dst_y,
@@ -4675,8 +4706,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_BltFast(IDirectDrawSurfac
     TRACE("iface %p, dst_x %lu, dst_y %lu, src_surface %p, src_rect %s, flags %#lx.\n",
             iface, dst_x, dst_y, src_surface, wine_dbgstr_rect(src_rect), flags);
 
-    return ddraw_surface7_BltFast(&dst_impl->IDirectDrawSurface7_iface, dst_x, dst_y,
-            src_impl ? &src_impl->IDirectDrawSurface7_iface : NULL, src_rect, flags);
+    return ddraw_surface_blt_fast(dst_impl, dst_x, dst_y, src_impl, src_rect, flags, FALSE);
 }
 
 static HRESULT WINAPI ddraw_surface7_GetClipper(IDirectDrawSurface7 *iface, IDirectDrawClipper **clipper)

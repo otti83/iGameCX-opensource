@@ -17,6 +17,13 @@
  */
 
 #include "d2d1_private.h"
+#include <d3dcompiler.h>
+
+typedef enum
+{
+    D2D1_BORDER_EDGE_MODE_CLAMP, D2D1_BORDER_EDGE_MODE_WRAP, D2D1_BORDER_EDGE_MODE_MIRROR,
+} D2D1_BORDER_EDGE_MODE;
+enum { D2D1_BORDER_PROP_EDGE_MODE_X, D2D1_BORDER_PROP_EDGE_MODE_Y };
 
 WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
@@ -2039,6 +2046,45 @@ static HRESULT __stdcall tile_factory(IUnknown **effect)
     return d2d_effect_create_impl(effect, &properties, sizeof(properties));
 }
 
+static const WCHAR border_description[] =
+L"<?xml version='1.0'?>                                                   \
+  <Effect>                                                                \
+    <Property name='DisplayName' type='string' value='Border'/>           \
+    <Property name='Author'      type='string' value='The Wine Project'/> \
+    <Property name='Category'    type='string' value='Stub'/>             \
+    <Property name='Description' type='string' value='Border'/>           \
+    <Inputs>                                                              \
+      <Input name='Source'/>                                              \
+    </Inputs>                                                             \
+    <Property name='EdgeModeX' type='enum' />                             \
+    <Property name='EdgeModeY' type='enum' />                             \
+  </Effect>";
+
+struct border_properties
+{
+    D2D1_BORDER_EDGE_MODE mode_x;
+    D2D1_BORDER_EDGE_MODE mode_y;
+};
+
+EFFECT_PROPERTY_RW(border, mode_x, ENUM)
+EFFECT_PROPERTY_RW(border, mode_y, ENUM)
+
+static const D2D1_PROPERTY_BINDING border_bindings[] =
+{
+    { L"EdgeModeX", BINDING_RW(border, mode_x) },
+    { L"EdgeModeY", BINDING_RW(border, mode_y) },
+};
+
+static HRESULT __stdcall border_factory(IUnknown **effect)
+{
+    static const struct border_properties properties =
+    {
+        .mode_x = D2D1_BORDER_EDGE_MODE_CLAMP,
+        .mode_y = D2D1_BORDER_EDGE_MODE_CLAMP,
+    };
+    return d2d_effect_create_impl(effect, &properties, sizeof(properties));
+}
+
 void d2d_effects_init_builtins(struct d2d_factory *factory)
 {
     static const struct builtin_description
@@ -2075,6 +2121,7 @@ void d2d_effects_init_builtins(struct d2d_factory *factory)
         { &CLSID_D2D1ColorManagement, X2(color_management) },
         { &CLSID_D2D1Atlas, X2(atlas) },
         { &CLSID_D2D1Tile, X2(tile) },
+        { &CLSID_D2D1Border, X2(border) },
 #undef X2
 #undef X
     };
@@ -3669,3 +3716,1354 @@ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effec
 
     return S_OK;
 }
+
+enum fx_shader
+{
+    FX_SAMPLE, FX_BLUR, FX_MATRIX, FX_PAIR, FX_BLEND, FX_FLOOD, FX_CURVE, FX_SPECULAR, FX_SHADER_COUNT
+};
+
+C_ASSERT(FX_SHADER_COUNT == D2D_EFFECT_SHADER_COUNT);
+
+static const char fx_hlsl[] =
+"cbuffer cb : register(b0) { float4 c[16]; };\n"
+"Texture2D t0 : register(t0);\n"
+"Texture2D t1 : register(t1);\n"
+"SamplerState s0 : register(s0);\n"
+"float4 vs(uint id : SV_VertexID) : SV_Position\n"
+"{\n"
+"    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0);\n"
+"}\n"
+"float4 ps_sample(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float2 p = pos.xy + c[0].xy;\n"
+"    float2 q = float2(dot(c[1].xy, p) + c[1].z, dot(c[2].xy, p) + c[2].z);\n"
+"    float2 size = c[4].zw - c[4].xy;\n"
+"    float2 n;\n"
+"    float4 r;\n"
+"    float w = 1.0 + dot(c[7].xy, p) + c[7].z;\n"
+"    if (w <= 0.0) return float4(0, 0, 0, 0);\n"
+"    q /= w;\n"
+"    if (p.x < c[5].x || p.y < c[5].y || p.x > c[5].z || p.y > c[5].w) return float4(0, 0, 0, 0);\n"
+"    if (c[3].x > 0.5)\n"
+"    {\n"
+"        n = (q - c[4].xy) / size;\n"
+"        if (c[3].x > 2.5) n.x = 1.0 - abs(frac(n.x * 0.5) * 2.0 - 1.0);\n"
+"        else if (c[3].x > 1.5) n.x = frac(n.x);\n"
+"        if (c[3].z > 2.5) n.y = 1.0 - abs(frac(n.y * 0.5) * 2.0 - 1.0);\n"
+"        else if (c[3].z > 1.5) n.y = frac(n.y);\n"
+"        q = c[4].xy + clamp(n * size, float2(0.5, 0.5), size - 0.5);\n"
+"    }\n"
+"    r = t0.SampleLevel(s0, (q - c[6].xy) / c[6].zw, 0);\n"
+"    if (c[3].y > 0.5 && all(q >= c[6].xy) && all(q <= c[6].xy + c[6].zw)) r.a = 1.0;\n"
+"    return r;\n"
+"}\n"
+"float4 ps_blur(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float2 p = pos.xy + c[0].xy;\n"
+"    float4 sum = float4(0, 0, 0, 0);\n"
+"    float total = 0.0;\n"
+"    int radius = (int)c[1].w;\n"
+"    int i;\n"
+"    [loop] for (i = -radius; i <= radius; ++i)\n"
+"    {\n"
+"        float w = exp(-(float)(i * i) / (2.0 * c[1].z * c[1].z));\n"
+"        sum += w * t0.SampleLevel(s0, (p + c[1].xy * (float)i - c[6].xy) / c[6].zw, 0);\n"
+"        total += w;\n"
+"    }\n"
+"    return sum / total;\n"
+"}\n"
+"float4 ps_matrix(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float4 v = t0.Load(int3(pos.xy, 0));\n"
+"    float4 r;\n"
+"    if (c[6].x > 1.5) return float4(v.rgb * v.a, v.a);\n"
+"    if (c[6].x < 0.5 && v.a > 0.0) v.rgb /= v.a;\n"
+"    r = v.r * c[1] + v.g * c[2] + v.b * c[3] + v.a * c[4] + c[5];\n"
+"    if (c[6].y > 0.5) r = saturate(r);\n"
+"    r.a = saturate(r.a);\n"
+"    if (c[6].x < 0.5) r.rgb *= r.a;\n"
+"    return r;\n"
+"}\n"
+"float4 ps_pair(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float4 d = t0.Load(int3(pos.xy, 0));\n"
+"    float4 s = t1.Load(int3(pos.xy, 0));\n"
+"    float4 r;\n"
+"    if (c[2].x > 1.5)\n"
+"    {\n"
+"        r = c[3].x * d * s + c[3].y * d + c[3].z * s + c[3].w;\n"
+"        if (c[2].y > 0.5) r = saturate(r);\n"
+"        return r;\n"
+"    }\n"
+"    if (c[2].x > 0.5) return saturate(s * (c[1].x + c[1].y * d.a) + d * (c[1].z + c[1].w * s.a));\n"
+"    return s * (c[1].x + c[1].y * d.a) + d * (c[1].z + c[1].w * s.a);\n"
+"}\n"
+"float lum(float3 v) { return dot(v, float3(0.3, 0.59, 0.11)); }\n"
+"float3 clip_colour(float3 v)\n"
+"{\n"
+"    float l = lum(v), n = min(v.r, min(v.g, v.b)), x = max(v.r, max(v.g, v.b));\n"
+"    if (n < 0.0) v = l + (v - l) * l / (l - n);\n"
+"    if (x > 1.0) v = l + (v - l) * (1.0 - l) / (x - l);\n"
+"    return v;\n"
+"}\n"
+"float3 set_lum(float3 v, float l) { return clip_colour(v + (l - lum(v))); }\n"
+"float sat(float3 v) { return max(v.r, max(v.g, v.b)) - min(v.r, min(v.g, v.b)); }\n"
+"float3 set_sat(float3 v, float s)\n"
+"{\n"
+"    float n = min(v.r, min(v.g, v.b)), x = max(v.r, max(v.g, v.b));\n"
+"    return x > n ? (v - n) * s / (x - n) : float3(0, 0, 0);\n"
+"}\n"
+"float dodge(float b, float s) { return b == 0.0 ? 0.0 : s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s)); }\n"
+"float burn(float b, float s) { return b >= 1.0 ? 1.0 : s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s); }\n"
+"float overlay_hard(float b, float s) { return s <= 0.5 ? 2.0 * b * s : 1.0 - 2.0 * (1.0 - b) * (1.0 - s); }\n"
+"float soft(float b, float s)\n"
+"{\n"
+"    float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);\n"
+"    return s <= 0.5 ? b - (1.0 - 2.0 * s) * b * (1.0 - b) : b + (2.0 * s - 1.0) * (d - b);\n"
+"}\n"
+"float vivid(float b, float s) { return s <= 0.5 ? burn(b, 2.0 * s) : dodge(b, 2.0 * s - 1.0); }\n"
+"float pin(float b, float s) { return s <= 0.5 ? min(b, 2.0 * s) : max(b, 2.0 * s - 1.0); }\n"
+"#define EACH(f) B = float3(f(Cb.r, Cs.r), f(Cb.g, Cs.g), f(Cb.b, Cs.b))\n"
+"float4 ps_blend(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float4 d = t0.Load(int3(pos.xy, 0));\n"
+"    float4 s = t1.Load(int3(pos.xy, 0));\n"
+"    float3 Cb = d.a > 0.0 ? saturate(d.rgb / d.a) : float3(0, 0, 0);\n"
+"    float3 Cs = s.a > 0.0 ? saturate(s.rgb / s.a) : float3(0, 0, 0);\n"
+"    float3 B = Cs;\n"
+"    int mode = (int)c[2].x;\n"
+"    float a;\n"
+"    if (mode == 4)\n"
+"    {\n"
+"        float n = frac(sin(dot(pos.xy, float2(12.9898, 78.233))) * 43758.5453);\n"
+"        return n < s.a ? float4(Cs, 1.0) : d;\n"
+"    }\n"
+"    if (mode == 0) B = Cb * Cs;\n"
+"    else if (mode == 1) B = Cb + Cs - Cb * Cs;\n"
+"    else if (mode == 2) B = min(Cb, Cs);\n"
+"    else if (mode == 3) B = max(Cb, Cs);\n"
+"    else if (mode == 5) EACH(burn);\n"
+"    else if (mode == 6) B = max(Cb + Cs - 1.0, 0.0);\n"
+"    else if (mode == 7) B = lum(Cs) < lum(Cb) ? Cs : Cb;\n"
+"    else if (mode == 8) B = lum(Cs) > lum(Cb) ? Cs : Cb;\n"
+"    else if (mode == 9) EACH(dodge);\n"
+"    else if (mode == 10) B = min(Cb + Cs, 1.0);\n"
+"    else if (mode == 11) B = float3(overlay_hard(Cs.r, Cb.r), overlay_hard(Cs.g, Cb.g), overlay_hard(Cs.b, Cb.b));\n"
+"    else if (mode == 12) EACH(soft);\n"
+"    else if (mode == 13) EACH(overlay_hard);\n"
+"    else if (mode == 14) EACH(vivid);\n"
+"    else if (mode == 15) B = saturate(Cb + 2.0 * Cs - 1.0);\n"
+"    else if (mode == 16) EACH(pin);\n"
+"    else if (mode == 17) B = step(1.0, Cb + Cs);\n"
+"    else if (mode == 18) B = abs(Cb - Cs);\n"
+"    else if (mode == 19) B = Cb + Cs - 2.0 * Cb * Cs;\n"
+"    else if (mode == 20) B = set_lum(set_sat(Cs, sat(Cb)), lum(Cb));\n"
+"    else if (mode == 21) B = set_lum(set_sat(Cb, sat(Cs)), lum(Cb));\n"
+"    else if (mode == 22) B = set_lum(Cs, lum(Cb));\n"
+"    else if (mode == 23) B = set_lum(Cb, lum(Cs));\n"
+"    else if (mode == 24) B = max(Cb - Cs, 0.0);\n"
+"    else if (mode == 25) B = float3(Cs.r > 0.0 ? min(Cb.r / Cs.r, 1.0) : 1.0,\n"
+"            Cs.g > 0.0 ? min(Cb.g / Cs.g, 1.0) : 1.0, Cs.b > 0.0 ? min(Cb.b / Cs.b, 1.0) : 1.0);\n"
+"    a = s.a + d.a * (1.0 - s.a);\n"
+"    return float4((1.0 - d.a) * s.rgb + (1.0 - s.a) * d.rgb + s.a * d.a * B, a);\n"
+"}\n"
+"float4 ps_flood(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    return c[1];\n"
+"}\n"
+"float4 ps_curve(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float4 v = t0.Load(int3(pos.xy, 0));\n"
+"    if (c[2].x > 0.5) return float4(c[3].rgb, 1.0) * (c[3].a * v.a);\n"
+"    if (v.a > 0.0) v.rgb /= v.a;\n"
+"    v.rgb = saturate(c[1].y + (v.rgb - c[1].x) * (c[1].w - c[1].y) / max(c[1].z - c[1].x, 0.00001));\n"
+"    v.rgb *= v.a;\n"
+"    return v;\n"
+"}\n"
+"float height(float2 p)\n"
+"{\n"
+"    p = clamp(p, c[4].xy + 0.5, c[4].zw - 0.5);\n"
+"    return t0.SampleLevel(s0, (p - c[6].xy) / c[6].zw, 0).a * c[2].y;\n"
+"}\n"
+"float4 ps_specular(float4 pos : SV_Position) : SV_Target\n"
+"{\n"
+"    float2 p = pos.xy + c[0].xy, k = c[2].zw;\n"
+"    float a = height(p - k), b = height(p - float2(0, k.y)), d = height(p + float2(k.x, -k.y));\n"
+"    float e = height(p - float2(k.x, 0)), f = height(p + float2(k.x, 0));\n"
+"    float g = height(p + float2(-k.x, k.y)), h = height(p + float2(0, k.y)), i = height(p + k);\n"
+"    float3 n = normalize(float3((a + 2.0 * e + g - d - 2.0 * f - i) / (4.0 * k.x),\n"
+"            (a + 2.0 * b + d - g - 2.0 * h - i) / (4.0 * k.y), 1.0));\n"
+"    float3 l = normalize(c[1].xyz - float3(p, height(p)));\n"
+"    float3 v = saturate(c[2].x * pow(saturate(dot(n, normalize(l + float3(0, 0, 1)))), c[1].w) * c[3].rgb);\n"
+"    return float4(v, max(v.r, max(v.g, v.b)));\n"
+"}\n";
+
+enum fx_kind
+{
+    FX_UNKNOWN, FX_BITMAP_NODE, FX_GAUSSIAN, FX_DIRECTIONAL, FX_SHADOW, FX_COLOR_MATRIX, FX_SATURATION, FX_GRAYSCALE,
+    FX_HUE, FX_PREMULTIPLY, FX_BRIGHTNESS, FX_BLEND_NODE, FX_COMPOSITE, FX_ARITHMETIC, FX_CROP, FX_SCALE, FX_AFFINE,
+    FX_FLOOD_NODE, FX_TILE, FX_BORDER, FX_3D, FX_3D_PERSPECTIVE, FX_POINT_SPECULAR, FX_LIST
+};
+
+struct fx_target
+{
+    ID3D11Texture2D *texture;
+    ID3D11ShaderResourceView *srv;
+    ID3D11RenderTargetView *rtv;
+    RECT region;
+};
+
+struct fx_run
+{
+    struct d2d_device_context *context;
+    ID3D11DeviceContext1 *d3d;
+    ID3D11Buffer *cb;
+    ID3D11SamplerState *linear, *point;
+    float scale;
+    unsigned int depth;
+};
+
+#define FX_INFINITE 1000000
+#define FX_LIMIT 4096
+
+static void fx_target_release(struct fx_target *t)
+{
+    if (t->rtv) ID3D11RenderTargetView_Release(t->rtv);
+    if (t->srv) ID3D11ShaderResourceView_Release(t->srv);
+    if (t->texture) ID3D11Texture2D_Release(t->texture);
+    memset(t, 0, sizeof(*t));
+}
+
+static HRESULT fx_target_create(struct fx_run *run, const RECT *region, struct fx_target *t)
+{
+    D3D11_TEXTURE2D_DESC desc = {0};
+    HRESULT hr;
+
+    memset(t, 0, sizeof(*t));
+    t->region = *region;
+    desc.Width = min(max(region->right - region->left, 1), FX_LIMIT);
+    desc.Height = min(max(region->bottom - region->top, 1), FX_LIMIT);
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (FAILED(hr = ID3D11Device1_CreateTexture2D(run->context->d3d_device, &desc, NULL, &t->texture))
+            || FAILED(hr = ID3D11Device1_CreateShaderResourceView(run->context->d3d_device,
+                    (ID3D11Resource *)t->texture, NULL, &t->srv))
+            || FAILED(hr = ID3D11Device1_CreateRenderTargetView(run->context->d3d_device,
+                    (ID3D11Resource *)t->texture, NULL, &t->rtv)))
+        fx_target_release(t);
+    return hr;
+}
+
+static HRESULT fx_shaders(struct d2d_device_context *context)
+{
+    static const char *const entries[FX_SHADER_COUNT] =
+    {
+        "ps_sample", "ps_blur", "ps_matrix", "ps_pair", "ps_blend", "ps_flood", "ps_curve", "ps_specular",
+    };
+    struct d2d_device *device = context->device;
+    ID3D10Blob *code, *errors;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i <= FX_SHADER_COUNT; ++i)
+    {
+        if (i < FX_SHADER_COUNT ? !!device->effect_ps[i] : !!device->effect_vs)
+            continue;
+        errors = NULL;
+        if (FAILED(hr = D3DCompile(fx_hlsl, sizeof(fx_hlsl) - 1, "d2d effects", NULL, NULL,
+                i < FX_SHADER_COUNT ? entries[i] : "vs", i < FX_SHADER_COUNT ? "ps_4_0" : "vs_4_0", 0, 0, &code, &errors)))
+        {
+            ERR("Failed to compile an effect shader, hr %#lx: %s\n", hr,
+                    errors ? (const char *)ID3D10Blob_GetBufferPointer(errors) : "");
+            if (errors)
+                ID3D10Blob_Release(errors);
+            return hr;
+        }
+        if (errors)
+            ID3D10Blob_Release(errors);
+        if (i < FX_SHADER_COUNT)
+            hr = ID3D11Device1_CreatePixelShader(context->d3d_device, ID3D10Blob_GetBufferPointer(code),
+                    ID3D10Blob_GetBufferSize(code), NULL, &device->effect_ps[i]);
+        else
+            hr = ID3D11Device1_CreateVertexShader(context->d3d_device, ID3D10Blob_GetBufferPointer(code),
+                    ID3D10Blob_GetBufferSize(code), NULL, &device->effect_vs);
+        ID3D10Blob_Release(code);
+        if (FAILED(hr))
+            return hr;
+    }
+    return S_OK;
+}
+
+static void fx_pass(struct fx_run *run, enum fx_shader shader, float c[16][4], ID3D11ShaderResourceView *t0,
+        ID3D11ShaderResourceView *t1, ID3D11SamplerState *sampler, struct fx_target *out)
+{
+    ID3D11ShaderResourceView *views[2] = {t0, t1}, *none[2] = {NULL, NULL};
+    D3D11_VIEWPORT vp = {0};
+
+    c[0][0] = out->region.left;
+    c[0][1] = out->region.top;
+    vp.Width = min(max(out->region.right - out->region.left, 1), FX_LIMIT);
+    vp.Height = min(max(out->region.bottom - out->region.top, 1), FX_LIMIT);
+    vp.MaxDepth = 1.0f;
+    if (!sampler)
+        sampler = run->linear;
+    ID3D11DeviceContext1_UpdateSubresource(run->d3d, (ID3D11Resource *)run->cb, 0, NULL, c, 0, 0);
+    ID3D11DeviceContext1_IASetPrimitiveTopology(run->d3d, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext1_VSSetShader(run->d3d, run->context->device->effect_vs, NULL, 0);
+    ID3D11DeviceContext1_PSSetShader(run->d3d, run->context->device->effect_ps[shader], NULL, 0);
+    ID3D11DeviceContext1_PSSetConstantBuffers(run->d3d, 0, 1, &run->cb);
+    ID3D11DeviceContext1_PSSetShaderResources(run->d3d, 0, 2, none);
+    ID3D11DeviceContext1_OMSetRenderTargets(run->d3d, 1, &out->rtv, NULL);
+    ID3D11DeviceContext1_PSSetShaderResources(run->d3d, 0, 2, views);
+    ID3D11DeviceContext1_PSSetSamplers(run->d3d, 0, 1, &sampler);
+    ID3D11DeviceContext1_RSSetViewports(run->d3d, 1, &vp);
+    ID3D11DeviceContext1_Draw(run->d3d, 3, 0);
+    ID3D11DeviceContext1_PSSetShaderResources(run->d3d, 0, 2, none);
+    ID3D11DeviceContext1_OMSetRenderTargets(run->d3d, 0, NULL, NULL);
+}
+
+static struct d2d_effect *fx_effect_from_image(ID2D1Image *image)
+{
+    ID2D1Effect *iface;
+
+    if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&iface)))
+        return NULL;
+    ID2D1Effect_Release(iface);
+    return impl_from_ID2D1Effect(iface);
+}
+
+static enum fx_kind fx_kind(ID2D1Image *image)
+{
+    static const struct
+    {
+        const CLSID *clsid;
+        enum fx_kind kind;
+    }
+    kinds[] =
+    {
+        {&CLSID_D2D1GaussianBlur, FX_GAUSSIAN},
+        {&CLSID_D2D1DirectionalBlur, FX_DIRECTIONAL},
+        {&CLSID_D2D1Shadow, FX_SHADOW},
+        {&CLSID_D2D1ColorMatrix, FX_COLOR_MATRIX},
+        {&CLSID_D2D1Saturation, FX_SATURATION},
+        {&CLSID_D2D1Grayscale, FX_GRAYSCALE},
+        {&CLSID_D2D1HueRotation, FX_HUE},
+        {&CLSID_D2D1Premultiply, FX_PREMULTIPLY},
+        {&CLSID_D2D1Brightness, FX_BRIGHTNESS},
+        {&CLSID_D2D1Blend, FX_BLEND_NODE},
+        {&CLSID_D2D1Composite, FX_COMPOSITE},
+        {&CLSID_D2D1ArithmeticComposite, FX_ARITHMETIC},
+        {&CLSID_D2D1Crop, FX_CROP},
+        {&CLSID_D2D1Scale, FX_SCALE},
+        {&CLSID_D2D12DAffineTransform, FX_AFFINE},
+        {&CLSID_D2D1Flood, FX_FLOOD_NODE},
+        {&CLSID_D2D1Tile, FX_TILE},
+        {&CLSID_D2D1Border, FX_BORDER},
+        {&CLSID_D2D1Atlas, FX_CROP},
+        {&CLSID_D2D13DTransform, FX_3D},
+        {&CLSID_D2D13DPerspectiveTransform, FX_3D_PERSPECTIVE},
+        {&CLSID_D2D1PointSpecular, FX_POINT_SPECULAR},
+    };
+    struct d2d_effect *effect;
+    ID2D1Bitmap *bitmap;
+    CLSID clsid = {0};
+    unsigned int i;
+
+    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
+    {
+        ID2D1Bitmap_Release(bitmap);
+        return FX_BITMAP_NODE;
+    }
+    {
+        ID2D1CommandList *list;
+
+        if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1CommandList, (void **)&list)))
+        {
+            ID2D1CommandList_Release(list);
+            return FX_LIST;
+        }
+    }
+    if (!(effect = fx_effect_from_image(image)))
+        return FX_UNKNOWN;
+    d2d_effect_get_value(effect, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID, (BYTE *)&clsid, sizeof(clsid));
+    for (i = 0; i < ARRAY_SIZE(kinds); ++i)
+        if (IsEqualGUID(&clsid, kinds[i].clsid))
+            return kinds[i].kind;
+    ERR("Effect %s is not implemented.\n", debugstr_guid(&clsid));
+    return FX_UNKNOWN;
+}
+
+static void fx_value(struct d2d_effect *effect, unsigned int index, D2D1_PROPERTY_TYPE type, void *value,
+        unsigned int size)
+{
+    BYTE buffer[sizeof(D2D_MATRIX_5X4_F)];
+
+    if (SUCCEEDED(d2d_effect_get_value(effect, index, type, buffer, size)))
+        memcpy(value, buffer, size);
+}
+
+static float fx_float(struct d2d_effect *effect, unsigned int index, float value)
+{
+    fx_value(effect, index, D2D1_PROPERTY_TYPE_FLOAT, &value, sizeof(value));
+    return value;
+}
+
+static unsigned int fx_enum(struct d2d_effect *effect, unsigned int index, unsigned int value)
+{
+    fx_value(effect, index, D2D1_PROPERTY_TYPE_ENUM, &value, sizeof(value));
+    return value;
+}
+
+static void fx_rect_value(struct d2d_effect *effect, float scale, float *rect)
+{
+    unsigned int i;
+
+    fx_value(effect, 0, D2D1_PROPERTY_TYPE_VECTOR4, rect, 4 * sizeof(float));
+    for (i = 0; i < 4; ++i)
+        rect[i] = rect[i] * scale;
+}
+
+static LONG fx_coord(float v)
+{
+    if (!(v > -FX_INFINITE)) return -FX_INFINITE;
+    if (!(v < FX_INFINITE)) return FX_INFINITE;
+    return v;
+}
+
+static void fx_transform(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, D2D1_MATRIX_3X2_F *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->_11 = m->_22 = 1.0f;
+    if (kind == FX_AFFINE)
+    {
+        fx_value(effect, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1_PROPERTY_TYPE_MATRIX_3X2, m, sizeof(*m));
+    }
+    else
+    {
+        D2D_VECTOR_2F scale = {1.0f, 1.0f}, centre = {0.0f, 0.0f};
+
+        fx_value(effect, D2D1_SCALE_PROP_SCALE, D2D1_PROPERTY_TYPE_VECTOR2, &scale, sizeof(scale));
+        fx_value(effect, D2D1_SCALE_PROP_CENTER_POINT, D2D1_PROPERTY_TYPE_VECTOR2, &centre, sizeof(centre));
+        m->_11 = scale.x;
+        m->_22 = scale.y;
+        m->_31 = centre.x * (1.0f - scale.x);
+        m->_32 = centre.y * (1.0f - scale.y);
+    }
+    m->_31 *= run->scale;
+    m->_32 *= run->scale;
+}
+
+static void fx_transform_rect(const D2D1_MATRIX_3X2_F *m, const RECT *in, RECT *out)
+{
+    float x, y, l = FX_INFINITE, t = FX_INFINITE, r = -FX_INFINITE, b = -FX_INFINITE;
+    unsigned int i;
+
+    for (i = 0; i < 4; ++i)
+    {
+        x = i & 1 ? in->right : in->left;
+        y = i & 2 ? in->bottom : in->top;
+        l = min(l, x * m->_11 + y * m->_21 + m->_31);
+        r = max(r, x * m->_11 + y * m->_21 + m->_31);
+        t = min(t, x * m->_12 + y * m->_22 + m->_32);
+        b = max(b, x * m->_12 + y * m->_22 + m->_32);
+    }
+    SetRect(out, fx_coord(floorf(l)), fx_coord(floorf(t)), fx_coord(ceilf(r)), fx_coord(ceilf(b)));
+}
+
+static float fx_sigma(struct fx_run *run, struct d2d_effect *effect)
+{
+    float sigma = fx_float(effect, 0, 3.0f) * run->scale;
+
+    return min(max(sigma, 0.0f), 250.0f);
+}
+
+static void fx_matrix_multiply(D2D_MATRIX_4X4_F *m, const D2D_MATRIX_4X4_F *b)
+{
+    D2D_MATRIX_4X4_F a = *m;
+    const float *fa = &a._11, *fb = &b->_11;
+    float *out = &m->_11;
+    unsigned int i, j;
+
+    for (i = 0; i < 4; ++i)
+        for (j = 0; j < 4; ++j)
+            out[4 * i + j] = fa[4 * i] * fb[j] + fa[4 * i + 1] * fb[4 + j]
+                    + fa[4 * i + 2] * fb[8 + j] + fa[4 * i + 3] * fb[12 + j];
+}
+
+static void fx_matrix_translate(D2D_MATRIX_4X4_F *m, float x, float y, float z)
+{
+    D2D_MATRIX_4X4_F t = {{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, x, y, z, 1.0f}}};
+
+    fx_matrix_multiply(m, &t);
+}
+
+static void fx_matrix_rotate(D2D_MATRIX_4X4_F *m, unsigned int axis, float degrees)
+{
+    D2D_MATRIX_4X4_F r = {{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}}};
+    float c = cosf(degrees * 3.14159265358979f / 180.0f), sn = sinf(degrees * 3.14159265358979f / 180.0f);
+    unsigned int a = (axis + 1) % 3, b = (axis + 2) % 3;
+    float *v = &r._11;
+
+    v[4 * a + a] = v[4 * b + b] = c;
+    v[4 * a + b] = sn;
+    v[4 * b + a] = -sn;
+    fx_matrix_multiply(m, &r);
+}
+
+static void fx_homography(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, float h[3][3])
+{
+    D2D_MATRIX_4X4_F m = {{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}}};
+
+    if (kind == FX_3D)
+    {
+        fx_value(effect, D2D1_3DTRANSFORM_PROP_TRANSFORM_MATRIX, D2D1_PROPERTY_TYPE_MATRIX_4X4, &m, sizeof(m));
+    }
+    else
+    {
+        float depth, origin[2] = {0}, local[3] = {0}, global[3] = {0}, centre[3] = {0}, angle[3] = {0};
+        D2D_MATRIX_4X4_F projection = m;
+
+        depth = fx_float(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_DEPTH, 1000.0f);
+        fx_value(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_PERSPECTIVE_ORIGIN, D2D1_PROPERTY_TYPE_VECTOR2,
+                origin, sizeof(origin));
+        fx_value(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_LOCAL_OFFSET, D2D1_PROPERTY_TYPE_VECTOR3, local,
+                sizeof(local));
+        fx_value(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_GLOBAL_OFFSET, D2D1_PROPERTY_TYPE_VECTOR3, global,
+                sizeof(global));
+        fx_value(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_ROTATION_ORIGIN, D2D1_PROPERTY_TYPE_VECTOR3, centre,
+                sizeof(centre));
+        fx_value(effect, D2D1_3DPERSPECTIVETRANSFORM_PROP_ROTATION, D2D1_PROPERTY_TYPE_VECTOR3, angle,
+                sizeof(angle));
+
+        fx_matrix_translate(&m, local[0] - centre[0], local[1] - centre[1], local[2] - centre[2]);
+        fx_matrix_rotate(&m, 0, angle[0]);
+        fx_matrix_rotate(&m, 1, angle[1]);
+        fx_matrix_rotate(&m, 2, angle[2]);
+        fx_matrix_translate(&m, centre[0] + global[0] - origin[0], centre[1] + global[1] - origin[1],
+                centre[2] + global[2]);
+        if (depth > 0.0f)
+            projection._34 = -1.0f / depth;
+        fx_matrix_multiply(&m, &projection);
+        fx_matrix_translate(&m, origin[0], origin[1], 0.0f);
+    }
+
+    h[0][0] = m._11; h[0][1] = m._12; h[0][2] = m._14 / run->scale;
+    h[1][0] = m._21; h[1][1] = m._22; h[1][2] = m._24 / run->scale;
+    h[2][0] = m._41 * run->scale; h[2][1] = m._42 * run->scale; h[2][2] = m._44;
+}
+
+static void fx_bounds(struct fx_run *run, ID2D1Image *image, RECT *bounds)
+{
+    enum fx_kind kind = image ? fx_kind(image) : FX_UNKNOWN;
+    struct d2d_effect *effect;
+    D2D1_MATRIX_3X2_F m;
+    RECT other;
+    unsigned int i;
+    float rect[4];
+    LONG radius;
+
+    SetRectEmpty(bounds);
+    if (run->depth > 32 || !image)
+        return;
+    if (kind == FX_BITMAP_NODE)
+    {
+        struct d2d_bitmap *bitmap;
+        ID2D1Bitmap *iface;
+
+        if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&iface)))
+            return;
+        bitmap = unsafe_impl_from_ID2D1Bitmap(iface);
+        SetRect(bounds, 0, 0, ceilf(bitmap->pixel_size.width * 96.0f / bitmap->dpi_x * run->scale - 0.01f),
+                ceilf(bitmap->pixel_size.height * 96.0f / bitmap->dpi_y * run->scale - 0.01f));
+        ID2D1Bitmap_Release(iface);
+        return;
+    }
+    if (kind == FX_LIST)
+    {
+        SetRect(bounds, -FX_INFINITE, -FX_INFINITE, FX_INFINITE, FX_INFINITE);
+        return;
+    }
+    if (!(effect = fx_effect_from_image(image)))
+        return;
+
+    ++run->depth;
+    switch (kind)
+    {
+        case FX_FLOOD_NODE:
+        case FX_TILE:
+        case FX_BORDER:
+            SetRect(bounds, -FX_INFINITE, -FX_INFINITE, FX_INFINITE, FX_INFINITE);
+            break;
+
+        case FX_GAUSSIAN:
+        case FX_SHADOW:
+        case FX_DIRECTIONAL:
+            fx_bounds(run, effect->inputs[0], bounds);
+            radius = ceilf(3.0f * fx_sigma(run, effect));
+            if (kind == FX_SHADOW || !fx_enum(effect, kind == FX_GAUSSIAN ? 2 : 3, 0))
+                InflateRect(bounds, radius, radius);
+            break;
+
+        case FX_BLEND_NODE:
+        case FX_COMPOSITE:
+        case FX_ARITHMETIC:
+            for (i = 0; i < effect->input_count; ++i)
+            {
+                fx_bounds(run, effect->inputs[i], &other);
+                if (IsRectEmpty(bounds))
+                    *bounds = other;
+                else if (!IsRectEmpty(&other))
+                    SetRect(bounds, min(bounds->left, other.left), min(bounds->top, other.top),
+                            max(bounds->right, other.right), max(bounds->bottom, other.bottom));
+            }
+            break;
+
+        case FX_CROP:
+            fx_bounds(run, effect->inputs[0], &other);
+            fx_rect_value(effect, run->scale, rect);
+            SetRect(bounds, max(other.left, fx_coord(floorf(rect[0]))), max(other.top, fx_coord(floorf(rect[1]))),
+                    min(other.right, fx_coord(ceilf(rect[2]))), min(other.bottom, fx_coord(ceilf(rect[3]))));
+            break;
+
+        case FX_SCALE:
+        case FX_AFFINE:
+            fx_bounds(run, effect->inputs[0], &other);
+            if (IsRectEmpty(&other))
+                break;
+            fx_transform(run, effect, kind, &m);
+            fx_transform_rect(&m, &other, bounds);
+            break;
+
+        case FX_3D:
+        case FX_3D_PERSPECTIVE:
+        {
+            float h[3][3], x, y, w, l = FX_INFINITE, t = FX_INFINITE, r = -FX_INFINITE, b = -FX_INFINITE;
+
+            fx_bounds(run, effect->inputs[0], &other);
+            if (IsRectEmpty(&other))
+                break;
+            fx_homography(run, effect, kind, h);
+            for (i = 0; i < 4; ++i)
+            {
+                x = i & 1 ? other.right : other.left;
+                y = i & 2 ? other.bottom : other.top;
+                w = x * h[0][2] + y * h[1][2] + h[2][2];
+                if (w <= 0.0001f)
+                {
+                    l = t = -FX_INFINITE;
+                    r = b = FX_INFINITE;
+                    break;
+                }
+                l = min(l, (x * h[0][0] + y * h[1][0] + h[2][0]) / w);
+                r = max(r, (x * h[0][0] + y * h[1][0] + h[2][0]) / w);
+                t = min(t, (x * h[0][1] + y * h[1][1] + h[2][1]) / w);
+                b = max(b, (x * h[0][1] + y * h[1][1] + h[2][1]) / w);
+            }
+            SetRect(bounds, fx_coord(floorf(l)), fx_coord(floorf(t)), fx_coord(ceilf(r)), fx_coord(ceilf(b)));
+            break;
+        }
+
+        default:
+            fx_bounds(run, effect->inputs[0], bounds);
+            break;
+    }
+    --run->depth;
+}
+
+static HRESULT fx_eval(struct fx_run *run, ID2D1Image *image, const RECT *region, struct fx_target *out);
+
+static HRESULT fx_eval_bitmap(struct fx_run *run, ID2D1Image *image, const RECT *region, struct fx_target *out)
+{
+    float c[16][4] = {{0}};
+    struct d2d_bitmap *bitmap;
+    ID2D1Bitmap *iface;
+    float sx, sy;
+    HRESULT hr;
+
+    if (FAILED(hr = ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&iface)))
+        return hr;
+    bitmap = unsafe_impl_from_ID2D1Bitmap(iface);
+    ID2D1Bitmap_Release(iface);
+    if (!bitmap->srv || bitmap == run->context->target.bitmap)
+        return E_INVALIDARG;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+        return hr;
+
+    sx = bitmap->dpi_x / 96.0f / run->scale;
+    sy = bitmap->dpi_y / 96.0f / run->scale;
+    c[1][0] = sx;
+    c[2][1] = sy;
+    c[3][1] = bitmap->format.alphaMode == D2D1_ALPHA_MODE_IGNORE;
+    c[5][0] = c[5][1] = -FX_INFINITE;
+    c[5][2] = c[5][3] = FX_INFINITE;
+    c[6][2] = bitmap->pixel_size.width;
+    c[6][3] = bitmap->pixel_size.height;
+    fx_pass(run, FX_SAMPLE, c, bitmap->srv, NULL, NULL, out);
+    return S_OK;
+}
+
+static HRESULT fx_eval_list(struct fx_run *run, ID2D1Image *image, const RECT *region, struct fx_target *out)
+{
+    ID2D1Device6 *device = &run->context->device->ID2D1Device6_iface;
+    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED}};
+    D2D1_MATRIX_3X2_F base = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}};
+    D2D1_COLOR_F transparent = {0.0f, 0.0f, 0.0f, 0.0f};
+    struct d2d_bitmap *bitmap = NULL;
+    ID2D1DeviceContext *context = NULL;
+    ID2D1CommandList *list;
+    IDXGISurface *surface = NULL;
+    struct d2d_device_context *impl;
+    HRESULT hr;
+
+    if (FAILED(hr = ID2D1Image_QueryInterface(image, &IID_ID2D1CommandList, (void **)&list)))
+        return hr;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+        goto done;
+    if (FAILED(hr = ID2D1Device6_CreateDeviceContext(device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, (ID2D1DeviceContext6 **)&context)))
+        goto done;
+    impl = CONTAINING_RECORD((ID2D1DeviceContext6 *)context, struct d2d_device_context, ID2D1DeviceContext6_iface);
+    if (FAILED(hr = ID3D11Texture2D_QueryInterface(out->texture, &IID_IDXGISurface, (void **)&surface)))
+        goto done;
+    desc.dpiX = desc.dpiY = run->context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 96.0f : run->context->desc.dpiX;
+    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+    if (FAILED(hr = d2d_bitmap_create_shared(impl, &IID_IDXGISurface, surface, &desc, &bitmap)))
+        goto done;
+    ID2D1DeviceContext_SetDpi(context, desc.dpiX, desc.dpiY);
+    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)&bitmap->ID2D1Bitmap1_iface);
+    base._31 = -region->left / run->scale;
+    base._32 = -region->top / run->scale;
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, &transparent);
+    hr = d2d_command_list_replay(list, context, &base);
+    if (SUCCEEDED(hr))
+        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    else
+        ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+
+done:
+    if (bitmap) ID2D1Bitmap1_Release(&bitmap->ID2D1Bitmap1_iface);
+    if (surface) IDXGISurface_Release(surface);
+    if (context) ID2D1DeviceContext_Release(context);
+    ID2D1CommandList_Release(list);
+    if (FAILED(hr))
+        fx_target_release(out);
+    return hr;
+}
+
+static void fx_sample_constants(float c[16][4], const struct fx_target *in)
+{
+    c[1][0] = c[2][1] = 1.0f;
+    c[5][0] = c[5][1] = -FX_INFINITE;
+    c[5][2] = c[5][3] = FX_INFINITE;
+    c[6][0] = in->region.left;
+    c[6][1] = in->region.top;
+    c[6][2] = max(in->region.right - in->region.left, 1);
+    c[6][3] = max(in->region.bottom - in->region.top, 1);
+}
+
+static HRESULT fx_blur_pass(struct fx_run *run, const struct fx_target *in, const RECT *region, float dx, float dy,
+        float sigma, struct fx_target *out)
+{
+    float c[16][4] = {{0}};
+    HRESULT hr;
+
+    if (FAILED(hr = fx_target_create(run, region, out)))
+        return hr;
+    c[1][0] = dx;
+    c[1][1] = dy;
+    c[1][2] = max(sigma, 0.1f);
+    c[1][3] = sigma > 0.0f ? ceilf(3.0f * sigma) : 0;
+    c[6][0] = in->region.left;
+    c[6][1] = in->region.top;
+    c[6][2] = max(in->region.right - in->region.left, 1);
+    c[6][3] = max(in->region.bottom - in->region.top, 1);
+    fx_pass(run, FX_BLUR, c, in->srv, NULL, NULL, out);
+    return S_OK;
+}
+
+static HRESULT fx_eval_blur(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, const RECT *region,
+        struct fx_target *out)
+{
+    float sigma = fx_sigma(run, effect), angle;
+    struct fx_target source = {0}, middle = {0};
+    LONG radius = ceilf(3.0f * sigma);
+    RECT needed = *region, bounds, wide;
+    float c[16][4] = {{0}};
+    unsigned int border;
+    HRESULT hr;
+
+    InflateRect(&needed, radius, radius);
+    if (kind == FX_DIRECTIONAL)
+    {
+        angle = fx_float(effect, 1, 0.0f) * (float)(M_PI / 180.0);
+        if (FAILED(hr = fx_eval(run, effect->inputs[0], &needed, &source)))
+            return hr;
+        hr = fx_blur_pass(run, &source, region, cosf(angle), -sinf(angle), sigma, out);
+        fx_target_release(&source);
+        return hr;
+    }
+
+    border = kind == FX_GAUSSIAN ? fx_enum(effect, 2, 0) : 0;
+    if (border)
+    {
+        struct fx_target inner = {0};
+
+        fx_bounds(run, effect->inputs[0], &bounds);
+        if (bounds.right - bounds.left < FX_LIMIT && bounds.bottom - bounds.top < FX_LIMIT && !IsRectEmpty(&bounds))
+        {
+            if (FAILED(hr = fx_eval(run, effect->inputs[0], &bounds, &inner)))
+                return hr;
+            if (SUCCEEDED(hr = fx_target_create(run, &needed, &source)))
+            {
+                fx_sample_constants(c, &inner);
+                c[3][0] = 1.0f;
+                c[4][0] = bounds.left;
+                c[4][1] = bounds.top;
+                c[4][2] = bounds.right;
+                c[4][3] = bounds.bottom;
+                fx_pass(run, FX_SAMPLE, c, inner.srv, NULL, NULL, &source);
+            }
+            fx_target_release(&inner);
+            if (FAILED(hr))
+                return hr;
+        }
+    }
+    if (!source.srv && FAILED(hr = fx_eval(run, effect->inputs[0], &needed, &source)))
+        return hr;
+
+    wide = *region;
+    InflateRect(&wide, 0, radius);
+    if (SUCCEEDED(hr = fx_blur_pass(run, &source, &wide, 1.0f, 0.0f, sigma, &middle)))
+        hr = fx_blur_pass(run, &middle, region, 0.0f, 1.0f, sigma, out);
+    fx_target_release(&source);
+    fx_target_release(&middle);
+    return hr;
+}
+
+static void fx_luminance_matrix(float c[16][4], float s)
+{
+    static const float w[3] = {0.213f, 0.715f, 0.072f};
+    unsigned int i, j;
+
+    for (i = 0; i < 3; ++i)
+        for (j = 0; j < 3; ++j)
+            c[1 + i][j] = w[i] * (1.0f - s) + (i == j ? s : 0.0f);
+    c[4][3] = 1.0f;
+}
+
+static HRESULT fx_eval_colour(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, const RECT *region,
+        struct fx_target *out)
+{
+    float c[16][4] = {{0}};
+    struct fx_target source;
+    enum fx_shader shader = FX_MATRIX;
+    HRESULT hr;
+
+    if (FAILED(hr = fx_eval(run, effect->inputs[0], region, &source)))
+        return hr;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+    {
+        fx_target_release(&source);
+        return hr;
+    }
+
+    c[6][1] = 1.0f;
+    switch (kind)
+    {
+        case FX_COLOR_MATRIX:
+        {
+            D2D_MATRIX_5X4_F m = {._11 = 1.0f, ._22 = 1.0f, ._33 = 1.0f, ._44 = 1.0f};
+            BOOL clamp = FALSE;
+
+            fx_value(effect, D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_PROPERTY_TYPE_MATRIX_5X4, &m, sizeof(m));
+            fx_value(effect, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_PROPERTY_TYPE_BOOL, &clamp, sizeof(clamp));
+            memcpy(c[1], m.m, sizeof(m));
+            c[6][0] = fx_enum(effect, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+                    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED) == D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT;
+            c[6][1] = clamp;
+            break;
+        }
+
+        case FX_SATURATION:
+            fx_luminance_matrix(c, fx_float(effect, 0, 0.5f));
+            break;
+
+        case FX_GRAYSCALE:
+            fx_luminance_matrix(c, 0.0f);
+            break;
+
+        case FX_HUE:
+        {
+            static const float w[3] = {0.213f, 0.715f, 0.072f};
+            static const float k[3][3] = {{-0.213f, 0.143f, -0.787f}, {-0.715f, 0.140f, 0.715f}, {0.928f, -0.283f, 0.072f}};
+            float angle = fx_float(effect, 0, 0.0f) * (float)(M_PI / 180.0);
+            unsigned int i, j;
+
+            for (i = 0; i < 3; ++i)
+                for (j = 0; j < 3; ++j)
+                    c[1 + i][j] = w[i] + cosf(angle) * ((i == j) - w[i]) + sinf(angle) * k[i][j];
+            c[4][3] = 1.0f;
+            break;
+        }
+
+        case FX_PREMULTIPLY:
+            c[6][0] = 2.0f;
+            break;
+
+        case FX_BRIGHTNESS:
+        {
+            D2D_VECTOR_2F white = {1.0f, 1.0f}, black = {0.0f, 0.0f};
+
+            fx_value(effect, D2D1_BRIGHTNESS_PROP_WHITE_POINT, D2D1_PROPERTY_TYPE_VECTOR2, &white, sizeof(white));
+            fx_value(effect, D2D1_BRIGHTNESS_PROP_BLACK_POINT, D2D1_PROPERTY_TYPE_VECTOR2, &black, sizeof(black));
+            c[1][0] = black.x;
+            c[1][1] = black.y;
+            c[1][2] = white.x;
+            c[1][3] = white.y;
+            shader = FX_CURVE;
+            break;
+        }
+
+        default:
+            break;
+    }
+
+    fx_pass(run, shader, c, source.srv, NULL, NULL, out);
+    fx_target_release(&source);
+    return hr;
+}
+
+static void fx_composite_factors(D2D1_COMPOSITE_MODE mode, float *f)
+{
+    static const float factors[][4] =
+    {
+        [D2D1_COMPOSITE_MODE_SOURCE_OVER]         = {1.0f, 0.0f, 1.0f, -1.0f},
+        [D2D1_COMPOSITE_MODE_DESTINATION_OVER]    = {1.0f, -1.0f, 1.0f, 0.0f},
+        [D2D1_COMPOSITE_MODE_SOURCE_IN]           = {0.0f, 1.0f, 0.0f, 0.0f},
+        [D2D1_COMPOSITE_MODE_DESTINATION_IN]      = {0.0f, 0.0f, 0.0f, 1.0f},
+        [D2D1_COMPOSITE_MODE_SOURCE_OUT]          = {1.0f, -1.0f, 0.0f, 0.0f},
+        [D2D1_COMPOSITE_MODE_DESTINATION_OUT]     = {0.0f, 0.0f, 1.0f, -1.0f},
+        [D2D1_COMPOSITE_MODE_SOURCE_ATOP]         = {0.0f, 1.0f, 1.0f, -1.0f},
+        [D2D1_COMPOSITE_MODE_DESTINATION_ATOP]    = {1.0f, -1.0f, 0.0f, 1.0f},
+        [D2D1_COMPOSITE_MODE_XOR]                 = {1.0f, -1.0f, 1.0f, -1.0f},
+        [D2D1_COMPOSITE_MODE_PLUS]                = {1.0f, 0.0f, 1.0f, 0.0f},
+        [D2D1_COMPOSITE_MODE_SOURCE_COPY]         = {1.0f, 0.0f, 0.0f, 0.0f},
+        [D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY] = {1.0f, 0.0f, 0.0f, 0.0f},
+    };
+
+    if (mode >= ARRAY_SIZE(factors))
+        mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+    memcpy(f, factors[mode], sizeof(factors[mode]));
+}
+
+static HRESULT fx_eval_pairs(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, const RECT *region,
+        struct fx_target *out)
+{
+    struct fx_target result, source, next;
+    float c[16][4] = {{0}};
+    D2D1_COMPOSITE_MODE mode;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!effect->input_count)
+        return E_INVALIDARG;
+    if (FAILED(hr = fx_eval(run, effect->inputs[0], region, &result)))
+        return hr;
+
+    if (kind == FX_BLEND_NODE)
+    {
+        c[2][0] = fx_enum(effect, D2D1_BLEND_PROP_MODE, D2D1_BLEND_MODE_MULTIPLY);
+    }
+    else if (kind == FX_ARITHMETIC)
+    {
+        D2D_VECTOR_4F k = {1.0f, 0.0f, 0.0f, 0.0f};
+        BOOL clamp = FALSE;
+
+        fx_value(effect, D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS, D2D1_PROPERTY_TYPE_VECTOR4, &k, sizeof(k));
+        fx_value(effect, D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT, D2D1_PROPERTY_TYPE_BOOL, &clamp, sizeof(clamp));
+        c[2][0] = 2.0f;
+        c[2][1] = clamp;
+        memcpy(c[3], &k, sizeof(k));
+    }
+    else
+    {
+        mode = fx_enum(effect, D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        if (mode == D2D1_COMPOSITE_MODE_MASK_INVERT)
+        {
+            fx_target_release(&result);
+            ERR("Composite mode mask-invert is not implemented.\n");
+            return E_NOTIMPL;
+        }
+        fx_composite_factors(mode, c[1]);
+        c[2][0] = mode == D2D1_COMPOSITE_MODE_PLUS;
+    }
+
+    for (i = 1; i < effect->input_count; ++i)
+    {
+        if (FAILED(hr = fx_eval(run, effect->inputs[i], region, &source)))
+            break;
+        if (SUCCEEDED(hr = fx_target_create(run, region, &next)))
+            fx_pass(run, kind == FX_BLEND_NODE ? FX_BLEND : FX_PAIR, c, result.srv, source.srv, NULL, &next);
+        fx_target_release(&source);
+        if (FAILED(hr))
+            break;
+        fx_target_release(&result);
+        result = next;
+    }
+    if (FAILED(hr))
+        fx_target_release(&result);
+    else
+        *out = result;
+    return hr;
+}
+
+static HRESULT fx_eval_geometry(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, const RECT *region,
+        struct fx_target *out)
+{
+    struct fx_target source = {0};
+    D2D1_MATRIX_3X2_F m = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}}, inverse;
+    float c[16][4] = {{0}};
+    ID3D11SamplerState *sampler = NULL;
+    RECT needed = *region, bounds;
+    unsigned int wrap = 0;
+    float rect[4], det;
+    HRESULT hr;
+
+    if (kind == FX_SCALE || kind == FX_AFFINE)
+    {
+        fx_transform(run, effect, kind, &m);
+        det = m._11 * m._22 - m._12 * m._21;
+        if (!det)
+            return fx_target_create(run, region, out);
+        inverse._11 = m._22 / det;
+        inverse._12 = -m._12 / det;
+        inverse._21 = -m._21 / det;
+        inverse._22 = m._11 / det;
+        inverse._31 = -(m._31 * inverse._11 + m._32 * inverse._21);
+        inverse._32 = -(m._31 * inverse._12 + m._32 * inverse._22);
+        fx_transform_rect(&inverse, region, &needed);
+        InflateRect(&needed, 2, 2);
+        fx_bounds(run, effect->inputs[0], &bounds);
+        InflateRect(&bounds, 2, 2);
+        if (!IntersectRect(&needed, &needed, &bounds))
+            return fx_target_create(run, region, out);
+        if (kind == FX_AFFINE ? fx_enum(effect, D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, 1) == 0
+                : fx_enum(effect, D2D1_SCALE_PROP_INTERPOLATION_MODE, 1) == 0)
+            sampler = run->point;
+    }
+    else if (kind == FX_TILE || kind == FX_BORDER)
+    {
+        if (kind == FX_TILE)
+        {
+            fx_rect_value(effect, run->scale, rect);
+            SetRect(&needed, floorf(rect[0]), floorf(rect[1]), ceilf(rect[2]), ceilf(rect[3]));
+            wrap = 2;
+        }
+        else
+        {
+            fx_bounds(run, effect->inputs[0], &needed);
+        }
+        if (IsRectEmpty(&needed) || needed.right - needed.left > FX_LIMIT || needed.bottom - needed.top > FX_LIMIT)
+            return fx_target_create(run, region, out);
+    }
+
+    if (FAILED(hr = fx_eval(run, effect->inputs[0], &needed, &source)))
+        return hr;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+    {
+        fx_target_release(&source);
+        return hr;
+    }
+
+    fx_sample_constants(c, &source);
+    if (kind == FX_SCALE || kind == FX_AFFINE)
+    {
+        c[1][0] = inverse._11;
+        c[1][1] = inverse._21;
+        c[1][2] = inverse._31;
+        c[2][0] = inverse._12;
+        c[2][1] = inverse._22;
+        c[2][2] = inverse._32;
+    }
+    else if (kind == FX_CROP)
+    {
+        fx_rect_value(effect, run->scale, rect);
+        memcpy(c[5], rect, sizeof(rect));
+    }
+    else
+    {
+        c[4][0] = needed.left;
+        c[4][1] = needed.top;
+        c[4][2] = needed.right;
+        c[4][3] = needed.bottom;
+        c[3][0] = c[3][2] = wrap;
+        if (kind == FX_BORDER)
+        {
+            c[3][0] = 1.0f + fx_enum(effect, D2D1_BORDER_PROP_EDGE_MODE_X, 0);
+            c[3][2] = 1.0f + fx_enum(effect, D2D1_BORDER_PROP_EDGE_MODE_Y, 0);
+        }
+    }
+    fx_pass(run, FX_SAMPLE, c, source.srv, NULL, sampler, out);
+    fx_target_release(&source);
+    return S_OK;
+}
+
+static HRESULT fx_eval_3d(struct fx_run *run, struct d2d_effect *effect, enum fx_kind kind, const RECT *region,
+        struct fx_target *out)
+{
+    float c[16][4] = {{0}}, h[3][3], inv[3][3], det;
+    ID3D11SamplerState *sampler = NULL;
+    struct fx_target source = {0};
+    unsigned int i, j;
+    RECT needed;
+    HRESULT hr;
+
+    fx_homography(run, effect, kind, h);
+    det = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1]) - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
+            + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
+    fx_bounds(run, effect->inputs[0], &needed);
+    needed.left = max(needed.left, -FX_LIMIT / 2);
+    needed.top = max(needed.top, -FX_LIMIT / 2);
+    needed.right = min(needed.right, needed.left + FX_LIMIT);
+    needed.bottom = min(needed.bottom, needed.top + FX_LIMIT);
+    if (fabsf(det) < 1e-12f || IsRectEmpty(&needed))
+        return fx_target_create(run, region, out);
+    for (i = 0; i < 3; ++i)
+        for (j = 0; j < 3; ++j)
+            inv[j][i] = (h[(i + 1) % 3][(j + 1) % 3] * h[(i + 2) % 3][(j + 2) % 3]
+                    - h[(i + 1) % 3][(j + 2) % 3] * h[(i + 2) % 3][(j + 1) % 3]) / det;
+    InflateRect(&needed, 1, 1);
+    if (FAILED(hr = fx_eval(run, effect->inputs[0], &needed, &source)))
+        return hr;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+    {
+        fx_target_release(&source);
+        return hr;
+    }
+    if (!fx_enum(effect, 0, 1))
+        sampler = run->point;
+    fx_sample_constants(c, &source);
+    c[1][0] = inv[0][0]; c[1][1] = inv[1][0]; c[1][2] = inv[2][0];
+    c[2][0] = inv[0][1]; c[2][1] = inv[1][1]; c[2][2] = inv[2][1];
+    c[7][0] = inv[0][2]; c[7][1] = inv[1][2]; c[7][2] = inv[2][2] - 1.0f;
+    fx_pass(run, FX_SAMPLE, c, source.srv, NULL, sampler, out);
+    fx_target_release(&source);
+    return S_OK;
+}
+
+static HRESULT fx_eval_specular(struct fx_run *run, struct d2d_effect *effect, const RECT *region,
+        struct fx_target *out)
+{
+    float light[3] = {0}, colour[3] = {1.0f, 1.0f, 1.0f}, unit[2] = {1.0f, 1.0f}, c[16][4] = {{0}};
+    struct fx_target source = {0};
+    RECT needed = *region, bounds;
+    HRESULT hr;
+
+    fx_value(effect, D2D1_POINTSPECULAR_PROP_LIGHT_POSITION, D2D1_PROPERTY_TYPE_VECTOR3, light, sizeof(light));
+    fx_value(effect, D2D1_POINTSPECULAR_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR3, colour, sizeof(colour));
+    fx_value(effect, D2D1_POINTSPECULAR_PROP_KERNEL_UNIT_LENGTH, D2D1_PROPERTY_TYPE_VECTOR2, unit, sizeof(unit));
+    unit[0] = min(max(unit[0] * run->scale, 0.01f), 100.0f);
+    unit[1] = min(max(unit[1] * run->scale, 0.01f), 100.0f);
+
+    fx_bounds(run, effect->inputs[0], &bounds);
+    InflateRect(&needed, ceilf(unit[0]) + 1, ceilf(unit[1]) + 1);
+    if (!IntersectRect(&needed, &needed, &bounds))
+        return fx_target_create(run, region, out);
+    if (FAILED(hr = fx_eval(run, effect->inputs[0], &needed, &source)))
+        return hr;
+    if (FAILED(hr = fx_target_create(run, region, out)))
+    {
+        fx_target_release(&source);
+        return hr;
+    }
+    fx_sample_constants(c, &source);
+    c[1][0] = light[0] * run->scale;
+    c[1][1] = light[1] * run->scale;
+    c[1][2] = light[2] * run->scale;
+    c[1][3] = fx_float(effect, D2D1_POINTSPECULAR_PROP_SPECULAR_EXPONENT, 1.0f);
+    c[2][0] = fx_float(effect, D2D1_POINTSPECULAR_PROP_SPECULAR_CONSTANT, 1.0f);
+    c[2][1] = fx_float(effect, D2D1_POINTSPECULAR_PROP_SURFACE_SCALE, 1.0f) * run->scale;
+    c[2][2] = unit[0];
+    c[2][3] = unit[1];
+    memcpy(c[3], colour, sizeof(colour));
+    c[4][0] = needed.left;
+    c[4][1] = needed.top;
+    c[4][2] = needed.right;
+    c[4][3] = needed.bottom;
+    fx_pass(run, FX_SPECULAR, c, source.srv, NULL, NULL, out);
+    fx_target_release(&source);
+    return S_OK;
+}
+
+static HRESULT fx_eval(struct fx_run *run, ID2D1Image *image, const RECT *region, struct fx_target *out)
+{
+    enum fx_kind kind = image ? fx_kind(image) : FX_UNKNOWN;
+    float c[16][4] = {{0}};
+    struct d2d_effect *effect;
+    HRESULT hr;
+
+    memset(out, 0, sizeof(*out));
+    if (!image)
+        return fx_target_create(run, region, out);
+    if (kind == FX_BITMAP_NODE)
+        return fx_eval_bitmap(run, image, region, out);
+    if (kind == FX_UNKNOWN || run->depth > 32)
+        return E_NOTIMPL;
+    if (kind == FX_LIST)
+        return fx_eval_list(run, image, region, out);
+    effect = fx_effect_from_image(image);
+
+    ++run->depth;
+    switch (kind)
+    {
+        case FX_GAUSSIAN:
+        case FX_DIRECTIONAL:
+            hr = fx_eval_blur(run, effect, kind, region, out);
+            break;
+
+        case FX_SHADOW:
+        {
+            D2D_VECTOR_4F colour = {0.0f, 0.0f, 0.0f, 1.0f};
+            struct fx_target blurred;
+
+            fx_value(effect, D2D1_SHADOW_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR4, &colour, sizeof(colour));
+            if (FAILED(hr = fx_eval_blur(run, effect, kind, region, &blurred)))
+                break;
+            if (SUCCEEDED(hr = fx_target_create(run, region, out)))
+            {
+                c[2][0] = 1.0f;
+                memcpy(c[3], &colour, sizeof(colour));
+                fx_pass(run, FX_CURVE, c, blurred.srv, NULL, NULL, out);
+            }
+            fx_target_release(&blurred);
+            break;
+        }
+
+        case FX_FLOOD_NODE:
+        {
+            D2D_VECTOR_4F colour = {0.0f, 0.0f, 0.0f, 1.0f};
+
+            fx_value(effect, D2D1_FLOOD_PROP_COLOR, D2D1_PROPERTY_TYPE_VECTOR4, &colour, sizeof(colour));
+            if (FAILED(hr = fx_target_create(run, region, out)))
+                break;
+            c[1][0] = colour.x * colour.w;
+            c[1][1] = colour.y * colour.w;
+            c[1][2] = colour.z * colour.w;
+            c[1][3] = colour.w;
+            fx_pass(run, FX_FLOOD, c, NULL, NULL, NULL, out);
+            break;
+        }
+
+        case FX_BLEND_NODE:
+        case FX_COMPOSITE:
+        case FX_ARITHMETIC:
+            hr = fx_eval_pairs(run, effect, kind, region, out);
+            break;
+
+        case FX_CROP:
+        case FX_SCALE:
+        case FX_AFFINE:
+        case FX_TILE:
+        case FX_BORDER:
+            hr = fx_eval_geometry(run, effect, kind, region, out);
+            break;
+
+        case FX_3D:
+        case FX_3D_PERSPECTIVE:
+            hr = fx_eval_3d(run, effect, kind, region, out);
+            break;
+
+        case FX_POINT_SPECULAR:
+            hr = fx_eval_specular(run, effect, region, out);
+            break;
+
+        default:
+            hr = fx_eval_colour(run, effect, kind, region, out);
+            break;
+    }
+    --run->depth;
+    return hr;
+}
+
+HRESULT d2d_effect_render(struct d2d_device_context *context, ID2D1Image *image, const D2D1_RECT_F *wanted,
+        BOOL unbounded, struct d2d_bitmap **bitmap, D2D1_POINT_2F *origin)
+{
+    D3D11_SAMPLER_DESC sampler = {0};
+    D3D11_BUFFER_DESC buffer = {0};
+    D2D1_BITMAP_PROPERTIES1 desc = {{0}};
+    ID3DDeviceContextState *previous;
+    struct fx_target result = {0};
+    struct fx_run run = {context};
+    IDXGISurface *surface;
+    RECT region, bounds;
+    float dpi_x, dpi_y;
+    HRESULT hr;
+
+    *bitmap = NULL;
+    dpi_x = context->desc.dpiX;
+    dpi_y = context->desc.dpiY;
+    run.scale = context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS ? 1.0f : dpi_x / 96.0f;
+
+    if (FAILED(hr = fx_shaders(context)))
+        return hr;
+
+    fx_bounds(&run, image, &bounds);
+    SetRect(&region, fx_coord(floorf(wanted->left * run.scale)), fx_coord(floorf(wanted->top * run.scale)),
+            fx_coord(ceilf(wanted->right * run.scale)), fx_coord(ceilf(wanted->bottom * run.scale)));
+    if (fx_kind(image) == FX_UNKNOWN)
+        return E_NOTIMPL;
+    if (unbounded ? IsRectEmpty(&region) : !IntersectRect(&region, &region, &bounds))
+        return S_FALSE;
+    region.right = min(region.right, region.left + FX_LIMIT);
+    region.bottom = min(region.bottom, region.top + FX_LIMIT);
+
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(hr = ID3D11Device1_CreateSamplerState(context->d3d_device, &sampler, &run.linear)))
+        return hr;
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    buffer.ByteWidth = 16 * 4 * sizeof(float);
+    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(hr = ID3D11Device1_CreateSamplerState(context->d3d_device, &sampler, &run.point))
+            || FAILED(hr = ID3D11Device1_CreateBuffer(context->d3d_device, &buffer, NULL, &run.cb)))
+        goto done;
+
+    if (context->cs)
+        EnterCriticalSection(context->cs);
+    ID3D11Device1_GetImmediateContext1(context->d3d_device, &run.d3d);
+    ID3D11DeviceContext1_SwapDeviceContextState(run.d3d, context->d3d_state, &previous);
+    ID3D11DeviceContext1_ClearState(run.d3d);
+
+    hr = fx_eval(&run, image, &region, &result);
+
+    ID3D11DeviceContext1_ClearState(run.d3d);
+    ID3D11DeviceContext1_SwapDeviceContextState(run.d3d, previous, NULL);
+    ID3D11DeviceContext1_Release(run.d3d);
+    ID3DDeviceContextState_Release(previous);
+    if (context->cs)
+        LeaveCriticalSection(context->cs);
+
+    if (SUCCEEDED(hr) && SUCCEEDED(hr = ID3D11Texture2D_QueryInterface(result.texture, &IID_IDXGISurface,
+            (void **)&surface)))
+    {
+        desc.pixelFormat.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        desc.dpiX = dpi_x;
+        desc.dpiY = dpi_y;
+        hr = d2d_bitmap_create_shared(context, &IID_IDXGISurface, surface, &desc, bitmap);
+        IDXGISurface_Release(surface);
+        origin->x = region.left / run.scale;
+        origin->y = region.top / run.scale;
+    }
+    fx_target_release(&result);
+
+done:
+    if (run.cb) ID3D11Buffer_Release(run.cb);
+    if (run.linear) ID3D11SamplerState_Release(run.linear);
+    if (run.point) ID3D11SamplerState_Release(run.point);
+    return hr;
+}
+

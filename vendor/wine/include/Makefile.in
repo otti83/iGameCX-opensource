@@ -1122,6 +1122,7 @@ SOURCES = \
 	wine/dcetypes.idl \
 	wine/debug.h \
 	wine/igamecx_child_frame.h \
+	wine/igx_ask.h \
 	wine/igx_fw.h \
 	wine/igx_presentation.h \
 	wine/igx_slot_env.h \

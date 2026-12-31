@@ -6,6 +6,8 @@
 
 #include "d12mt_proxy_private.h"
 #include "d12mt_sparse_bridge.h"
+#include "d3d11.h"
+#include "winternl.h"
 
 #include "wine/debug.h"
 #include "wine/wined3d.h"
@@ -116,21 +118,6 @@ void d12mt_release_handle( UINT64 handle )
         TRACE( "released native %#I64x, refcount now %u.\n", handle, params.refcount );
 }
 
-struct d12mt_private_entry
-{
-    struct d12mt_private_entry *next;
-    GUID tag;
-    BOOL is_interface;
-    UINT size;
-    union { IUnknown *object; void *data; } u;
-};
-
-struct d12mt_private_store
-{
-    SRWLOCK lock;
-    struct d12mt_private_entry *head;
-};
-
 static void d12mt_private_entry_free( struct d12mt_private_entry *entry )
 {
     if (entry->is_interface) IUnknown_Release( entry->u.object );
@@ -138,7 +125,7 @@ static void d12mt_private_entry_free( struct d12mt_private_entry *entry )
     free( entry );
 }
 
-static void d12mt_private_store_cleanup( struct d12mt_private_store *store )
+void d12mt_private_store_cleanup( struct d12mt_private_store *store )
 {
     struct d12mt_private_entry *entry;
     while ((entry = store->head))
@@ -156,7 +143,7 @@ static struct d12mt_private_entry **d12mt_private_store_find( struct d12mt_priva
     return NULL;
 }
 
-static HRESULT d12mt_private_store_set( struct d12mt_private_store *store, REFGUID tag, UINT size,
+HRESULT d12mt_private_store_set( struct d12mt_private_store *store, REFGUID tag, UINT size,
         const void *data, BOOL is_interface )
 {
     struct d12mt_private_entry *entry = NULL, **link;
@@ -199,7 +186,7 @@ static HRESULT d12mt_private_store_set( struct d12mt_private_store *store, REFGU
     return S_OK;
 }
 
-static HRESULT d12mt_private_store_get( struct d12mt_private_store *store, REFGUID tag, UINT *size, void *data )
+HRESULT d12mt_private_store_get( struct d12mt_private_store *store, REFGUID tag, UINT *size, void *data )
 {
     struct d12mt_private_entry **link;
     HRESULT hr = S_OK;
@@ -240,6 +227,7 @@ struct d12mt_queue
     ID3D12Device *device;
     D3D12_COMMAND_QUEUE_DESC desc;
     struct d12mt_private_store private_store;
+    struct d12mt_video_queue *video;
 };
 
 static inline struct d12mt_queue *impl_from_ID3D12CommandQueue( ID3D12CommandQueue *iface )
@@ -342,6 +330,7 @@ static ULONG STDMETHODCALLTYPE d12mt_queue_Release( ID3D12CommandQueue *iface )
     TRACE( "%p decreasing refcount to %lu.\n", queue, (unsigned long)refcount );
     if (!refcount)
     {
+        d12mt_video_queue_destroy( queue->video );
         d12mt_release_handle( queue->handle );
         if (queue->device) ID3D12Device_Release( queue->device );
         d12mt_private_store_cleanup( &queue->private_store );
@@ -401,7 +390,23 @@ static void STDMETHODCALLTYPE d12mt_queue_UpdateTileMappings( ID3D12CommandQueue
         const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets,
         const UINT *range_tile_counts, D3D12_TILE_MAPPING_FLAGS flags )
 {
-    FIXME( "iface %p stub (d12mt M1a).\n", iface );
+    struct d12mt_queue *queue = impl_from_ID3D12CommandQueue( iface );
+    struct d12mt_update_tile_mappings_params params;
+
+    memset( &params, 0, sizeof(params) );
+    params.queue = queue->handle;
+    params.resource = d12mt_resource_unbox_tagged( resource );
+    params.heap = heap ? d12mt_handle_from_heap( heap ) : 0;
+    if (!params.resource || (heap && !params.heap)) return;
+    params.region_count = region_count;
+    params.coords_ptr = (UINT64)(UINT_PTR)region_start_coordinates;
+    params.sizes_ptr = (UINT64)(UINT_PTR)region_sizes;
+    params.range_count = range_count;
+    params.range_flags_ptr = (UINT64)(UINT_PTR)range_flags;
+    params.heap_offsets_ptr = (UINT64)(UINT_PTR)heap_range_offsets;
+    params.tile_counts_ptr = (UINT64)(UINT_PTR)range_tile_counts;
+    params.flags = flags;
+    D12MT_CALL( queue_update_tile_mappings, &params );
 }
 
 static void STDMETHODCALLTYPE d12mt_queue_CopyTileMappings( ID3D12CommandQueue *iface,
@@ -409,16 +414,26 @@ static void STDMETHODCALLTYPE d12mt_queue_CopyTileMappings( ID3D12CommandQueue *
         ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
         const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags )
 {
-    FIXME( "iface %p stub (d12mt M1a).\n", iface );
+    struct d12mt_queue *queue = impl_from_ID3D12CommandQueue( iface );
+    struct d12mt_copy_tile_mappings_params params;
+
+    memset( &params, 0, sizeof(params) );
+    params.queue = queue->handle;
+    params.dst = d12mt_resource_unbox_tagged( dst_resource );
+    params.src = d12mt_resource_unbox_tagged( src_resource );
+    if (!params.dst || !params.src) return;
+    params.dst_coord_ptr = (UINT64)(UINT_PTR)dst_region_start_coordinate;
+    params.src_coord_ptr = (UINT64)(UINT_PTR)src_region_start_coordinate;
+    params.size_ptr = (UINT64)(UINT_PTR)region_size;
+    params.flags = flags;
+    D12MT_CALL( queue_copy_tile_mappings, &params );
 }
 
-static void STDMETHODCALLTYPE d12mt_queue_ExecuteCommandLists( ID3D12CommandQueue *iface,
-        UINT command_list_count, ID3D12CommandList *const *command_lists )
+void d12mt_queue_execute_native( ID3D12CommandQueue *iface, UINT command_list_count,
+        ID3D12CommandList *const *command_lists )
 {
     struct d12mt_queue *queue = impl_from_ID3D12CommandQueue( iface );
     UINT done = 0;
-
-    TRACE( "iface %p, count %u, lists %p.\n", iface, command_list_count, command_lists );
 
     while (done < command_list_count)
     {
@@ -439,6 +454,19 @@ static void STDMETHODCALLTYPE d12mt_queue_ExecuteCommandLists( ID3D12CommandQueu
         }
         done += chunk;
     }
+}
+
+static void STDMETHODCALLTYPE d12mt_queue_ExecuteCommandLists( ID3D12CommandQueue *iface,
+        UINT command_list_count, ID3D12CommandList *const *command_lists )
+{
+    struct d12mt_queue *queue = impl_from_ID3D12CommandQueue( iface );
+
+    TRACE( "iface %p, count %u, lists %p.\n", iface, command_list_count, command_lists );
+
+    if (queue->desc.Type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+        d12mt_video_execute( &queue->video, iface, queue->device, command_list_count, command_lists );
+    else
+        d12mt_queue_execute_native( iface, command_list_count, command_lists );
 }
 
 static void STDMETHODCALLTYPE d12mt_queue_SetMarker( ID3D12CommandQueue *iface,
@@ -642,6 +670,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_QueryInterface( ID3D12Device *ifac
             || IsEqualGUID( riid, &IID_ID3D12Device7 )
             || IsEqualGUID( riid, &IID_ID3D12Device8 )
             || IsEqualGUID( riid, &IID_ID3D12Device9 )
+            || IsEqualGUID( riid, &IID_ID3D12Device10 )
             || IsEqualGUID( riid, &IID_ID3D12Object )
             || IsEqualGUID( riid, &IID_IUnknown ))
     {
@@ -649,7 +678,8 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_QueryInterface( ID3D12Device *ifac
         *object = iface;
         return S_OK;
     }
-    FIXME( "unsupported riid %s (d12mt exposes ID3D12Device..Device9).\n", debugstr_guid(riid) );
+    if (IsEqualGUID( riid, &IID_ID3D12VideoDevice )) return d12mt_video_device_create( iface, object );
+    FIXME( "unsupported riid %s (d12mt exposes ID3D12Device..Device10).\n", debugstr_guid(riid) );
     *object = NULL;
     return E_NOINTERFACE;
 }
@@ -736,7 +766,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateCommandQueue( ID3D12Device *
 
     memset( &params, 0, sizeof(params) );
     params.device = device->handle;
-    params.type = desc->Type;
+    params.type = desc->Type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE ? D3D12_COMMAND_LIST_TYPE_COPY : desc->Type;
     params.priority = desc->Priority;
     params.flags = desc->Flags;
     params.node_mask = desc->NodeMask;
@@ -780,6 +810,9 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateCommandAllocator( ID3D12Devi
         FIXME( "unsupported riid %s.\n", debugstr_guid(riid) );
         return E_NOINTERFACE;
     }
+
+    if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+        return (*command_allocator = d12mt_video_allocator_create( iface )) ? S_OK : E_OUTOFMEMORY;
 
     memset( &params, 0, sizeof(params) );
     params.device = device->handle;
@@ -904,6 +937,8 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateCommandList( ID3D12Device *i
            iface, node_mask, type, command_allocator, initial_pipeline_state, debugstr_guid(riid) );
 
     if (!command_list) return E_INVALIDARG;
+    if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+        return command_allocator ? d12mt_video_list_create( iface, TRUE, riid, command_list ) : E_INVALIDARG;
     if (!IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList1 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList2 )
@@ -911,6 +946,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateCommandList( ID3D12Device *i
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList4 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList5 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList6 )
+            && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList7 )
             && !IsEqualGUID( riid, &IID_ID3D12CommandList )
             && !IsEqualGUID( riid, &IID_IUnknown ))
     {
@@ -990,18 +1026,8 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CheckFeatureSupport( ID3D12Device 
         memcpy( feature_data, params.data, feature_data_size );
         if (feature == D3D12_FEATURE_FEATURE_LEVELS && feature_data_size == sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS))
             ((D3D12_FEATURE_DATA_FEATURE_LEVELS *)feature_data)->pFeatureLevelsRequested = guest_levels;
-
-        if (feature == D3D12_FEATURE_D3D12_OPTIONS12 &&
-            feature_data_size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12))
-        {
-            D3D12_FEATURE_DATA_D3D12_OPTIONS12 *o = feature_data;
-            if (o->EnhancedBarriersSupported)
-            {
-                TRACE( "clearing EnhancedBarriersSupported (proxy does not wire the "
-                       "enhanced Barrier() API yet).\n" );
-                o->EnhancedBarriersSupported = FALSE;
-            }
-        }
+        if (feature == D3D12_FEATURE_SHADER_CACHE && feature_data_size >= sizeof(D3D12_FEATURE_DATA_SHADER_CACHE))
+            ((D3D12_FEATURE_DATA_SHADER_CACHE *)feature_data)->SupportFlags |= D3D12_SHADER_CACHE_SUPPORT_LIBRARY;
     }
     return (HRESULT)params.hr;
 }
@@ -1476,85 +1502,243 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateReservedResource( ID3D12Devi
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource )
 {
+    struct d12mt_device *device = impl_from_ID3D12Device( iface );
+    struct d12mt_create_reserved_resource_params params;
+
+    TRACE( "iface %p, desc %p, state %#x, riid %s.\n", iface, desc, initial_state, debugstr_guid(riid) );
+
     if (!resource) return E_POINTER;
     *resource = NULL;
-    FIXME( "iface %p stub (d12mt M1a).\n", iface );
-    return E_NOTIMPL;
+    if (!desc) return E_INVALIDARG;
+    if (!IsEqualGUID( riid, &IID_ID3D12Resource ) && !IsEqualGUID( riid, &IID_IUnknown )) return E_NOINTERFACE;
+    memset( &params, 0, sizeof(params) );
+    params.device = device->handle;
+    params.desc_ptr = (UINT64)(UINT_PTR)desc;
+    params.initial_state = initial_state;
+    params.clear_value_ptr = (UINT64)(UINT_PTR)optimized_clear_value;
+    params.hr = (UINT32)E_FAIL;
+    if (D12MT_CALL( device_create_reserved_resource, &params )) return E_FAIL;
+    if (FAILED( (HRESULT)params.hr ) || !params.resource) return (HRESULT)params.hr;
+    if (!(*resource = d12mt_resource_create( params.resource, iface )))
+    {
+        d12mt_release_handle( params.resource );
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
+struct d12mt_shared
+{
+    struct d12mt_shared *next;
+    HANDLE mapping;
+    IUnknown *object;
+    UINT64 id;
+};
+struct d12mt_shared_view { UINT32 magic, process; UINT64 id; };
+#define D12MT_SHARED_MAGIC 0x53323144u
+
+static struct d12mt_shared *d12mt_shared_list;
+static CRITICAL_SECTION d12mt_shared_cs;
+static CRITICAL_SECTION_DEBUG d12mt_shared_cs_debug =
+{
+    0, 0, &d12mt_shared_cs, { &d12mt_shared_cs_debug.ProcessLocksList, &d12mt_shared_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": d12mt_shared_cs") }
+};
+static CRITICAL_SECTION d12mt_shared_cs = { &d12mt_shared_cs_debug, -1, 0, 0, 0, 0 };
+
+static void d12mt_shared_collect( void )
+{
+    struct d12mt_shared **p = &d12mt_shared_list, *entry, *dead = NULL;
+    OBJECT_BASIC_INFORMATION info;
+
+    EnterCriticalSection( &d12mt_shared_cs );
+    while ((entry = *p))
+    {
+        if (!NtQueryObject( entry->mapping, ObjectBasicInformation, &info, sizeof(info), NULL ) && info.HandleCount == 1)
+        {
+            *p = entry->next;
+            entry->next = dead;
+            dead = entry;
+        }
+        else p = &entry->next;
+    }
+    LeaveCriticalSection( &d12mt_shared_cs );
+
+    while ((entry = dead))
+    {
+        dead = entry->next;
+        CloseHandle( entry->mapping );
+        IUnknown_Release( entry->object );
+        free( entry );
+    }
+}
+
+static HRESULT d12mt_share_object( IUnknown *unknown, const SECURITY_ATTRIBUTES *attributes, const WCHAR *name, HANDLE *handle )
+{
+    static LONG64 next_id;
+    struct d12mt_shared_view *view;
+    struct d12mt_shared *entry;
+    HANDLE mapping;
+    HRESULT hr;
+
+    d12mt_shared_collect();
+    mapping = CreateFileMappingW( INVALID_HANDLE_VALUE, (SECURITY_ATTRIBUTES *)attributes, PAGE_READWRITE,
+            0, sizeof(*view), name );
+    if (!mapping) hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (name && GetLastError() == ERROR_ALREADY_EXISTS) hr = DXGI_ERROR_NAME_ALREADY_EXISTS;
+    else if (!(view = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 ))) hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (!(entry = calloc( 1, sizeof(*entry) ))) { UnmapViewOfFile( view ); hr = E_OUTOFMEMORY; }
+    else if (!DuplicateHandle( GetCurrentProcess(), mapping, GetCurrentProcess(), &entry->mapping, 0, FALSE,
+            DUPLICATE_SAME_ACCESS ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        UnmapViewOfFile( view );
+        free( entry );
+    }
+    else
+    {
+        entry->object = unknown;
+        entry->id = InterlockedIncrement64( &next_id );
+        view->magic = D12MT_SHARED_MAGIC;
+        view->process = GetCurrentProcessId();
+        view->id = entry->id;
+        UnmapViewOfFile( view );
+        EnterCriticalSection( &d12mt_shared_cs );
+        entry->next = d12mt_shared_list;
+        d12mt_shared_list = entry;
+        LeaveCriticalSection( &d12mt_shared_cs );
+        *handle = mapping;
+        return S_OK;
+    }
+    if (mapping) CloseHandle( mapping );
+    IUnknown_Release( unknown );
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_device_CreateSharedHandle( ID3D12Device *iface,
         ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access,
         const WCHAR *name, HANDLE *handle )
 {
-    struct d12mt_fence_archive_params params;
-    ID3D12Fence *fence = NULL;
-    UINT64 native;
-    HANDLE mapping;
-    struct { UINT32 magic, size; BYTE bytes[D12MT_SHARED_FENCE_ARCHIVE_MAX]; } *view;
+    IUnknown *unknown;
+    HRESULT hr;
+
+    TRACE( "iface %p, object %p, name %s.\n", iface, object, debugstr_w(name) );
     if (!handle) return E_POINTER;
     *handle = NULL;
-    if (!object || FAILED(ID3D12DeviceChild_QueryInterface(object,
-            &IID_ID3D12Fence, (void **)&fence))) return E_NOINTERFACE;
-    native = d12mt_handle_from_fence_checked( fence );
-    ID3D12Fence_Release( fence );
-    if (!native) return E_INVALIDARG;
-    memset( &params, 0, sizeof(params) );
-    params.object = native;
-    params.hr = E_FAIL;
-    if (D12MT_CALL( fence_export_archive, &params )) return E_FAIL;
-    if (FAILED((HRESULT)params.hr)) return (HRESULT)params.hr;
-    mapping = CreateFileMappingW( INVALID_HANDLE_VALUE, attributes, PAGE_READWRITE,
-            0, 8 + D12MT_SHARED_FENCE_ARCHIVE_MAX, name );
-    if (!mapping) return HRESULT_FROM_WIN32( GetLastError() );
-    if (name && GetLastError() == ERROR_ALREADY_EXISTS)
-    { CloseHandle(mapping); return DXGI_ERROR_NAME_ALREADY_EXISTS; }
-    if (!(view = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 )))
-    { HRESULT hr = HRESULT_FROM_WIN32(GetLastError()); CloseHandle(mapping); return hr; }
-    view->magic = 0x53465849u;
-    view->size = params.size;
-    memcpy( view->bytes, params.bytes, params.size );
-    UnmapViewOfFile( view );
-    *handle = mapping;
-    return S_OK;
+    if (!object) return E_INVALIDARG;
+    if (FAILED( hr = ID3D12DeviceChild_QueryInterface( object, &IID_IUnknown, (void **)&unknown ) )) return hr;
+    return d12mt_share_object( unknown, attributes, name, handle );
+}
+
+static HRESULT d12mt_shared_get( UINT64 id, REFIID riid, void **object )
+{
+    struct d12mt_shared *entry;
+    HRESULT hr = E_INVALIDARG;
+
+    EnterCriticalSection( &d12mt_shared_cs );
+    for (entry = d12mt_shared_list; id && entry; entry = entry->next)
+        if (entry->id == id)
+        {
+            hr = IUnknown_QueryInterface( entry->object, riid, object );
+            break;
+        }
+    LeaveCriticalSection( &d12mt_shared_cs );
+    return hr;
+}
+
+#define D11THIN_NT_SHARED_MAGIC 0x4e584749u
+static const GUID d12mt_guid_shared_d3d11 = { 0x6d1c0f52, 0x7a0e, 0x4d0b, { 0x9a, 0x51, 0x0e, 0x3b, 0x5f, 0x2c, 0x71, 0x9d } };
+
+static HRESULT d12mt_open_d3d11_surface( ID3D12Device *iface, UINT token, REFIID riid, void **object )
+{
+    HRESULT (WINAPI *create_device)( IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
+            UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext ** );
+    HRESULT (WINAPI *share)( ID3D11Device *, UINT, UINT, UINT, UINT, UINT *, ID3D11Texture2D **, UINT * );
+    struct d12mt_open_shared_surface_params params = { impl_from_ID3D12Device( iface )->handle };
+    ID3D11Texture2D *texture = NULL;
+    ID3D12Resource *resource;
+    ID3D11Device *device = NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    UINT port = 0, same = 0;
+    HMODULE module;
+    HRESULT hr;
+
+    if (!(module = LoadLibraryW( L"d3d11.dll" ))) return E_FAIL;
+    create_device = (void *)GetProcAddress( module, "D3D11CreateDevice" );
+    share = (void *)GetProcAddress( module, "igamecx_d11_share_surface" );
+    if (!create_device || !share) return E_NOTIMPL;
+    if (FAILED( hr = create_device( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL ) ))
+        return hr;
+    hr = share( device, token, 0, 0, 0, &same, &texture, &port );
+    ID3D11Device_Release( device );
+    if (FAILED(hr))
+    {
+        ERR( "no Direct3D 11 texture is shared as %#x, hr %#lx.\n", token, hr );
+        return hr;
+    }
+    ID3D11Texture2D_GetDesc( texture, &desc );
+    params.port = port;
+    params.width = desc.Width;
+    params.height = desc.Height;
+    params.format = desc.Format;
+    params.hr = (UINT32)E_FAIL;
+    if (D12MT_CALL( device_open_shared_surface, &params )) hr = E_FAIL;
+    else if (FAILED( (HRESULT)params.hr ) || !params.resource) hr = FAILED( (HRESULT)params.hr ) ? (HRESULT)params.hr : E_FAIL;
+    else if (!(resource = d12mt_resource_create( params.resource, iface )))
+    {
+        d12mt_release_handle( params.resource );
+        hr = E_OUTOFMEMORY;
+    }
+    else
+    {
+        hr = ID3D12Resource_SetPrivateDataInterface( resource, &d12mt_guid_shared_d3d11, (IUnknown *)texture );
+        if (SUCCEEDED(hr)) hr = ID3D12Resource_QueryInterface( resource, riid, object );
+        ID3D12Resource_Release( resource );
+    }
+    ID3D11Texture2D_Release( texture );
+    if (FAILED(hr)) ERR( "a Direct3D 11 texture (%ux%u, format %u) could not be opened, hr %#lx.\n", desc.Width, desc.Height, desc.Format, hr );
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_device_OpenSharedHandle( ID3D12Device *iface,
         HANDLE handle, REFIID riid, void **object )
 {
-    struct d12mt_device *device = impl_from_ID3D12Device( iface );
-    struct d12mt_fence_archive_params params;
-    const struct { UINT32 magic, size; BYTE bytes[D12MT_SHARED_FENCE_ARCHIVE_MAX]; } *view;
+    const struct d12mt_shared_view *view;
+    UINT64 id = 0;
+
+    TRACE( "iface %p, handle %p, riid %s.\n", iface, handle, debugstr_guid(riid) );
     if (!object) return E_POINTER;
     *object = NULL;
-    if (!IsEqualGUID(riid, &IID_ID3D12Fence) && !IsEqualGUID(riid, &IID_IUnknown))
-        return E_NOINTERFACE;
+    d12mt_shared_collect();
+    if ((UINT_PTR)handle >= 0x70000001u && (UINT_PTR)handle <= 0x7fffffffu)
+        return d12mt_open_d3d11_surface( iface, (UINT)(UINT_PTR)handle, riid, object );
     if (!(view = MapViewOfFile( handle, FILE_MAP_READ, 0, 0, 0 )))
+    {
+        ERR( "OpenSharedHandle: %p is not a shared handle.\n", handle );
         return E_INVALIDARG;
-    if (view->magic != 0x53465849u || !view->size ||
-            view->size > D12MT_SHARED_FENCE_ARCHIVE_MAX)
-    { UnmapViewOfFile(view); return E_INVALIDARG; }
-    memset( &params, 0, sizeof(params) );
-    params.object = device->handle;
-    params.size = view->size;
-    memcpy( params.bytes, view->bytes, view->size );
+    }
+    if (view->magic == D12MT_SHARED_MAGIC && view->process == GetCurrentProcessId()) id = view->id;
+    else if (view->process == D11THIN_NT_SHARED_MAGIC)
+    {
+        UINT token = view->magic;
+        UnmapViewOfFile( view );
+        return d12mt_open_d3d11_surface( iface, token, riid, object );
+    }
+    else ERR( "OpenSharedHandle: the handle is not one a D3D12 device of this process made.\n" );
     UnmapViewOfFile( view );
-    params.hr = E_FAIL;
-    if (D12MT_CALL( fence_import_archive, &params )) return E_FAIL;
-    if (FAILED((HRESULT)params.hr) || !params.fence) return (HRESULT)params.hr;
-    if (!(*object = d12mt_fence_create(params.fence)))
-    { d12mt_release_handle(params.fence); return E_OUTOFMEMORY; }
-    return S_OK;
+    return d12mt_shared_get( id, riid, object );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_device_OpenSharedHandleByName( ID3D12Device *iface,
         const WCHAR *name, DWORD access, HANDLE *handle )
 {
     HANDLE h;
+
+    TRACE( "iface %p, name %s.\n", iface, debugstr_w(name) );
     if (!handle) return E_POINTER;
     *handle = NULL;
     if (!name) return E_INVALIDARG;
-    h = OpenFileMappingW( access ? access : FILE_MAP_READ, FALSE, name );
-    if (!h) return HRESULT_FROM_WIN32( GetLastError() );
+    if (!(h = OpenFileMappingW( FILE_MAP_READ, FALSE, name ))) return HRESULT_FROM_WIN32( GetLastError() );
     *handle = h;
     return S_OK;
 }
@@ -1593,7 +1777,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_device_CreateFence( ID3D12Device *iface,
     memset( &params, 0, sizeof(params) );
     params.device = device->handle;
     params.initial_value = initial_value;
-    params.flags = flags;
+    params.flags = flags & ~(D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER);
     params.hr = (UINT32)E_FAIL;
     if ((status = D12MT_CALL( device_create_fence, &params )))
     {
@@ -1745,7 +1929,20 @@ static void STDMETHODCALLTYPE d12mt_device_GetResourceTiling( ID3D12Device *ifac
         D3D12_TILE_SHAPE *standard_tile_shape, UINT *sub_resource_tiling_count,
         UINT first_sub_resource_tiling, D3D12_SUBRESOURCE_TILING *sub_resource_tilings )
 {
-    FIXME( "iface %p stub (d12mt M1a).\n", iface );
+    struct d12mt_device *device = impl_from_ID3D12Device( iface );
+    struct d12mt_get_resource_tiling_params params;
+
+    memset( &params, 0, sizeof(params) );
+    params.device = device->handle;
+    params.resource = d12mt_resource_unbox_tagged( resource );
+    if (!params.resource) return;
+    params.total_ptr = (UINT64)(UINT_PTR)total_tile_count;
+    params.packed_ptr = (UINT64)(UINT_PTR)packed_mip_info;
+    params.shape_ptr = (UINT64)(UINT_PTR)standard_tile_shape;
+    params.count_ptr = (UINT64)(UINT_PTR)sub_resource_tiling_count;
+    params.tilings_ptr = (UINT64)(UINT_PTR)sub_resource_tilings;
+    params.first = first_sub_resource_tiling;
+    D12MT_CALL( device_get_resource_tiling, &params );
 }
 
 static LUID * STDMETHODCALLTYPE d12mt_device_GetAdapterLuid( ID3D12Device *iface, LUID *__ret )
@@ -1763,12 +1960,7 @@ static inline struct d12mt_device *impl_from_ID3D12Device4( ID3D12Device4 *iface
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_device4_CreatePipelineLibrary( ID3D12Device4 *iface,
-        const void *blob, SIZE_T blob_size, REFIID iid, void **lib )
-{
-    FIXME( "iface %p stub (d12mt has no pipeline library cache).\n", iface );
-    if (lib) *lib = NULL;
-    return E_NOTIMPL;
-}
+        const void *blob, SIZE_T blob_size, REFIID iid, void **lib );
 
 static HRESULT STDMETHODCALLTYPE d12mt_device4_SetEventOnMultipleFenceCompletion( ID3D12Device4 *iface,
         ID3D12Fence *const *fences, const UINT64 *values, UINT fence_count,
@@ -1930,6 +2122,8 @@ static HRESULT STDMETHODCALLTYPE d12mt_device4_CreateCommandList1( ID3D12Device4
            iface, node_mask, type, flags, debugstr_guid(riid) );
 
     if (!command_list) return E_INVALIDARG;
+    if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+        return d12mt_video_list_create( (ID3D12Device *)iface, FALSE, riid, command_list );
     if (!IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList1 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList2 )
@@ -1937,6 +2131,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_device4_CreateCommandList1( ID3D12Device4
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList4 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList5 )
             && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList6 )
+            && !IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList7 )
             && !IsEqualGUID( riid, &IID_ID3D12CommandList )
             && !IsEqualGUID( riid, &IID_IUnknown ))
     {
@@ -2013,6 +2208,309 @@ static HRESULT STDMETHODCALLTYPE d12mt_device4_CreateReservedResource1( ID3D12De
 }
 
 #define DEV4_(fn) (void *)d12mt_device_##fn
+#define PIPELINE_LIBRARY_MAGIC 0x314c5849u
+
+struct d12mt_library_entry
+{
+    WCHAR *name;
+    ID3D12PipelineState *state;
+};
+
+struct d12mt_library
+{
+    ID3D12PipelineLibrary1 ID3D12PipelineLibrary1_iface;
+    LONG refcount;
+    ID3D12Device4 *device;
+    SRWLOCK lock;
+    struct d12mt_library_entry *entries;
+    unsigned int count, capacity;
+    struct d12mt_private_store private_store;
+};
+
+static struct d12mt_library *library_from_iface( ID3D12PipelineLibrary1 *iface )
+{
+    return CONTAINING_RECORD( iface, struct d12mt_library, ID3D12PipelineLibrary1_iface );
+}
+
+static struct d12mt_library_entry *library_find( struct d12mt_library *library, const WCHAR *name )
+{
+    unsigned int i;
+    for (i = 0; i < library->count; i++)
+        if (!wcscmp( library->entries[i].name, name )) return &library->entries[i];
+    return NULL;
+}
+
+static HRESULT library_add( struct d12mt_library *library, const WCHAR *name, SIZE_T length, ID3D12PipelineState *state )
+{
+    struct d12mt_library_entry *entry;
+
+    if (library->count == library->capacity)
+    {
+        unsigned int capacity = library->capacity ? library->capacity * 2 : 16;
+        if (!(entry = realloc( library->entries, capacity * sizeof(*entry) ))) return E_OUTOFMEMORY;
+        library->entries = entry;
+        library->capacity = capacity;
+    }
+    entry = &library->entries[library->count];
+    if (!(entry->name = calloc( length + 1, sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+    memcpy( entry->name, name, length * sizeof(WCHAR) );
+    if ((entry->state = state)) ID3D12PipelineState_AddRef( state );
+    library->count++;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_QueryInterface( ID3D12PipelineLibrary1 *iface, REFIID riid, void **object )
+{
+    if (!object) return E_POINTER;
+    if (IsEqualGUID( riid, &IID_ID3D12PipelineLibrary1 ) || IsEqualGUID( riid, &IID_ID3D12PipelineLibrary )
+            || IsEqualGUID( riid, &IID_ID3D12DeviceChild ) || IsEqualGUID( riid, &IID_ID3D12Object )
+            || IsEqualGUID( riid, &IID_IUnknown ))
+    {
+        InterlockedIncrement( &library_from_iface( iface )->refcount );
+        *object = iface;
+        return S_OK;
+    }
+    *object = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE d12mt_library_AddRef( ID3D12PipelineLibrary1 *iface )
+{
+    return InterlockedIncrement( &library_from_iface( iface )->refcount );
+}
+
+static ULONG STDMETHODCALLTYPE d12mt_library_Release( ID3D12PipelineLibrary1 *iface )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    ULONG refcount = InterlockedDecrement( &library->refcount );
+    unsigned int i;
+
+    if (!refcount)
+    {
+        for (i = 0; i < library->count; i++)
+        {
+            if (library->entries[i].state) ID3D12PipelineState_Release( library->entries[i].state );
+            free( library->entries[i].name );
+        }
+        free( library->entries );
+        d12mt_private_store_cleanup( &library->private_store );
+        ID3D12Device4_Release( library->device );
+        free( library );
+    }
+    return refcount;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_GetPrivateData( ID3D12PipelineLibrary1 *iface, REFGUID guid,
+        UINT *size, void *data )
+{
+    return d12mt_private_store_get( &library_from_iface( iface )->private_store, guid, size, data );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_SetPrivateData( ID3D12PipelineLibrary1 *iface, REFGUID guid,
+        UINT size, const void *data )
+{
+    return d12mt_private_store_set( &library_from_iface( iface )->private_store, guid, size, data, FALSE );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_SetPrivateDataInterface( ID3D12PipelineLibrary1 *iface, REFGUID guid,
+        const IUnknown *data )
+{
+    return d12mt_private_store_set( &library_from_iface( iface )->private_store, guid, 0, data, TRUE );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_SetName( ID3D12PipelineLibrary1 *iface, const WCHAR *name )
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_GetDevice( ID3D12PipelineLibrary1 *iface, REFIID riid, void **device )
+{
+    return ID3D12Device4_QueryInterface( library_from_iface( iface )->device, riid, device );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_StorePipeline( ID3D12PipelineLibrary1 *iface, const WCHAR *name,
+        ID3D12PipelineState *state )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    HRESULT hr;
+
+    if (!name || !state) return E_INVALIDARG;
+    AcquireSRWLockExclusive( &library->lock );
+    hr = library_find( library, name ) ? E_INVALIDARG : library_add( library, name, wcslen( name ), state );
+    ReleaseSRWLockExclusive( &library->lock );
+    return hr;
+}
+
+static HRESULT library_lookup( struct d12mt_library *library, const WCHAR *name, REFIID riid, void **state )
+{
+    struct d12mt_library_entry *entry;
+    HRESULT hr = E_INVALIDARG;
+
+    if (!name || !state) return E_INVALIDARG;
+    *state = NULL;
+    AcquireSRWLockShared( &library->lock );
+    if ((entry = library_find( library, name )))
+        hr = entry->state ? ID3D12PipelineState_QueryInterface( entry->state, riid, state ) : S_FALSE;
+    ReleaseSRWLockShared( &library->lock );
+    return hr;
+}
+
+static void library_keep( struct d12mt_library *library, const WCHAR *name, void *state )
+{
+    struct d12mt_library_entry *entry;
+
+    AcquireSRWLockExclusive( &library->lock );
+    if ((entry = library_find( library, name )) && !entry->state)
+    {
+        entry->state = state;
+        ID3D12PipelineState_AddRef( entry->state );
+    }
+    ReleaseSRWLockExclusive( &library->lock );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_LoadGraphicsPipeline( ID3D12PipelineLibrary1 *iface, const WCHAR *name,
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **state )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    HRESULT hr = library_lookup( library, name, riid, state );
+
+    if (hr != S_FALSE) return hr;
+    hr = d12mt_device_CreateGraphicsPipelineState( (ID3D12Device *)library->device, desc, riid, state );
+    if (SUCCEEDED(hr)) library_keep( library, name, *state );
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_LoadComputePipeline( ID3D12PipelineLibrary1 *iface, const WCHAR *name,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **state )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    HRESULT hr = library_lookup( library, name, riid, state );
+
+    if (hr != S_FALSE) return hr;
+    hr = d12mt_device_CreateComputePipelineState( (ID3D12Device *)library->device, desc, riid, state );
+    if (SUCCEEDED(hr)) library_keep( library, name, *state );
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_LoadPipeline( ID3D12PipelineLibrary1 *iface, const WCHAR *name,
+        const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **state )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    HRESULT hr = library_lookup( library, name, riid, state );
+
+    if (hr != S_FALSE) return hr;
+    hr = d12mt_device4_CreatePipelineState( library->device, desc, riid, state );
+    if (SUCCEEDED(hr)) library_keep( library, name, *state );
+    return hr;
+}
+
+static SIZE_T library_size( struct d12mt_library *library )
+{
+    SIZE_T size = 2 * sizeof(UINT);
+    unsigned int i;
+    for (i = 0; i < library->count; i++)
+        size += sizeof(UINT) + wcslen( library->entries[i].name ) * sizeof(WCHAR);
+    return size;
+}
+
+static SIZE_T STDMETHODCALLTYPE d12mt_library_GetSerializedSize( ID3D12PipelineLibrary1 *iface )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    SIZE_T size;
+
+    AcquireSRWLockShared( &library->lock );
+    size = library_size( library );
+    ReleaseSRWLockShared( &library->lock );
+    return size;
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_library_Serialize( ID3D12PipelineLibrary1 *iface, void *data, SIZE_T size )
+{
+    struct d12mt_library *library = library_from_iface( iface );
+    UINT value = PIPELINE_LIBRARY_MAGIC;
+    BYTE *out = data;
+    unsigned int i;
+
+    if (!data) return E_INVALIDARG;
+    AcquireSRWLockShared( &library->lock );
+    if (size < library_size( library ))
+    {
+        ReleaseSRWLockShared( &library->lock );
+        return E_INVALIDARG;
+    }
+    memcpy( out, &value, sizeof(value) ); out += sizeof(value);
+    value = library->count;
+    memcpy( out, &value, sizeof(value) ); out += sizeof(value);
+    for (i = 0; i < library->count; i++)
+    {
+        value = wcslen( library->entries[i].name );
+        memcpy( out, &value, sizeof(value) ); out += sizeof(value);
+        memcpy( out, library->entries[i].name, value * sizeof(WCHAR) ); out += value * sizeof(WCHAR);
+    }
+    ReleaseSRWLockShared( &library->lock );
+    return S_OK;
+}
+
+static HRESULT library_read( struct d12mt_library *library, const BYTE *data, SIZE_T size )
+{
+    UINT magic, count, length, i;
+    SIZE_T pos = 2 * sizeof(UINT);
+    HRESULT hr;
+
+    if (size < pos) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    memcpy( &magic, data, sizeof(magic) );
+    memcpy( &count, data + sizeof(magic), sizeof(count) );
+    if (magic != PIPELINE_LIBRARY_MAGIC) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    for (i = 0; i < count; i++)
+    {
+        if (size - pos < sizeof(length)) return E_INVALIDARG;
+        memcpy( &length, data + pos, sizeof(length) ); pos += sizeof(length);
+        if (length > (size - pos) / sizeof(WCHAR)) return E_INVALIDARG;
+        if (FAILED(hr = library_add( library, (const WCHAR *)(data + pos), length, NULL ))) return hr;
+        pos += length * sizeof(WCHAR);
+    }
+    return S_OK;
+}
+
+static const ID3D12PipelineLibrary1Vtbl d12mt_library_vtbl =
+{
+    d12mt_library_QueryInterface,
+    d12mt_library_AddRef,
+    d12mt_library_Release,
+    d12mt_library_GetPrivateData,
+    d12mt_library_SetPrivateData,
+    d12mt_library_SetPrivateDataInterface,
+    d12mt_library_SetName,
+    d12mt_library_GetDevice,
+    d12mt_library_StorePipeline,
+    d12mt_library_LoadGraphicsPipeline,
+    d12mt_library_LoadComputePipeline,
+    d12mt_library_GetSerializedSize,
+    d12mt_library_Serialize,
+    d12mt_library_LoadPipeline,
+};
+
+static HRESULT STDMETHODCALLTYPE d12mt_device4_CreatePipelineLibrary( ID3D12Device4 *iface,
+        const void *blob, SIZE_T blob_size, REFIID iid, void **lib )
+{
+    struct d12mt_library *object;
+    HRESULT hr;
+
+    TRACE( "iface %p, blob %p, size %Iu.\n", iface, blob, blob_size );
+    if (lib) *lib = NULL;
+    if (!(object = calloc( 1, sizeof(*object) ))) return E_OUTOFMEMORY;
+    object->ID3D12PipelineLibrary1_iface.lpVtbl = &d12mt_library_vtbl;
+    object->refcount = 1;
+    InitializeSRWLock( &object->lock );
+    object->device = iface;
+    ID3D12Device4_AddRef( iface );
+    hr = blob_size ? library_read( object, blob, blob_size ) : S_OK;
+    if (SUCCEEDED(hr))
+        hr = lib ? ID3D12PipelineLibrary1_QueryInterface( &object->ID3D12PipelineLibrary1_iface, iid, lib ) : S_FALSE;
+    ID3D12PipelineLibrary1_Release( &object->ID3D12PipelineLibrary1_iface );
+    return hr;
+}
+
 #define DEV4X_(fn) (void *)d12mt_device4_##fn
 
 static HRESULT STDMETHODCALLTYPE d12mt_device_CreateLifetimeTracker( ID3D12Device5 *iface,
@@ -2235,11 +2733,98 @@ static HRESULT STDMETHODCALLTYPE d12mt_device9_CreateCommandQueue1( ID3D12Device
     return d12mt_device_CreateCommandQueue( (ID3D12Device *)iface, desc, riid, queue );
 }
 
-C_ASSERT( offsetof(ID3D12Device9Vtbl, GetResourceAllocationInfo1) == 56 * sizeof(void *) );
-C_ASSERT( offsetof(ID3D12Device9Vtbl, SetBackgroundProcessingMode) == 65 * sizeof(void *) );
-C_ASSERT( offsetof(ID3D12Device9Vtbl, CreateCommandQueue1) == 75 * sizeof(void *) );
+static BOOL d12mt_layout_state( D3D12_BARRIER_LAYOUT layout, D3D12_RESOURCE_STATES *state )
+{
+    switch (layout)
+    {
+    case D3D12_BARRIER_LAYOUT_UNDEFINED:
+    case D3D12_BARRIER_LAYOUT_COMMON:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON:
+        *state = D3D12_RESOURCE_STATE_COMMON; return TRUE;
+    case D3D12_BARRIER_LAYOUT_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
+        *state = D3D12_RESOURCE_STATE_GENERIC_READ; return TRUE;
+    case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
+        *state = D3D12_RESOURCE_STATE_RENDER_TARGET; return TRUE;
+    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+        *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; return TRUE;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+        *state = D3D12_RESOURCE_STATE_DEPTH_WRITE; return TRUE;
+    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
+        *state = D3D12_RESOURCE_STATE_DEPTH_READ; return TRUE;
+    case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
+        *state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; return TRUE;
+    case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:
+        *state = D3D12_RESOURCE_STATE_COPY_SOURCE; return TRUE;
+    case D3D12_BARRIER_LAYOUT_COPY_DEST:
+    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
+    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
+        *state = D3D12_RESOURCE_STATE_COPY_DEST; return TRUE;
+    case D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE:
+        *state = D3D12_RESOURCE_STATE_RESOLVE_SOURCE; return TRUE;
+    case D3D12_BARRIER_LAYOUT_RESOLVE_DEST:
+        *state = D3D12_RESOURCE_STATE_RESOLVE_DEST; return TRUE;
+    case D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE:
+    default:
+        ERR( "barrier layout %#x is not supported.\n", layout );
+        return FALSE;
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_device10_CreateCommittedResource3( ID3D12Device10 *iface,
+        const D3D12_HEAP_PROPERTIES *heap_props, D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC1 *desc,
+        D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE *clear, ID3D12ProtectedResourceSession *session,
+        UINT32 format_count, DXGI_FORMAT *formats, REFIID riid, void **resource )
+{
+    D3D12_RESOURCE_STATES state;
+
+    TRACE( "iface %p, desc %p, layout %#x.\n", iface, desc, layout );
+    if (resource) *resource = NULL;
+    if (format_count) { FIXME( "castable formats are not supported (RelaxedFormatCastingSupported is FALSE).\n" ); return E_NOTIMPL; }
+    if (!d12mt_layout_state( layout, &state )) return E_NOTIMPL;
+    return d12mt_device9_CreateCommittedResource2( (ID3D12Device9 *)iface, heap_props, heap_flags, desc, state,
+            clear, session, riid, resource );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_device10_CreatePlacedResource2( ID3D12Device10 *iface, ID3D12Heap *heap,
+        UINT64 offset, const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE *clear,
+        UINT32 format_count, DXGI_FORMAT *formats, REFIID riid, void **resource )
+{
+    D3D12_RESOURCE_STATES state;
+
+    TRACE( "iface %p, heap %p, offset %I64u, desc %p, layout %#x.\n", iface, heap, offset, desc, layout );
+    if (resource) *resource = NULL;
+    if (format_count) { FIXME( "castable formats are not supported.\n" ); return E_NOTIMPL; }
+    if (!d12mt_layout_state( layout, &state )) return E_NOTIMPL;
+    return d12mt_device9_CreatePlacedResource1( (ID3D12Device9 *)iface, heap, offset, desc, state, clear, riid, resource );
+}
+
+static HRESULT STDMETHODCALLTYPE d12mt_device10_CreateReservedResource2( ID3D12Device10 *iface,
+        const D3D12_RESOURCE_DESC *desc, D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE *clear,
+        ID3D12ProtectedResourceSession *session, UINT32 format_count, DXGI_FORMAT *formats, REFIID riid, void **resource )
+{
+    D3D12_RESOURCE_STATES state;
+
+    TRACE( "iface %p, desc %p, layout %#x.\n", iface, desc, layout );
+    if (resource) *resource = NULL;
+    if (session || format_count) return E_NOTIMPL;
+    if (!d12mt_layout_state( layout, &state )) return E_NOTIMPL;
+    return d12mt_device_CreateReservedResource( (ID3D12Device *)iface, desc, state, clear, riid, resource );
+}
+
+C_ASSERT( offsetof(ID3D12Device10Vtbl, GetResourceAllocationInfo1) == 56 * sizeof(void *) );
+C_ASSERT( offsetof(ID3D12Device10Vtbl, SetBackgroundProcessingMode) == 65 * sizeof(void *) );
+C_ASSERT( offsetof(ID3D12Device10Vtbl, CreateCommandQueue1) == 75 * sizeof(void *) );
 C_ASSERT( sizeof(D3D12_RESOURCE_ALLOCATION_INFO1) == 24 );
-static const ID3D12Device9Vtbl d12mt_device9_vtbl =
+static const ID3D12Device10Vtbl d12mt_device10_vtbl =
 {
     DEV4_(QueryInterface),
     DEV4_(AddRef),
@@ -2307,16 +2892,19 @@ static const ID3D12Device9Vtbl d12mt_device9_vtbl =
     DEV4_(GetRaytracingAccelerationStructurePrebuildInfo),
     DEV4_(CheckDriverMatchingIdentifier),
     .SetBackgroundProcessingMode = DEV4_(SetBackgroundProcessingMode),
-    d12mt_device9_AddToStateObject,
-    d12mt_device9_CreateProtectedResourceSession1,
-    d12mt_device9_GetResourceAllocationInfo2,
-    d12mt_device9_CreateCommittedResource2,
-    d12mt_device9_CreatePlacedResource1,
-    d12mt_device9_CreateSamplerFeedbackUnorderedAccessView,
-    d12mt_device9_GetCopyableFootprints1,
-    d12mt_device9_CreateShaderCacheSession,
-    d12mt_device9_ShaderCacheControl,
-    .CreateCommandQueue1 = d12mt_device9_CreateCommandQueue1,
+    (void *)d12mt_device9_AddToStateObject,
+    (void *)d12mt_device9_CreateProtectedResourceSession1,
+    (void *)d12mt_device9_GetResourceAllocationInfo2,
+    (void *)d12mt_device9_CreateCommittedResource2,
+    (void *)d12mt_device9_CreatePlacedResource1,
+    (void *)d12mt_device9_CreateSamplerFeedbackUnorderedAccessView,
+    (void *)d12mt_device9_GetCopyableFootprints1,
+    (void *)d12mt_device9_CreateShaderCacheSession,
+    (void *)d12mt_device9_ShaderCacheControl,
+    .CreateCommandQueue1 = (void *)d12mt_device9_CreateCommandQueue1,
+    .CreateCommittedResource3 = d12mt_device10_CreateCommittedResource3,
+    .CreatePlacedResource2 = d12mt_device10_CreatePlacedResource2,
+    .CreateReservedResource2 = d12mt_device10_CreateReservedResource2,
 };
 
 #undef DEV4_
@@ -2481,7 +3069,7 @@ adapter_done:
         *hr = E_OUTOFMEMORY;
         return TRUE;
     }
-    object->ID3D12Device_iface.lpVtbl = (const ID3D12DeviceVtbl *)&d12mt_device9_vtbl;
+    object->ID3D12Device_iface.lpVtbl = (const ID3D12DeviceVtbl *)&d12mt_device10_vtbl;
     object->refcount = 1;
     object->handle = params.device;
     {
@@ -2586,6 +3174,67 @@ static HRESULT WINAPI d12mt_bridge_unbox_resource( ID3D12Resource *proxy, UINT64
     return *out_handle ? S_OK : E_INVALIDARG;
 }
 
+static HRESULT WINAPI d12mt_bridge_unbox_device( ID3D12Device *proxy, UINT64 *out_handle )
+{
+    if (!out_handle) return E_POINTER;
+    *out_handle = 0;
+    if (!proxy || proxy->lpVtbl != (const ID3D12DeviceVtbl *)&d12mt_device10_vtbl) return E_INVALIDARG;
+    *out_handle = impl_from_ID3D12Device( proxy )->handle;
+    return S_OK;
+}
+
+static HRESULT WINAPI d12mt_bridge_unbox_queue( ID3D12CommandQueue *proxy, ID3D12Device *device, UINT64 *out_handle )
+{
+    if (!out_handle) return E_POINTER;
+    *out_handle = d12mt_sparse_queue_handle( proxy, device );
+    return *out_handle ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT WINAPI d12mt_bridge_share_fence( UINT64 native_fence, const SECURITY_ATTRIBUTES *attributes,
+        const WCHAR *name, HANDLE *handle )
+{
+    ID3D12Fence *fence;
+
+    if (!d12mt_unixlib_ready()) return E_FAIL;
+    if (!(fence = d12mt_fence_create( native_fence )))
+    {
+        d12mt_release_handle( native_fence );
+        return E_OUTOFMEMORY;
+    }
+    return d12mt_share_object( (IUnknown *)fence, attributes, name, handle );
+}
+
+static HRESULT WINAPI d12mt_bridge_open_fence( HANDLE handle, ID3D12Fence **fence, UINT64 *native_fence )
+{
+    const struct d12mt_shared_view *view;
+    UINT64 id = 0;
+    HRESULT hr;
+
+    *fence = NULL;
+    if (!(view = MapViewOfFile( handle, FILE_MAP_READ, 0, 0, 0 ))) return E_INVALIDARG;
+    if (view->magic == D12MT_SHARED_MAGIC && view->process == GetCurrentProcessId()) id = view->id;
+    UnmapViewOfFile( view );
+    if (FAILED( hr = d12mt_shared_get( id, &IID_ID3D12Fence, (void **)fence ) )) return hr;
+    *native_fence = d12mt_handle_from_fence( *fence );
+    return S_OK;
+}
+
+static const struct igamecx_d12mt_proxy_bridge_v3 d12mt_bridge_v3 =
+{
+    { d12mt_bridge_box_queue, d12mt_bridge_unbox_resource },
+    d12mt_bridge_unbox_device,
+    d12mt_bridge_unbox_queue,
+    d12mt_bridge_share_fence,
+    d12mt_bridge_open_fence,
+};
+
+static const struct igamecx_d12mt_proxy_bridge_v2 d12mt_bridge_v2 =
+{
+    { d12mt_bridge_box_queue, d12mt_bridge_unbox_resource },
+    d12mt_bridge_unbox_device,
+    d12mt_bridge_unbox_queue,
+};
+
 static const struct igamecx_d12mt_proxy_bridge_v1 d12mt_bridge_v1 =
 {
     d12mt_bridge_box_queue,
@@ -2595,6 +3244,16 @@ static const struct igamecx_d12mt_proxy_bridge_v1 d12mt_bridge_v1 =
 HRESULT WINAPI igamecx_d12mt_get_proxy_bridge( UINT abi_version, void *out )
 {
     if (!out) return E_POINTER;
+    if (abi_version == IGAMECX_D12MT_BRIDGE_ABI_V3)
+    {
+        memcpy( out, &d12mt_bridge_v3, sizeof(d12mt_bridge_v3) );
+        return S_OK;
+    }
+    if (abi_version == IGAMECX_D12MT_BRIDGE_ABI_V2)
+    {
+        memcpy( out, &d12mt_bridge_v2, sizeof(d12mt_bridge_v2) );
+        return S_OK;
+    }
     if (abi_version != IGAMECX_D12MT_BRIDGE_ABI_V1)
     {
         ERR( "d12mt bridge: unsupported ABI version %u (have %u).\n",

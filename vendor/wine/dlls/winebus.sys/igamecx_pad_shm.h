@@ -6,7 +6,9 @@
 #define IGX_PAD_SHM_NAME    "/com.igamecx.padstate"
 #define IGX_PAD_SHM_LEAF    "igamecx-padstate"
 #define IGX_PAD_SHM_MAGIC   0x69475850u
-#define IGX_PAD_SHM_VERSION 1u
+#define IGX_PAD_SHM_VERSION 2u
+#define IGX_PAD_COUNT       4
+#define IGX_PAD_SHM_SIZE    (IGX_PAD_COUNT * sizeof(struct igamecx_pad_state))
 
 struct igamecx_pad_state
 {
@@ -24,7 +26,9 @@ struct igamecx_pad_state
     volatile uint32_t vendor_buttons;
 
     volatile uint32_t writer_pid;
-    volatile uint32_t reserved[8];
+    volatile uint32_t connected;
+    volatile uint32_t dinput;
+    volatile uint32_t reserved[6];
 };
 
 #define IGX_PAD_BTN_A      0

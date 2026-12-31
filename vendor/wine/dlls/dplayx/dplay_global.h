@@ -158,6 +158,7 @@ struct DPMSG
   DPMSG_GENERIC* msg;
   FN_COPY_MESSAGE *copyMessage;
   DWORD genericSize;
+  DWORD queuedSize;
 };
 typedef struct DPMSG* LPDPMSG;
 
@@ -190,6 +191,7 @@ typedef struct tagDirectPlay2Data
 
   /* I/O Msg queues */
   DPQ_HEAD( DPMSG ) receiveMsgs; /* Msg receive queue */
+  DWORD queuedCount, queuedBytes;
 
   /* Information about the service provider active on this connection */
   SPINITDATA spData;

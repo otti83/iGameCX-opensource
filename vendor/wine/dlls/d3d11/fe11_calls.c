@@ -34,11 +34,11 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
-#if TARGET_OS_OSX
 #include <mach/mach.h>
+#if TARGET_OS_OSX
 #include <servers/bootstrap.h>
-#include <igamecx_shared_surface_mach.h>
 #endif
+#include <igamecx_shared_surface_mach.h>
 #endif
 
 #define FE11_WIRE_ONLY
@@ -63,6 +63,10 @@ static HRESULT (WINAPI *p_D3D11CreateDevice)( IDXGIAdapter *adapter,
         const D3D_FEATURE_LEVEL *feature_levels, UINT levels, UINT sdk_version,
         ID3D11Device **device, D3D_FEATURE_LEVEL *obtained_feature_level,
         ID3D11DeviceContext **immediate_context );
+static HRESULT (WINAPI *p_D3D11On12CreateDevice)( IUnknown *device, UINT flags,
+        const D3D_FEATURE_LEVEL *feature_levels, UINT levels, IUnknown *const *queues, UINT queue_count,
+        UINT node_mask, ID3D11Device **d3d11, ID3D11DeviceContext **immediate_context,
+        D3D_FEATURE_LEVEL *obtained_feature_level );
 
 uint32_t igx_fe11_native_load( char *err, size_t errlen )
 {
@@ -80,6 +84,7 @@ uint32_t igx_fe11_native_load( char *err, size_t errlen )
         fe11_lib = NULL;
         return FE11_E_FAIL;
     }
+    *(void **)&p_D3D11On12CreateDevice = dlsym( fe11_lib, "D3D11On12CreateDevice" );
     FE11_TRACE( "[iGameCX d3d11.so] native FE loaded (D3D11CreateDevice=%p)\n",
              (void *)p_D3D11CreateDevice );
     return 0;
@@ -119,6 +124,36 @@ void igx_fe11_op_create_device( struct fe11_create_device_params *p )
     p->hr = (uint32_t)hr;
 }
 
+void igx_fe11_op_create_device_on12( struct fe11_create_device_on12_params *params )
+{
+    struct fe11_create_device_params *p = &params->create;
+    IUnknown *queue = (IUnknown *)(uintptr_t)params->queue12;
+    D3D_FEATURE_LEVEL want[FE11_MAX_FEATURE_LEVELS], fl = (D3D_FEATURE_LEVEL)0;
+    const BOOL have = !!(p->requested_flags & FE11_FL_HAVE_ARRAY);
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    HRESULT hr;
+    UINT i;
+
+    p->device = 0;
+    p->immediate_context = 0;
+    p->obtained_fl = 0;
+
+    if (!p_D3D11On12CreateDevice) { p->hr = FE11_E_FAIL; return; }
+
+    for (i = 0; i < p->requested_count && i < FE11_MAX_FEATURE_LEVELS; i++)
+        want[i] = (D3D_FEATURE_LEVEL)p->requested_fl[i];
+    hr = p_D3D11On12CreateDevice( (IUnknown *)(uintptr_t)params->device12, p->flags, have ? want : NULL,
+                                  p->requested_count, &queue, 1, 0, &device, &context, &fl );
+    FE11_TRACE( "[iGameCX d3d11.so] D3D11On12CreateDevice(flags=%#x) -> hr=%#x device=%p fl=%#x\n",
+             p->flags, (unsigned int)hr, device, fl );
+
+    p->device = igx_slot_own( device, IGX_SLOT_DEVICE, NULL );
+    p->immediate_context = igx_slot_own( context, IGX_SLOT_CONTEXT, NULL );
+    p->obtained_fl = (uint32_t)fl;
+    p->hr = (uint32_t)hr;
+}
+
 void igx_fe11_op_release( struct fe11_release_params *p )
 {
     if (!p->object) { p->refcount = 0; return; }
@@ -126,21 +161,25 @@ void igx_fe11_op_release( struct fe11_release_params *p )
     p->refcount = (uint32_t)IUnknown_Release( (IUnknown *)(uintptr_t)p->object );
 }
 
-#if defined(__APPLE__) && TARGET_OS_OSX
+#if defined(__APPLE__)
 static int fe11_broker_transfer( uint64_t broker_id, uint64_t lease, uint32_t operation,
                                  mach_port_t *right, uint32_t *broker_status )
 {
-    mach_port_t bootstrap = MACH_PORT_NULL, service = MACH_PORT_NULL, reply_port = MACH_PORT_NULL;
+#if TARGET_OS_OSX
+    mach_port_t bootstrap = MACH_PORT_NULL;
+    char service_name[128];
+#endif
+    mach_port_t service = MACH_PORT_NULL, reply_port = MACH_PORT_NULL;
     union {
         struct igx_shared_simple_reply simple;
         struct igx_shared_open_reply open;
         char bytes[256];
     } answer = {0};
-    char service_name[128];
     kern_return_t kr;
     int success = 0;
 
     *broker_status = 0xc0000001u;
+#if TARGET_OS_OSX
     snprintf( service_name, sizeof(service_name), IGX_SHARED_BROKER_NAME_FORMAT,
               (unsigned long long)broker_id );
     if (!broker_id || !lease || task_get_bootstrap_port( mach_task_self(), &bootstrap ) != KERN_SUCCESS)
@@ -148,6 +187,11 @@ static int fe11_broker_transfer( uint64_t broker_id, uint64_t lease, uint32_t op
     kr = bootstrap_look_up( bootstrap, service_name, &service );
     mach_port_deallocate( mach_task_self(), bootstrap );
     if (kr != KERN_SUCCESS) return 0;
+#else
+    service = (mach_port_t)broker_id;
+    if (!broker_id || !lease || mach_port_mod_refs( mach_task_self(), service, MACH_PORT_RIGHT_SEND, 1 ) != KERN_SUCCESS)
+        return 0;
+#endif
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &reply_port ) != KERN_SUCCESS)
         goto out;
 
@@ -231,7 +275,7 @@ out:
 
 void igx_fe11_op_shared_surface_transfer( struct fe11_shared_surface_transfer_params *p )
 {
-#if defined(__APPLE__) && TARGET_OS_OSX
+#if defined(__APPLE__)
     ID3D12CommandQueue *queue = NULL;
     ID3D12Device *backend = NULL;
     ID12MTSharedSurfaceV2 *shared = NULL;
@@ -243,10 +287,11 @@ void igx_fe11_op_shared_surface_transfer( struct fe11_shared_surface_transfer_pa
 
     p->resource = 0;
     p->broker_status = 0;
+    p->port = 0;
     p->hr = (uint32_t)E_INVALIDARG;
     if (!p->device || !p->lease || !p->broker_id || !p->width || !p->height || !p->format
         || (p->operation != FE11_SHARED_CREATE && p->operation != FE11_SHARED_OPEN)) return;
-#if defined(__APPLE__) && TARGET_OS_OSX
+#if defined(__APPLE__)
     hr = ID3D11Device_QueryInterface( (ID3D11Device *)(uintptr_t)p->device,
                                       &kD12MT_IID_FEQueueAccess, (void **)&queue );
     if (FAILED(hr)) goto done;
@@ -269,6 +314,9 @@ void igx_fe11_op_shared_surface_transfer( struct fe11_shared_surface_transfer_pa
         hr = shared->lpVtbl->CreateSharedTexture2D( shared, &desc, &resource, &right );
         if (FAILED(hr)) goto done;
     }
+    if (p->keep_port && p->operation == FE11_SHARED_CREATE
+            && !mach_port_mod_refs( mach_task_self(), right, MACH_PORT_RIGHT_SEND, 1 ))
+        p->port = right;
     if (!fe11_broker_transfer( p->broker_id, p->lease, p->operation,
                                (mach_port_t *)&right, &p->broker_status ))
     {
@@ -279,6 +327,8 @@ void igx_fe11_op_shared_surface_transfer( struct fe11_shared_surface_transfer_pa
     {
         hr = shared->lpVtbl->OpenSharedTexture2D( shared, &desc, right, &resource );
         if (FAILED(hr)) goto done;
+        if (p->keep_port && !mach_port_mod_refs( mach_task_self(), right, MACH_PORT_RIGHT_SEND, 1 ))
+            p->port = right;
     }
     p->resource = igx_slot_own( resource, IGX_SLOT_OBJECT, NULL );
     resource = NULL;
@@ -306,6 +356,7 @@ struct fe11_shared_ticket
 };
 static pthread_mutex_t fe11_shared_ticket_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fe11_shared_ticket *fe11_shared_finished;
+static int fe11_shared_pending;
 static uint64_t fe11_shared_active_process;
 static uint64_t fe11_shared_active_cookie;
 static uint64_t fe11_shared_active_generation;
@@ -319,6 +370,7 @@ static void fe11_shared_texture_finalized( void *opaque )
         ticket->queued = 1;
         ticket->next = fe11_shared_finished;
         fe11_shared_finished = ticket;
+        __atomic_store_n( &fe11_shared_pending, 1, __ATOMIC_RELEASE );
     }
     pthread_mutex_unlock( &fe11_shared_ticket_mutex );
 }
@@ -332,6 +384,7 @@ void igx_fe11_op_shared_surface_make_texture_flags( struct fe11_shared_surface_m
     struct fe11_shared_ticket *ticket = NULL;
     HRESULT hr = E_INVALIDARG;
 
+    igx_slot_disown( p->resource );
     p->resource = 0;
     p->texture = p->ticket = 0;
     if (!backing || !p->device
@@ -418,11 +471,16 @@ void igx_fe11_op_shared_surface_bind_lifetime( struct fe11_shared_surface_bind_l
     pthread_mutex_unlock( &fe11_shared_ticket_mutex );
 }
 
+int igx_fe11_shared_releases_waiting(void)
+{
+    return __atomic_load_n( &fe11_shared_pending, __ATOMIC_ACQUIRE );
+}
+
 void igx_fe11_drain_shared_releases( uint64_t owner_process,
                                      void (*close_handle)( uint32_t handle ) )
 {
     struct fe11_shared_ticket *ready = NULL, **link;
-    if (!owner_process || !close_handle) return;
+    if (!owner_process || !close_handle || !igx_fe11_shared_releases_waiting()) return;
     pthread_mutex_lock( &fe11_shared_ticket_mutex );
     link = &fe11_shared_finished;
     while (*link)
@@ -439,6 +497,7 @@ void igx_fe11_drain_shared_releases( uint64_t owner_process,
         }
         else link = &ticket->next;
     }
+    __atomic_store_n( &fe11_shared_pending, fe11_shared_finished != NULL, __ATOMIC_RELEASE );
     pthread_mutex_unlock( &fe11_shared_ticket_mutex );
     while (ready)
     {
@@ -700,12 +759,12 @@ void igx_fe11_op_device_create_geometry_shader( struct fe11_create_shader_params
 }
 void igx_fe11_op_device_create_so_shader( struct fe11_create_so_shader_params *p )
 {
-    D3D11_SO_DECLARATION_ENTRY declarations[16];
+    D3D11_SO_DECLARATION_ENTRY declarations[FE11_MAX_SO_ENTRIES];
     ID3D11GeometryShader *shader = NULL;
     HRESULT hr;
     unsigned int i;
     p->shader = 0;
-    if (p->entry_count > 16 || p->stride_count > 4)
+    if (p->entry_count > FE11_MAX_SO_ENTRIES || p->stride_count > 4)
     {
         p->hr = (uint32_t)E_NOTIMPL;
         return;
@@ -1261,8 +1320,25 @@ void igx_fe11_op_device_create_sampler( struct fe11_create_state_params *p )
 void igx_fe11_op_device_create_rasterizer( struct fe11_create_state_params *p )
 {
     ID3D11RasterizerState *s = NULL;
-    HRESULT hr = ID3D11Device_CreateRasterizerState( fe11_dev(p->device),
-            (const D3D11_RASTERIZER_DESC *)(uintptr_t)p->desc_ptr, &s );
+    HRESULT hr;
+
+    if (p->pad)
+    {
+        ID3D11Device1 *device1 = NULL;
+        ID3D11RasterizerState1 *s1 = NULL;
+
+        hr = ID3D11Device_QueryInterface( fe11_dev(p->device), &IID_ID3D11Device1, (void **)&device1 );
+        if (SUCCEEDED(hr))
+        {
+            hr = ID3D11Device1_CreateRasterizerState1( device1,
+                    (const D3D11_RASTERIZER_DESC1 *)(uintptr_t)p->desc_ptr, &s1 );
+            ID3D11Device1_Release( device1 );
+            s = (ID3D11RasterizerState *)s1;
+        }
+    }
+    else
+        hr = ID3D11Device_CreateRasterizerState( fe11_dev(p->device),
+                (const D3D11_RASTERIZER_DESC *)(uintptr_t)p->desc_ptr, &s );
     p->state = igx_slot_own( s, IGX_SLOT_OBJECT, NULL );
     p->hr = (uint32_t)hr;
 }
@@ -1279,7 +1355,22 @@ void igx_fe11_op_device_create_depth_stencil_state( struct fe11_create_state_par
 void igx_fe11_op_device_create_blend_state( struct fe11_create_state_params *p )
 {
     ID3D11BlendState *s = NULL;
-    HRESULT hr = ID3D11Device_CreateBlendState( fe11_dev(p->device),
+    HRESULT hr;
+
+    if (p->pad)
+    {
+        ID3D11Device1 *device1 = NULL;
+        ID3D11BlendState1 *s1 = NULL;
+
+        hr = ID3D11Device_QueryInterface( fe11_dev(p->device), &IID_ID3D11Device1, (void **)&device1 );
+        if (SUCCEEDED(hr))
+        {
+            hr = ID3D11Device1_CreateBlendState1( device1, (const D3D11_BLEND_DESC1 *)(uintptr_t)p->desc_ptr, &s1 );
+            ID3D11Device1_Release( device1 );
+        }
+        s = (ID3D11BlendState *)s1;
+    }
+    else hr = ID3D11Device_CreateBlendState( fe11_dev(p->device),
             (const D3D11_BLEND_DESC *)(uintptr_t)p->desc_ptr, &s );
     p->state = igx_slot_own( s, IGX_SLOT_OBJECT, NULL );
     p->hr = (uint32_t)hr;
@@ -1706,6 +1797,23 @@ void igx_fe11_op_context_fence( struct fe11_context_fence_params *p )
 
     p->hr = (uint32_t)(p->wait ? ID3D11DeviceContext4_Wait( ctx, fence, p->value )
                                : ID3D11DeviceContext4_Signal( ctx, fence, p->value ));
+}
+
+void igx_fe11_op_shared_fence( struct fe11_shared_fence_params *p )
+{
+    if (p->device)
+    {
+        ID3D11Fence *fence = NULL;
+        p->hr = (uint32_t)ID3D11Device5_OpenSharedFence( (ID3D11Device5 *)fe11_dev(p->device), (HANDLE)(uintptr_t)p->backend,
+                &IID_ID3D11Fence, (void **)&fence );
+        p->fence = igx_slot_own( fence, IGX_SLOT_OBJECT, NULL );
+    }
+    else
+    {
+        ID3D12Fence *fence = NULL;
+        p->hr = (uint32_t)ID3D11Fence_QueryInterface( (ID3D11Fence *)(uintptr_t)p->fence, &IID_ID3D12Fence, (void **)&fence );
+        p->backend = igx_slot_own( fence, IGX_SLOT_FENCE, NULL );
+    }
 }
 
 __attribute__((visibility("default"))) int igx_slot_image_release( void )

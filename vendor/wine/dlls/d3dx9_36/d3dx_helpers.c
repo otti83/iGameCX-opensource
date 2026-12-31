@@ -910,6 +910,10 @@ HRESULT d3dx_save_pixels_to_memory(struct d3dx_pixels *src_pixels, const struct 
                     dst_format);
             break;
 
+        case D3DX_IMAGE_FILE_FORMAT_TIFF:
+            dst_format = d3dx_get_closest_d3dx_pixel_format_id(png_save_pixel_formats, 2, dst_format);
+            break;
+
         case D3DX_IMAGE_FILE_FORMAT_JPG:
             dst_format = d3dx_get_closest_d3dx_pixel_format_id(jpg_save_pixel_formats, ARRAY_SIZE(jpg_save_pixel_formats),
                     dst_format);
@@ -1002,6 +1006,7 @@ HRESULT d3dx_save_pixels_to_memory(struct d3dx_pixels *src_pixels, const struct 
         }
 
         case D3DX_IMAGE_FILE_FORMAT_PNG:
+        case D3DX_IMAGE_FILE_FORMAT_TIFF:
         case D3DX_IMAGE_FILE_FORMAT_JPG:
         case D3DX_IMAGE_FILE_FORMAT_BMP:
         case D3DX_IMAGE_FILE_FORMAT_DIB:
@@ -3539,4 +3544,92 @@ HRESULT d3dx_load_resource_w(HMODULE module, const WCHAR *resource, void **data,
     if ((FAILED(hr = d3dx_load_resource_init_w(module, resource, &rsrc))))
         return hr;
     return d3dx_load_resource(module, rsrc, data, size);
+}
+
+HRESULT d3dx_save_texture_to_buffer(uint32_t dxgi_format, BOOL is_3d, BOOL cube, uint32_t width, uint32_t height,
+        uint32_t depth, uint32_t mips, uint32_t layers, const struct d3dx_subresource_data *levels,
+        enum d3dx_image_file_format file_format, const struct d3dx_buffer_wrapper *wrapper, struct d3dx_buffer *dst)
+{
+    enum d3dx_pixel_format_id format = d3dx_pixel_format_id_from_dxgi_format(dxgi_format);
+    uint32_t layer, level, slice, w, h, d, row_pitch, slice_pitch, total, header_size, data_size = 0;
+    struct dds_header *header;
+    BOOL extended;
+    uint8_t *out;
+    HRESULT hr;
+
+    if (format == D3DX_PIXEL_FORMAT_COUNT)
+    {
+        FIXME("Saving DXGI format %u is not supported.\n", dxgi_format);
+        return E_NOTIMPL;
+    }
+
+    if (file_format != D3DX_IMAGE_FILE_FORMAT_DDS)
+    {
+        struct d3dx_pixels pixels;
+        const RECT rect = { 0, 0, width, height };
+
+        set_d3dx_pixels(&pixels, levels[0].data, levels[0].row_pitch, levels[0].slice_pitch, NULL,
+                width, height, 1, &rect);
+        return d3dx_save_pixels_to_memory(&pixels, get_d3dx_pixel_format_info(format), file_format, wrapper, dst);
+    }
+
+    for (level = 0; level < mips; ++level)
+    {
+        if (FAILED(hr = d3dx_calculate_pixels_size(format, max(width >> level, 1), max(height >> level, 1),
+                &row_pitch, &slice_pitch)))
+            return hr;
+        data_size += slice_pitch * max(depth >> level, 1) * layers;
+    }
+
+    extended = !(layers == (cube ? 6 : 1) && SUCCEEDED(dds_pixel_format_from_d3dx_pixel_format_id(NULL, format)));
+    header_size = sizeof(*header) + (extended ? 5 * sizeof(uint32_t) : 0);
+    total = header_size + data_size;
+    if (FAILED(hr = wrapper->d3dx_buffer_create(total, dst)))
+        return hr;
+
+    header = dst->buffer_data;
+    hr = d3dx_init_dds_header(header, cube ? D3DX_RESOURCE_TYPE_CUBE_TEXTURE : D3DX_RESOURCE_TYPE_TEXTURE_2D,
+            extended ? D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM : format,
+            &(const struct volume){ width, height, is_3d ? depth : 1 }, mips);
+    if (FAILED(hr))
+    {
+        wrapper->d3dx_buffer_destroy(dst);
+        return hr;
+    }
+    if (extended)
+    {
+        uint32_t *dxt10 = (uint32_t *)((uint8_t *)dst->buffer_data + sizeof(*header));
+
+        memset(&header->pixel_format, 0, sizeof(header->pixel_format));
+        header->pixel_format.size = sizeof(header->pixel_format);
+        header->pixel_format.flags = DDS_PF_FOURCC;
+        header->pixel_format.fourcc = MAKEFOURCC('D','X','1','0');
+        dxt10[0] = dxgi_format;
+        dxt10[1] = is_3d ? 4 : 3;
+        dxt10[2] = cube ? 4 : 0;
+        dxt10[3] = cube ? layers / 6 : layers;
+        dxt10[4] = 0;
+    }
+
+    out = (uint8_t *)dst->buffer_data + header_size;
+    for (layer = 0; layer < layers; ++layer)
+    {
+        for (level = 0; level < mips; ++level)
+        {
+            const struct d3dx_subresource_data *src = &levels[layer * mips + level];
+
+            w = max(width >> level, 1);
+            h = max(height >> level, 1);
+            d = max(depth >> level, 1);
+            d3dx_calculate_pixels_size(format, w, h, &row_pitch, &slice_pitch);
+            for (slice = 0; slice < d; ++slice)
+            {
+                uint32_t row, rows = slice_pitch / row_pitch;
+
+                for (row = 0; row < rows; ++row, out += row_pitch)
+                    memcpy(out, (const uint8_t *)src->data + slice * src->slice_pitch + row * src->row_pitch, row_pitch);
+            }
+        }
+    }
+    return S_OK;
 }

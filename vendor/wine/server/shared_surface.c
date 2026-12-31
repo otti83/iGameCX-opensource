@@ -14,6 +14,8 @@
 #include <IOSurface/IOSurface.h>
 #include <libproc.h>
 #include <sys/proc_info.h>
+#else
+#include <IOSurface/IOSurfaceRef.h>
 #endif
 #endif
 
@@ -27,7 +29,7 @@
 #include "thread.h"
 #include "shared_surface.h"
 
-#if defined(__APPLE__) && TARGET_OS_OSX
+#ifdef __APPLE__
 
 #define MAX_TEXTURE2D_DIMENSION 16384u
 #define LEASE_LIFETIME (30 * TICKS_PER_SEC)
@@ -497,6 +499,8 @@ static int valid_audit_pid( const struct shared_lease *lease, int audit_pid )
                && sec == lease->owner->pid_start_sec
                && usec == lease->owner->pid_start_usec;
     }
+#elif defined(__APPLE__)
+    return 1;
 #else
     return 0;
 #endif
@@ -517,6 +521,20 @@ static int shared_format_info( unsigned int format, uint32_t *fourcc, unsigned i
         cv_format = CV_FOURCC('l','1','0','r'); break;
     case 10u:
         cv_format = CV_FOURCC('R','G','h','A'); pixel_bytes = 8; break;
+    case 2u:
+        cv_format = CV_FOURCC('R','G','f','A'); pixel_bytes = 16; break;
+    case 16u:
+        cv_format = CV_FOURCC('2','C','0','f'); pixel_bytes = 8; break;
+    case 41u:
+        cv_format = CV_FOURCC('L','0','0','f'); break;
+    case 34u:
+        cv_format = CV_FOURCC('2','C','0','h'); break;
+    case 54u:
+        cv_format = CV_FOURCC('L','0','0','h'); pixel_bytes = 2; break;
+    case 49u:
+        cv_format = CV_FOURCC('2','C','0','8'); pixel_bytes = 2; break;
+    case 61u:
+        cv_format = CV_FOURCC('L','0','0','8'); pixel_bytes = 1; break;
     default: return 0;
     }
     if (fourcc) *fourcc = cv_format;

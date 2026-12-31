@@ -517,6 +517,24 @@ void version_init(void)
     NtClose( config_key );
 
 done:
+    {
+        WCHAR chosen[16];
+        SIZE_T len = 0;
+        unsigned int i;
+
+        if (!RtlQueryEnvironmentVariable( NULL, L"IGAMECX_WINVER", 14, chosen, ARRAY_SIZE(chosen) - 1, &len ) && len)
+        {
+            chosen[len] = 0;
+            for (i = 0; i < ARRAY_SIZE(version_names); i++)
+            {
+                if (wcscmp( version_names[i].name, chosen )) continue;
+                current_version = &VersionData[version_names[i].ver];
+                got_win_ver = TRUE;
+                break;
+            }
+            if (i == ARRAY_SIZE(version_names)) ERR( "unknown IGAMECX_WINVER %s\n", debugstr_w(chosen) );
+        }
+    }
     if (!got_win_ver)
     {
         static RTL_OSVERSIONINFOEXW registry_version;

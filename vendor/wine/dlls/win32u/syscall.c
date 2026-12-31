@@ -98,6 +98,23 @@ WRAP_FUNC( NtUserDeferWindowPosAndBand, /* UINT, UINT */
            "ldr w8, [sp, #8]\n\t"
            "str w8, [sp, #4]\n\t" )
 
+WRAP_FUNC( NtGdiDoPalette, "and w1, w1, #0xffff\n\tand w2, w2, #0xffff\n\t" )
+WRAP_FUNC( NtUserGetAtomName, "and w0, w0, #0xffff\n\t" )
+WRAP_FUNC( NtUserSelectPalette, "and w2, w2, #0xffff\n\t" )
+WRAP_FUNC( NtUserSetClassWord, "and w2, w2, #0xffff\n\t" )
+WRAP_FUNC( NtUserSetLayeredWindowAttributes, "and w2, w2, #0xff\n\t" )
+WRAP_FUNC( NtUserSetWindowFNID, "and w1, w1, #0xffff\n\t" )
+WRAP_FUNC( NtUserSetWindowWord, "and w2, w2, #0xffff\n\t" )
+WRAP_FUNC( NtUserVkKeyScanEx, "and w0, w0, #0xffff\n\t" )
+
+#define NtGdiDoPalette wrap_NtGdiDoPalette
+#define NtUserGetAtomName wrap_NtUserGetAtomName
+#define NtUserSelectPalette wrap_NtUserSelectPalette
+#define NtUserSetClassWord wrap_NtUserSetClassWord
+#define NtUserSetLayeredWindowAttributes wrap_NtUserSetLayeredWindowAttributes
+#define NtUserSetWindowFNID wrap_NtUserSetWindowFNID
+#define NtUserSetWindowWord wrap_NtUserSetWindowWord
+#define NtUserVkKeyScanEx wrap_NtUserVkKeyScanEx
 #define NtGdiAlphaBlend wrap_NtGdiAlphaBlend
 #define NtGdiArcInternal wrap_NtGdiArcInternal
 #define NtGdiBitBlt wrap_NtGdiBitBlt

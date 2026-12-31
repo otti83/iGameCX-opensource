@@ -778,6 +778,37 @@ static HRESULT set_uav_desc_from_resource(D3D11_UNORDERED_ACCESS_VIEW_DESC *desc
             return E_INVALIDARG;
         }
 
+        case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+        {
+            D3D11_TEXTURE1D_DESC texture_desc;
+            ID3D11Texture1D *texture;
+
+            if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture1D, (void **)&texture)))
+            {
+                ERR("Resource of type TEXTURE1D doesn't implement ID3D11Texture1D.\n");
+                return E_INVALIDARG;
+            }
+
+            ID3D11Texture1D_GetDesc(texture, &texture_desc);
+            ID3D11Texture1D_Release(texture);
+
+            desc->Format = texture_desc.Format;
+            if (texture_desc.ArraySize == 1)
+            {
+                desc->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1D;
+                desc->Texture1D.MipSlice = 0;
+            }
+            else
+            {
+                desc->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1DARRAY;
+                desc->Texture1DArray.MipSlice = 0;
+                desc->Texture1DArray.FirstArraySlice = 0;
+                desc->Texture1DArray.ArraySize = texture_desc.ArraySize;
+            }
+
+            return S_OK;
+        }
+
         case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
         {
             D3D11_TEXTURE2D_DESC texture_desc;

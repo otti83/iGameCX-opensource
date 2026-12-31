@@ -3,6 +3,266 @@ WINE REGISTRY Version 2
 
 #arch=win64
 
+[Software\\Classes\\.bmp] 0
+#time=0
+@="Paint.Picture"
+
+[Software\\Classes\\.chm] 0
+#time=0
+@="chm.file"
+
+[Software\\Classes\\.cpl] 0
+#time=0
+@="cplfile"
+
+[Software\\Classes\\.crt] 0
+#time=0
+@="CERFile"
+
+[Software\\Classes\\.hlp] 0
+#time=0
+@="hlpfile"
+
+[Software\\Classes\\.inf] 0
+#time=0
+@="inffile"
+
+[Software\\Classes\\.ini] 0
+#time=0
+@="inifile"
+
+[Software\\Classes\\.lnk] 0
+#time=0
+@="lnkfile"
+
+[Software\\Classes\\.msi] 0
+#time=0
+@="Msi.Package"
+
+[Software\\Classes\\.msp] 0
+#time=0
+@="Msi.Patch"
+
+[Software\\Classes\\.pdf] 0
+#time=0
+@="pdffile"
+
+[Software\\Classes\\.reg] 0
+#time=0
+@="regfile"
+
+[Software\\Classes\\.rtf] 0
+#time=0
+@="rtffile"
+
+[Software\\Classes\\.wri] 0
+#time=0
+@="wrifile"
+
+[Software\\Classes\\CERfile] 0
+#time=0
+@="Security Certificate"
+
+[Software\\Classes\\CERfile\\shell\\open\\command] 0
+#time=0
+@="C:\\windows\\system32\\rundll32.exe cryptext.dll,CryptExtOpenCER %1"
+
+[Software\\Classes\\chm.file] 0
+#time=0
+@="Compiled HTML Help File"
+
+[Software\\Classes\\chm.file\\DefaultIcon] 0
+#time=0
+@="C:\\windows\\hh.exe,0"
+
+[Software\\Classes\\cplfile] 0
+#time=0
+@="Control Panel Item"
+
+[Software\\Classes\\cplfile\\shell\\cplopen] 0
+#time=0
+@="Open with Control Panel"
+
+[Software\\Classes\\cplfile\\shell\\cplopen\\command] 0
+#time=0
+@="rundll32.exe shell32.dll,Control_RunDLL \"%1\",%*"
+
+[Software\\Classes\\exefile] 0
+#time=0
+@="Application"
+
+[Software\\Classes\\exefile\\DefaultIcon] 0
+#time=0
+@="%1"
+
+[Software\\Classes\\exefile\\shell\\open\\command] 0
+#time=0
+@="\"%1\" %*"
+
+[Software\\Classes\\exefile\\shell\\runas\\command] 0
+#time=0
+@="\"%1\" %*"
+
+[Software\\Classes\\folder\\shell\\open\\ddeexec] 0
+#time=0
+@="[ViewFolder(\"%l\", %I, %S)]"
+"NoActivateHandler"=""
+
+[Software\\Classes\\folder\\shell\\open\\ddeexec\\application] 0
+#time=0
+@="Folders"
+
+[Software\\Classes\\ftp\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\hlpfile] 0
+#time=0
+@="Help File"
+
+[Software\\Classes\\hlpfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winhlp32.exe\" \"%1\""
+
+[Software\\Classes\\htmlfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\http\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\https\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\inffile] 0
+#time=0
+@="Setup Information"
+
+[Software\\Classes\\inffile\\shell\\install\\command] 0
+#time=0
+@="C:\\windows\\system32\\rundll32.exe setupapi,InstallHinfSection DefaultInstall 132 %1"
+
+[Software\\Classes\\inifile] 0
+#time=0
+@="Configuration Settings"
+
+[Software\\Classes\\inifile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" \"%1\""
+
+[Software\\Classes\\inifile\\shell\\print\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" /p \"%1\""
+
+[Software\\Classes\\lnkfile] 0
+#time=0
+@="Shortcut"
+"IsShortcut"="yes"
+"NeverShowExt"=""
+
+[Software\\Classes\\lnkfile\\CLSID] 0
+#time=0
+@="{00021401-0000-0000-C000-000000000046}"
+
+[Software\\Classes\\lnkfile\\shellex\\IconHandler] 0
+#time=0
+@="{00021401-0000-0000-C000-000000000046}"
+
+[Software\\Classes\\mailto\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\Msi.Package] 0
+#time=0
+@="Windows Installer Package"
+
+[Software\\Classes\\Msi.Package\\DefaultIcon] 0
+#time=0
+@="msiexec.exe"
+
+[Software\\Classes\\Msi.Package\\shell\\Open\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /i \"%1\" %*"
+
+[Software\\Classes\\Msi.Package\\shell\\Repair\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /f \"%1\" %*"
+
+[Software\\Classes\\Msi.Package\\shell\\Uninstall\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /x \"%1\" %*"
+
+[Software\\Classes\\Msi.Patch] 0
+#time=0
+@="Windows Installer Patch"
+
+[Software\\Classes\\Msi.Patch\\DefaultIcon] 0
+#time=0
+@="msiexec.exe"
+
+[Software\\Classes\\Msi.Patch\\shell\\Open\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /p \"%1\" %*"
+
+[Software\\Classes\\Paint.Picture\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\pdffile] 0
+#time=0
+@="PDF Document"
+
+[Software\\Classes\\pdffile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\regfile] 0
+#time=0
+@="Windows Registry File"
+
+[Software\\Classes\\regfile\\shell\\open\\command] 0
+#time=0
+@="regedit.exe \"%1\""
+
+[Software\\Classes\\rtffile] 0
+#time=0
+@="Rich Text Document"
+
+[Software\\Classes\\rtffile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Classes\\txtfile] 0
+#time=0
+@="Text Document"
+
+[Software\\Classes\\txtfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" \"%1\""
+
+[Software\\Classes\\txtfile\\shell\\print\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" /p \"%1\""
+
+[Software\\Classes\\xmlfile] 0
+#time=0
+@="XML Document"
+
+[Software\\Classes\\xmlfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64] 0
+#time=0
+"Bld"=dword:00008d97
+"Installed"=dword:00000001
+"Major"=dword:0000000e
+"Minor"=dword:00000033
+"Rbld"=dword:00000000
+"Version"="14.51.36247.00"
+
 [Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64] 0
 #time=0
 "Bld"=dword:00008d97
@@ -13,6 +273,266 @@ WINE REGISTRY Version 2
 "Version"="14.51.36247.00"
 
 [Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86] 0
+#time=0
+"Bld"=dword:00008d97
+"Installed"=dword:00000001
+"Major"=dword:0000000e
+"Minor"=dword:00000033
+"Rbld"=dword:00000000
+"Version"="14.51.36247.00"
+
+[Software\\Wow6432Node\\Classes\\.bmp] 0
+#time=0
+@="Paint.Picture"
+
+[Software\\Wow6432Node\\Classes\\.chm] 0
+#time=0
+@="chm.file"
+
+[Software\\Wow6432Node\\Classes\\.cpl] 0
+#time=0
+@="cplfile"
+
+[Software\\Wow6432Node\\Classes\\.crt] 0
+#time=0
+@="CERFile"
+
+[Software\\Wow6432Node\\Classes\\.hlp] 0
+#time=0
+@="hlpfile"
+
+[Software\\Wow6432Node\\Classes\\.inf] 0
+#time=0
+@="inffile"
+
+[Software\\Wow6432Node\\Classes\\.ini] 0
+#time=0
+@="inifile"
+
+[Software\\Wow6432Node\\Classes\\.lnk] 0
+#time=0
+@="lnkfile"
+
+[Software\\Wow6432Node\\Classes\\.msi] 0
+#time=0
+@="Msi.Package"
+
+[Software\\Wow6432Node\\Classes\\.msp] 0
+#time=0
+@="Msi.Patch"
+
+[Software\\Wow6432Node\\Classes\\.pdf] 0
+#time=0
+@="pdffile"
+
+[Software\\Wow6432Node\\Classes\\.reg] 0
+#time=0
+@="regfile"
+
+[Software\\Wow6432Node\\Classes\\.rtf] 0
+#time=0
+@="rtffile"
+
+[Software\\Wow6432Node\\Classes\\.wri] 0
+#time=0
+@="wrifile"
+
+[Software\\Wow6432Node\\Classes\\CERfile] 0
+#time=0
+@="Security Certificate"
+
+[Software\\Wow6432Node\\Classes\\CERfile\\shell\\open\\command] 0
+#time=0
+@="C:\\windows\\system32\\rundll32.exe cryptext.dll,CryptExtOpenCER %1"
+
+[Software\\Wow6432Node\\Classes\\chm.file] 0
+#time=0
+@="Compiled HTML Help File"
+
+[Software\\Wow6432Node\\Classes\\chm.file\\DefaultIcon] 0
+#time=0
+@="C:\\windows\\hh.exe,0"
+
+[Software\\Wow6432Node\\Classes\\cplfile] 0
+#time=0
+@="Control Panel Item"
+
+[Software\\Wow6432Node\\Classes\\cplfile\\shell\\cplopen] 0
+#time=0
+@="Open with Control Panel"
+
+[Software\\Wow6432Node\\Classes\\cplfile\\shell\\cplopen\\command] 0
+#time=0
+@="rundll32.exe shell32.dll,Control_RunDLL \"%1\",%*"
+
+[Software\\Wow6432Node\\Classes\\exefile] 0
+#time=0
+@="Application"
+
+[Software\\Wow6432Node\\Classes\\exefile\\DefaultIcon] 0
+#time=0
+@="%1"
+
+[Software\\Wow6432Node\\Classes\\exefile\\shell\\open\\command] 0
+#time=0
+@="\"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\exefile\\shell\\runas\\command] 0
+#time=0
+@="\"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\folder\\shell\\open\\ddeexec] 0
+#time=0
+@="[ViewFolder(\"%l\", %I, %S)]"
+"NoActivateHandler"=""
+
+[Software\\Wow6432Node\\Classes\\folder\\shell\\open\\ddeexec\\application] 0
+#time=0
+@="Folders"
+
+[Software\\Wow6432Node\\Classes\\ftp\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\hlpfile] 0
+#time=0
+@="Help File"
+
+[Software\\Wow6432Node\\Classes\\hlpfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winhlp32.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\htmlfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\http\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\https\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\inffile] 0
+#time=0
+@="Setup Information"
+
+[Software\\Wow6432Node\\Classes\\inffile\\shell\\install\\command] 0
+#time=0
+@="C:\\windows\\system32\\rundll32.exe setupapi,InstallHinfSection DefaultInstall 132 %1"
+
+[Software\\Wow6432Node\\Classes\\inifile] 0
+#time=0
+@="Configuration Settings"
+
+[Software\\Wow6432Node\\Classes\\inifile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\inifile\\shell\\print\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" /p \"%1\""
+
+[Software\\Wow6432Node\\Classes\\lnkfile] 0
+#time=0
+@="Shortcut"
+"IsShortcut"="yes"
+"NeverShowExt"=""
+
+[Software\\Wow6432Node\\Classes\\lnkfile\\CLSID] 0
+#time=0
+@="{00021401-0000-0000-C000-000000000046}"
+
+[Software\\Wow6432Node\\Classes\\lnkfile\\shellex\\IconHandler] 0
+#time=0
+@="{00021401-0000-0000-C000-000000000046}"
+
+[Software\\Wow6432Node\\Classes\\mailto\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\Msi.Package] 0
+#time=0
+@="Windows Installer Package"
+
+[Software\\Wow6432Node\\Classes\\Msi.Package\\DefaultIcon] 0
+#time=0
+@="msiexec.exe"
+
+[Software\\Wow6432Node\\Classes\\Msi.Package\\shell\\Open\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /i \"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\Msi.Package\\shell\\Repair\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /f \"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\Msi.Package\\shell\\Uninstall\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /x \"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\Msi.Patch] 0
+#time=0
+@="Windows Installer Patch"
+
+[Software\\Wow6432Node\\Classes\\Msi.Patch\\DefaultIcon] 0
+#time=0
+@="msiexec.exe"
+
+[Software\\Wow6432Node\\Classes\\Msi.Patch\\shell\\Open\\command] 0
+#time=0
+@="C:\\windows\\system32\\msiexec.exe /p \"%1\" %*"
+
+[Software\\Wow6432Node\\Classes\\Paint.Picture\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\pdffile] 0
+#time=0
+@="PDF Document"
+
+[Software\\Wow6432Node\\Classes\\pdffile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\regfile] 0
+#time=0
+@="Windows Registry File"
+
+[Software\\Wow6432Node\\Classes\\regfile\\shell\\open\\command] 0
+#time=0
+@="regedit.exe \"%1\""
+
+[Software\\Wow6432Node\\Classes\\rtffile] 0
+#time=0
+@="Rich Text Document"
+
+[Software\\Wow6432Node\\Classes\\rtffile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\txtfile] 0
+#time=0
+@="Text Document"
+
+[Software\\Wow6432Node\\Classes\\txtfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Classes\\txtfile\\shell\\print\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\notepad.exe\" /p \"%1\""
+
+[Software\\Wow6432Node\\Classes\\xmlfile] 0
+#time=0
+@="XML Document"
+
+[Software\\Wow6432Node\\Classes\\xmlfile\\shell\\open\\command] 0
+#time=0
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
+
+[Software\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64] 0
 #time=0
 "Bld"=dword:00008d97
 "Installed"=dword:00000001
@@ -46,7 +566,10 @@ WINE REGISTRY Version 2
 
 [Software\\iGameCX\\Seed] 0
 #time=0
-"ComClasses"="e486f642f95d2721"
+"ComClasses"="777f1c4ca5962995"
+
+[Software\\Classes\\*\\shellex\\ContextMenuHandlers] 0
+#time=0
 
 [Software\\Classes\\.ai] 0
 #time=0
@@ -1215,6 +1738,12 @@ WINE REGISTRY Version 2
 "FilterData"=hex:02,00,00,00,00,00,40,00,01,00,00,00,00,00,00,00,30,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,38,00,00,00,48,00,00,00,83,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
 "FriendlyName"="File Source (Async.)"
 
+[Software\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}] 0
+#time=0
+"CLSID"="{F9D8D64E-A144-47DC-8EE0-F53498372C29}"
+"FilterData"=hex:02,00,00,00,ff,ff,5f,00,03,00,00,00,00,00,00,00,30,70,69,33,00,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,88,00,00,00,98,00,00,00,31,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,a8,00,00,00,98,00,00,00,32,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,b8,00,00,00,98,00,00,00,83,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71
+"FriendlyName"="GStreamer splitter filter"
+
 [Software\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{FEB50740-7BEF-11CE-9BD9-0000E202599C}] 0
 #time=0
 "CLSID"="{FEB50740-7BEF-11CE-9BD9-0000E202599C}"
@@ -1793,6 +2322,24 @@ WINE REGISTRY Version 2
 #time=0
 @="CLRMetaData.CorMetaDataDispenserRuntime"
 
+[Software\\Classes\\CLSID\\{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}] 0
+#time=0
+@="wg_h264_decoder"
+
+[Software\\Classes\\CLSID\\{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{1F302877-AAAB-40A3-B9E0-9F48DAF35BC8}] 0
+#time=0
+@="wg_mp3_sink_factory"
+
+[Software\\Classes\\CLSID\\{1F302877-AAAB-40A3-B9E0-9F48DAF35BC8}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Classes\\CLSID\\{2087C2F4-2CEF-4953-A8AB-66779B670495}] 0
 #time=0
 @="WinHttpRequest Component version 5.1"
@@ -1975,6 +2522,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{271C3902-6095-4C45-A22F-20091816EE9E}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\mfmp4srcsnk.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{272BFBFB-50D0-4078-B600-1E959C301337}] 0
+#time=0
+@="wg_avi_splitter"
+
+[Software\\Classes\\CLSID\\{272BFBFB-50D0-4078-B600-1E959C301337}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{275C23E2-3747-11D0-9FEA-00AA003F8646}] 0
@@ -2323,6 +2879,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{2E71FD0F-AAB1-42C0-9146-6D2C4EDCF07D}\\VersionIndependentProgId] 0
 #time=0
 @="SearchAssistantOC.SearchAssistantOC"
+
+[Software\\Classes\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}] 0
+#time=0
+@="CWMADecMediaObject"
+
+[Software\\Classes\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\wmadmod.dll"
+"ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{2F2F1F96-2BC1-4B1C-BE28-EA3774F4676A}] 0
 #time=0
@@ -2695,6 +3260,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\windowscodecs.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{317DF618-5E5A-468A-9F15-D827A9A08162}] 0
+#time=0
+@="Generic Decodebin Byte Stream Handler"
+
+[Software\\Classes\\CLSID\\{317DF618-5E5A-468A-9F15-D827A9A08162}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{32557D3B-69DC-4F95-836E-F5972B2F6159}] 0
@@ -3193,6 +3767,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{3F4DACA4-160D-11D2-A8E9-00104B365C9F}\\Version] 0
 #time=0
 @="5.5"
+
+[Software\\Classes\\CLSID\\{3F839EC7-5EA6-49E1-80C2-1EA300F8B0E0}] 0
+#time=0
+@="wg_wave_parser"
+
+[Software\\Classes\\CLSID\\{3F839EC7-5EA6-49E1-80C2-1EA300F8B0E0}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{41070793-59E4-479A-A1F7-954ADC2EF5FC}] 0
 #time=0
@@ -3838,6 +4421,15 @@ WINE REGISTRY Version 2
 @="C:\\windows\\system32\\netcfgx.dll"
 "ThreadingModel"="Both"
 
+[Software\\Classes\\CLSID\\{5B4D4E54-0620-4CF9-94AE-7823965C28B6}] 0
+#time=0
+@="wg_wma_decoder"
+
+[Software\\Classes\\CLSID\\{5B4D4E54-0620-4CF9-94AE-7823965C28B6}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Classes\\CLSID\\{5D02926A-212E-11D0-9DF9-00A0C922E6EC}] 0
 #time=0
 @="Microsoft InfoTech IStorage System"
@@ -3857,6 +4449,24 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{5D02926A-212E-11D0-9DF9-00A0C922E6EC}\\VersionIndependentProgId] 0
 #time=0
 @="MSITFS"
+
+[Software\\Classes\\CLSID\\{5D5407D9-C6CA-4770-A7CC-27C0CB8A7627}] 0
+#time=0
+@="wg_mpeg4_sink_factory"
+
+[Software\\Classes\\CLSID\\{5D5407D9-C6CA-4770-A7CC-27C0CB8A7627}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{5ED2E5F6-BF3E-4180-83A4-4847CC5B4EA3}] 0
+#time=0
+@="wg_mpeg_video_decoder"
+
+[Software\\Classes\\CLSID\\{5ED2E5F6-BF3E-4180-83A4-4847CC5B4EA3}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{607FD4E8-0A03-11D1-AB1D-00C04FC9B304}] 0
 #time=0
@@ -3900,6 +4510,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{62CE7E72-4C71-4D20-B15D-452831A87D9D}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\msmpeg2vdec.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{62EE5DDB-4F52-48E2-8928-787B0253A0BC}] 0
+#time=0
+@="wg_wmv_decoder"
+
+[Software\\Classes\\CLSID\\{62EE5DDB-4F52-48E2-8928-787B0253A0BC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{636B9F10-0C7D-11D1-95B2-0020AFDC7421}] 0
@@ -4232,6 +4851,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{6BF52A52-394A-11D3-B153-00C04F79FAA6}\\VersionIndependentProgId] 0
 #time=0
 @="WMPlayer.OCX"
+
+[Software\\Classes\\CLSID\\{6C34DE69-4670-46CD-8CB4-1F2FA1DFFB65}] 0
+#time=0
+@="wg_h264_encoder"
+
+[Software\\Classes\\CLSID\\{6C34DE69-4670-46CD-8CB4-1F2FA1DFFB65}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{6CA50344-051A-4DED-9779-A43305165E35}] 0
 #time=0
@@ -5081,6 +5709,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{8496E040-AF4C-11D0-8212-00C04FC32C45}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\amstream.dll"
+"ThreadingModel"="Both"
+
+[Software\\Classes\\CLSID\\{84CD8E3E-B221-434A-8882-9D6C8DF490E1}] 0
+#time=0
+@="wg_mp3_decoder"
+
+[Software\\Classes\\CLSID\\{84CD8E3E-B221-434A-8882-9D6C8DF490E1}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{8596E5F0-0DA5-11D0-BD21-00A0C911CE86}] 0
@@ -6373,6 +7010,15 @@ WINE REGISTRY Version 2
 #time=0
 @="SAPI.SpMMAudioOut"
 
+[Software\\Classes\\CLSID\\{A8EDBF98-2442-42C5-85A1-AB05A580DF53}] 0
+#time=0
+@="wg_mpeg1_splitter"
+
+[Software\\Classes\\CLSID\\{A8EDBF98-2442-42C5-85A1-AB05A580DF53}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Classes\\CLSID\\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}] 0
 #time=0
 @="SpObjectTokenCategory Class"
@@ -7176,6 +7822,15 @@ WINE REGISTRY Version 2
 @="C:\\windows\\system32\\windowscodecs.dll"
 "ThreadingModel"="Both"
 
+[Software\\Classes\\CLSID\\{C9F285F8-4380-4121-971F-49A95316C27B}] 0
+#time=0
+@="wg_mpeg_audio_decoder"
+
+[Software\\Classes\\CLSID\\{C9F285F8-4380-4121-971F-49A95316C27B}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Classes\\CLSID\\{CAC1105F-619B-4D04-831A-44E1CBF12D57}] 0
 #time=0
 @="AudioVolumeMeter"
@@ -7922,6 +8577,15 @@ WINE REGISTRY Version 2
 [Software\\Classes\\CLSID\\{E6CD0116-EEBA-4161-AA85-27DD9FB3A895}\\ChannelMasks] 0
 #time=0
 "0"=hex:ff
+
+[Software\\Classes\\CLSID\\{E7889A8A-2083-4844-8370-5EE349B14503}] 0
+#time=0
+@="wg_aac_decoder"
+
+[Software\\Classes\\CLSID\\{E7889A8A-2083-4844-8370-5EE349B14503}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Classes\\CLSID\\{EA678830-235D-11D2-A8B6-0000F8084F96}] 0
 #time=0
@@ -8838,6 +9502,15 @@ WINE REGISTRY Version 2
 #time=0
 @="TextInputPanel.TextInputPanel"
 
+[Software\\Classes\\CLSID\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}] 0
+#time=0
+@="GStreamer parser using decodebin"
+
+[Software\\Classes\\CLSID\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Classes\\CLSID\\{FA10746C-9B63-4B6C-BC49-FC300EA5F256}] 0
 #time=0
 @="Enhanced Video Renderer"
@@ -9117,6 +9790,10 @@ WINE REGISTRY Version 2
 #time=0
 @="{4315D437-5B8C-11D0-BD3B-00A0C911CE86}"
 
+[Software\\Classes\\Directory\\Background\\shellex\\ContextMenuHandlers\\New] 0
+#time=0
+@="{d969a300-e7ff-11d0-a93b-00a0c90f2719}"
+
 [Software\\Classes\\DirectPlay8Lobby.LobbyClient] 0
 #time=0
 @="DirectPlay8LobbyClient Object"
@@ -9209,6 +9886,12 @@ WINE REGISTRY Version 2
 "InputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7e,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7d,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7b,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7a,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7c,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 "OutputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7e,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7d,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7b,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7a,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7c,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 
+[Software\\Classes\\DirectShow\\MediaObjects\\2EEB4ADF-4578-4D10-BCA7-BB955F56320A] 0
+#time=0
+@="WMAudio Decoder DMO"
+"InputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,60,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,61,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,62,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,63,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+"OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,03,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+
 [Software\\Classes\\DirectShow\\MediaObjects\\745057C7-F353-4F2D-A7EE-58434477730E] 0
 #time=0
 @="AEC"
@@ -9240,6 +9923,9 @@ WINE REGISTRY Version 2
 "OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
 
 [Software\\Classes\\DirectShow\\MediaObjects\\Categories\\4A69B442-28BE-4991-969C-B500ADF5D8A8\\82D353DF-90BD-4382-8BC2-3F6192B76E34] 0
+#time=0
+
+[Software\\Classes\\DirectShow\\MediaObjects\\Categories\\57F2DB8B-E6BB-4513-9D43-DCD2A6593125\\2EEB4ADF-4578-4D10-BCA7-BB955F56320A] 0
 #time=0
 
 [Software\\Classes\\DirectShow\\MediaObjects\\Categories\\57F2DB8B-E6BB-4513-9D43-DCD2A6593125\\BBEEA841-0A63-4F52-A7AB-A9B3A84ED38A] 0
@@ -9324,6 +10010,15 @@ WINE REGISTRY Version 2
 #time=0
 @="{00000303-0000-0000-C000-000000000046}"
 
+[Software\\Classes\\folder\\shellex\\ContextMenuHandlers] 0
+#time=0
+
+[Software\\Classes\\folder\\shellnew] 0
+#time=0
+"Directory"=""
+"ItemName"="@C:\\windows\\system32\\shell32.dll,-142"
+"MenuText"="@C:\\windows\\system32\\shell32.dll,-180"
+
 [Software\\Classes\\ftp] 0
 #time=0
 "URL Protocol"=""
@@ -9378,7 +10073,7 @@ WINE REGISTRY Version 2
 
 [Software\\Classes\\giffile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Classes\\giffile\\shell\\open\\ddeexec] 0
 #time=0
@@ -26703,7 +27398,7 @@ WINE REGISTRY Version 2
 
 [Software\\Classes\\jpegfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Classes\\jpegfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -26800,6 +27495,9 @@ WINE REGISTRY Version 2
 [Software\\Classes\\LiveScript Author\\OLEScript] 0
 #time=0
 
+[Software\\Classes\\lnkfile\\shellex\\ContextMenuHandlers\\{00021401-0000-0000-C000-000000000046}] 0
+#time=0
+
 [Software\\Classes\\mailto] 0
 #time=0
 "URL Protocol"=""
@@ -26874,6 +27572,11 @@ WINE REGISTRY Version 2
 "0"="0,4,,464f524d,8,4,,41494646"
 "Source Filter"="{e436ebb5-524f-11ce-9f53-0020af0ba770}"
 
+[Software\\Classes\\Media Type\\{e436eb83-524f-11ce-9f53-0020af0ba770}\\{ffffffff-128f-4dd1-ad22-becfa66ce7aa}] 0
+#time=0
+"0"="0,1,00,0"
+"Source Filter"="{e436ebb5-524f-11ce-9f53-0020af0ba770}"
+
 [Software\\Classes\\MediaFoundation\\Transforms\\01f36ce2-0907-4d8b-979d-f151be91c883] 0
 #time=0
 @="Frame Rate Converter"
@@ -26887,6 +27590,13 @@ WINE REGISTRY Version 2
 "InputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,16,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,14,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,17,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,29,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,18,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 "MFTFlags"=dword:00000001
 "OutputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,16,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,14,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,17,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,29,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,18,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
+
+[Software\\Classes\\MediaFoundation\\Transforms\\2eeb4adf-4578-4d10-bca7-bb955f56320a] 0
+#time=0
+@="WMAudio Decoder MFT"
+"InputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,60,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,61,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,62,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,63,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+"MFTFlags"=dword:00000001
+"OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,03,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
 
 [Software\\Classes\\MediaFoundation\\Transforms\\32d186a7-218f-4c75-8876-dd77273a8999] 0
 #time=0
@@ -26969,6 +27679,9 @@ WINE REGISTRY Version 2
 #time=0
 
 [Software\\Classes\\MediaFoundation\\Transforms\\Categories\\302ea3fc-aa5f-47f9-9f7a-c2188bb16302\\88753b26-5b24-49bd-b2e7-0c445c78c982] 0
+#time=0
+
+[Software\\Classes\\MediaFoundation\\Transforms\\Categories\\9ea73fb4-ef7a-4559-8d5d-719d8f0426c7\\2eeb4adf-4578-4d10-bca7-bb955f56320a] 0
 #time=0
 
 [Software\\Classes\\MediaFoundation\\Transforms\\Categories\\9ea73fb4-ef7a-4559-8d5d-719d8f0426c7\\32d186a7-218f-4c75-8876-dd77273a8999] 0
@@ -29139,7 +29852,7 @@ WINE REGISTRY Version 2
 
 [Software\\Classes\\pjpegfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Classes\\pjpegfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -29163,7 +29876,7 @@ WINE REGISTRY Version 2
 
 [Software\\Classes\\pngfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Classes\\pngfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -30426,7 +31139,7 @@ WINE REGISTRY Version 2
 
 [Software\\Classes\\xbmfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Classes\\xbmfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -30455,6 +31168,18 @@ WINE REGISTRY Version 2
 [Software\\Classes\\xmlfile\\CLSID] 0
 #time=0
 @="{48123BC4-99D9-11D1-A6B3-00C04FD91555}"
+
+[Software\\Microsoft\\.NETFramework] 0
+#time=0
+"InstallRoot"="C:\\windows\\Microsoft.NET\\Framework64\\"
+
+[Software\\Microsoft\\.NETFramework\\policy\\v2.0] 0
+#time=0
+"50727"="50727-50727"
+
+[Software\\Microsoft\\.NETFramework\\policy\\v4.0] 0
+#time=0
+"30319"="30319-30319"
 
 [Software\\Microsoft\\Cryptography\\Defaults\\Provider\\Microsoft Base Cryptographic Provider v1.0] 0
 #time=0
@@ -30672,6 +31397,44 @@ WINE REGISTRY Version 2
 
 [Software\\Microsoft\\Multimedia\\WMPlayer\\Extensions] 0
 #time=0
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v2.0.50727] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000002
+"Version"="2.2.50727.5420"
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v3.0] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000002
+"Version"="3.0.30729.4926"
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v3.0\\Setup] 0
+#time=0
+"InstallSuccess"=dword:00000001
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v3.5] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000001
+"Version"="3.5.30729.4926"
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Client] 0
+#time=0
+"Install"=dword:00000001
+"Release"=dword:00082348
+"Servicing"=dword:00000000
+"TargetVersion"="4.0.0"
+"Version"="4.7.03190"
+
+[Software\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full] 0
+#time=0
+"Install"=dword:00000001
+"Release"=dword:00082348
+"Servicing"=dword:00000000
+"TargetVersion"="4.0.0"
+"Version"="4.7.03190"
 
 [Software\\Microsoft\\Speech\\AudioInput] 0
 #time=0
@@ -32837,10 +33600,27 @@ WINE REGISTRY Version 2
 "msacm.msg711"="msg711.acm"
 "msacm.msgsm610"="msgsm32.acm"
 "vidc.cvid"="iccvid.dll"
+"vidc.DIV3"="ir50_32.dll"
+"vidc.DIVX"="ir50_32.dll"
+"vidc.DX50"="ir50_32.dll"
+"vidc.FMP4"="ir50_32.dll"
+"vidc.H264"="ir50_32.dll"
 "vidc.i420"="iyuv_32.dll"
+"vidc.IV31"="ir50_32.dll"
+"vidc.IV32"="ir50_32.dll"
+"vidc.IV41"="ir50_32.dll"
+"vidc.IV50"="ir50_32.dll"
 "vidc.iyuv"="iyuv_32.dll"
+"vidc.MJPG"="ir50_32.dll"
+"vidc.MP42"="ir50_32.dll"
+"vidc.MP43"="ir50_32.dll"
+"vidc.MP4V"="ir50_32.dll"
 "vidc.mrle"="msrle32.dll"
 "vidc.msvc"="msvidc32.dll"
+"vidc.TSCC"="ir50_32.dll"
+"vidc.X264"="ir50_32.dll"
+"vidc.XVID"="ir50_32.dll"
+"vidc.ZMBV"="ir50_32.dll"
 "wavemapper"="msacm32.drv"
 
 [Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes] 0
@@ -32876,31 +33656,46 @@ WINE REGISTRY Version 2
 
 [Software\\Microsoft\\Windows NT\\CurrentVersion\\MCI Extensions] 0
 #time=0
+"3gp"="MPEGVideo"
 "aifc"="MPEGVideo"
 "asf"="MPEGVideo"
 "asx"="MPEGVideo"
 "au"="MPEGVideo"
 "avi"="AVIVideo"
 "cda"="CDAudio"
+"flac"="MPEGVideo"
+"flv"="MPEGVideo"
 "lsf"="MPEGVideo"
 "lsx"="MPEGVideo"
 "m1v"="MPEGVideo"
+"m2ts"="MPEGVideo"
 "m3u"="MPEGVideo"
+"m4a"="MPEGVideo"
+"m4v"="MPEGVideo"
 "mid"="Sequencer"
 "midi"="Sequencer"
+"mkv"="MPEGVideo"
+"mov"="MPEGVideo"
 "mp2"="MPEGVideo"
 "mp2v"="MPEGVideo"
 "mp3"="MPEGVideo"
+"mp4"="MPEGVideo"
 "mpa"="MPEGVideo"
 "mpe"="MPEGVideo"
 "mpeg"="MPEGVideo"
 "mpg"="MPEGVideo"
 "mpv"="MPEGVideo"
 "mpv2"="MPEGVideo"
+"ogg"="MPEGVideo"
+"ogv"="MPEGVideo"
+"opus"="MPEGVideo"
 "rmi"="Sequencer"
 "snd"="MPEGVideo"
+"ts"="MPEGVideo"
+"vob"="MPEGVideo"
 "wav"="WaveAudio"
 "wax"="MPEGVideo"
+"webm"="MPEGVideo"
 "wm"="MPEGVideo"
 "wma"="MPEGVideo"
 "wmp"="MPEGVideo"
@@ -36606,6 +37401,10 @@ WINE REGISTRY Version 2
 #time=0
 "DllPath"="C:\\windows\\system32\\windows.ui.dll"
 
+[Software\\Microsoft\\XNA\\Framework\\v4.0] 0
+#time=0
+"Installed"=dword:00000001
+
 [Software\\Wine\\Time Zones\\TZ Mapping] 0
 #time=0
 "Africa/Abidjan"="Greenwich Standard Time"
@@ -37053,6 +37852,9 @@ WINE REGISTRY Version 2
 "Pacific/Truk"="West Pacific Standard Time"
 "Pacific/Wake"="UTC+12"
 "Pacific/Wallis"="UTC+12"
+
+[Software\\Wow6432Node\\Classes\\*\\shellex\\ContextMenuHandlers] 0
+#time=0
 
 [Software\\Wow6432Node\\Classes\\.ai] 0
 #time=0
@@ -38117,6 +38919,12 @@ WINE REGISTRY Version 2
 "FilterData"=hex:02,00,00,00,00,00,40,00,01,00,00,00,00,00,00,00,30,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,38,00,00,00,48,00,00,00,83,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
 "FriendlyName"="File Source (Async.)"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}] 0
+#time=0
+"CLSID"="{F9D8D64E-A144-47DC-8EE0-F53498372C29}"
+"FilterData"=hex:02,00,00,00,ff,ff,5f,00,03,00,00,00,00,00,00,00,30,70,69,33,00,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,88,00,00,00,98,00,00,00,31,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,a8,00,00,00,98,00,00,00,32,70,69,33,08,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,00,00,00,b8,00,00,00,98,00,00,00,83,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71
+"FriendlyName"="GStreamer splitter filter"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{083863F1-70DE-11D0-BD40-00A0C911CE86}\\Instance\\{FEB50740-7BEF-11CE-9BD9-0000E202599C}] 0
 #time=0
 "CLSID"="{FEB50740-7BEF-11CE-9BD9-0000E202599C}"
@@ -38546,6 +39354,24 @@ WINE REGISTRY Version 2
 #time=0
 @="CLRMetaData.CorMetaDataDispenserRuntime"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}] 0
+#time=0
+@="wg_h264_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1F1E273D-12C0-4B3A-8E9B-1933C2498AEA}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1F302877-AAAB-40A3-B9E0-9F48DAF35BC8}] 0
+#time=0
+@="wg_mp3_sink_factory"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{1F302877-AAAB-40A3-B9E0-9F48DAF35BC8}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{2087C2F4-2CEF-4953-A8AB-66779B670495}] 0
 #time=0
 @="WinHttpRequest Component version 5.1"
@@ -38730,6 +39556,15 @@ WINE REGISTRY Version 2
 @="C:\\windows\\system32\\mfmp4srcsnk.dll"
 "ThreadingModel"="Both"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{272BFBFB-50D0-4078-B600-1E959C301337}] 0
+#time=0
+@="wg_avi_splitter"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{272BFBFB-50D0-4078-B600-1E959C301337}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{275C23E2-3747-11D0-9FEA-00AA003F8646}] 0
 #time=0
 @="Multi Language Support"
@@ -38911,6 +39746,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{2E71FD0F-AAB1-42C0-9146-6D2C4EDCF07D}\\VersionIndependentProgId] 0
 #time=0
 @="SearchAssistantOC.SearchAssistantOC"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}] 0
+#time=0
+@="CWMADecMediaObject"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{2EEB4ADF-4578-4D10-BCA7-BB955F56320A}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\wmadmod.dll"
+"ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{2F2F1F96-2BC1-4B1C-BE28-EA3774F4676A}] 0
 #time=0
@@ -39285,6 +40129,15 @@ WINE REGISTRY Version 2
 #time=0
 @="Msxml2.SAXXMLReader"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{317DF618-5E5A-468A-9F15-D827A9A08162}] 0
+#time=0
+@="Generic Decodebin Byte Stream Handler"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{317DF618-5E5A-468A-9F15-D827A9A08162}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{32D186A7-218F-4C75-8876-DD77273A8999}] 0
 #time=0
 @="CMSAACDecMFT"
@@ -39631,6 +40484,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{3F4DACA4-160D-11D2-A8E9-00104B365C9F}\\Version] 0
 #time=0
 @="5.5"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3F839EC7-5EA6-49E1-80C2-1EA300F8B0E0}] 0
+#time=0
+@="wg_wave_parser"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{3F839EC7-5EA6-49E1-80C2-1EA300F8B0E0}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{4062C116-0270-11D3-8BCB-00600893B1B6}] 0
 #time=0
@@ -40317,6 +41179,15 @@ WINE REGISTRY Version 2
 @="C:\\windows\\system32\\netcfgx.dll"
 "ThreadingModel"="Both"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{5B4D4E54-0620-4CF9-94AE-7823965C28B6}] 0
+#time=0
+@="wg_wma_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{5B4D4E54-0620-4CF9-94AE-7823965C28B6}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{5D02926A-212E-11D0-9DF9-00A0C922E6EC}] 0
 #time=0
 @="Microsoft InfoTech IStorage System"
@@ -40336,6 +41207,24 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{5D02926A-212E-11D0-9DF9-00A0C922E6EC}\\VersionIndependentProgId] 0
 #time=0
 @="MSITFS"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{5D5407D9-C6CA-4770-A7CC-27C0CB8A7627}] 0
+#time=0
+@="wg_mpeg4_sink_factory"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{5D5407D9-C6CA-4770-A7CC-27C0CB8A7627}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{5ED2E5F6-BF3E-4180-83A4-4847CC5B4EA3}] 0
+#time=0
+@="wg_mpeg_video_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{5ED2E5F6-BF3E-4180-83A4-4847CC5B4EA3}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{607FD4E8-0A03-11D1-AB1D-00C04FC9B304}] 0
 #time=0
@@ -40379,6 +41268,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{62CE7E72-4C71-4D20-B15D-452831A87D9D}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\msmpeg2vdec.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{62EE5DDB-4F52-48E2-8928-787B0253A0BC}] 0
+#time=0
+@="wg_wmv_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{62EE5DDB-4F52-48E2-8928-787B0253A0BC}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{636B9F10-0C7D-11D1-95B2-0020AFDC7421}] 0
@@ -40586,6 +41484,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{6BF52A52-394A-11D3-B153-00C04F79FAA6}\\VersionIndependentProgId] 0
 #time=0
 @="WMPlayer.OCX"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6C34DE69-4670-46CD-8CB4-1F2FA1DFFB65}] 0
+#time=0
+@="wg_h264_encoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{6C34DE69-4670-46CD-8CB4-1F2FA1DFFB65}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{6CA50344-051A-4DED-9779-A43305165E35}] 0
 #time=0
@@ -41021,6 +41928,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{8496E040-AF4C-11D0-8212-00C04FC32C45}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\amstream.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{84CD8E3E-B221-434A-8882-9D6C8DF490E1}] 0
+#time=0
+@="wg_mp3_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{84CD8E3E-B221-434A-8882-9D6C8DF490E1}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{8596E5F0-0DA5-11D0-BD21-00A0C911CE86}] 0
@@ -42130,6 +43046,15 @@ WINE REGISTRY Version 2
 #time=0
 @="SAPI.SpMMAudioOut"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{A8EDBF98-2442-42C5-85A1-AB05A580DF53}] 0
+#time=0
+@="wg_mpeg1_splitter"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{A8EDBF98-2442-42C5-85A1-AB05A580DF53}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{A910187F-0C7A-45AC-92CC-59EDAFB77B53}] 0
 #time=0
 @="SpObjectTokenCategory Class"
@@ -42771,6 +43696,15 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\CLSID\\{C7338B95-52B8-4542-AA79-42EB016C8C1C}\\InprocServer32] 0
 #time=0
 @="C:\\windows\\system32\\xaudio2_4.dll"
+"ThreadingModel"="Both"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C9F285F8-4380-4121-971F-49A95316C27B}] 0
+#time=0
+@="wg_mpeg_audio_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{C9F285F8-4380-4121-971F-49A95316C27B}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
 "ThreadingModel"="Both"
 
 [Software\\Wow6432Node\\Classes\\CLSID\\{CAC1105F-619B-4D04-831A-44E1CBF12D57}] 0
@@ -43727,6 +44661,15 @@ WINE REGISTRY Version 2
 #time=0
 @="CLRMetaData.CorMetaDataDispenser"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{E7889A8A-2083-4844-8370-5EE349B14503}] 0
+#time=0
+@="wg_aac_decoder"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{E7889A8A-2083-4844-8370-5EE349B14503}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{EA678830-235D-11D2-A8B6-0000F8084F96}] 0
 #time=0
 @="CLSID_IPropPatchRequest"
@@ -44661,6 +45604,15 @@ WINE REGISTRY Version 2
 #time=0
 @="TextInputPanel.TextInputPanel"
 
+[Software\\Wow6432Node\\Classes\\CLSID\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}] 0
+#time=0
+@="GStreamer parser using decodebin"
+
+[Software\\Wow6432Node\\Classes\\CLSID\\{F9D8D64E-A144-47DC-8EE0-F53498372C29}\\InprocServer32] 0
+#time=0
+@="C:\\windows\\system32\\winegstreamer.dll"
+"ThreadingModel"="Both"
+
 [Software\\Wow6432Node\\Classes\\CLSID\\{FA10746C-9B63-4B6C-BC49-FC300EA5F256}] 0
 #time=0
 @="Enhanced Video Renderer"
@@ -44920,6 +45872,10 @@ WINE REGISTRY Version 2
 #time=0
 @="{4315D437-5B8C-11D0-BD3B-00A0C911CE86}"
 
+[Software\\Wow6432Node\\Classes\\Directory\\Background\\shellex\\ContextMenuHandlers\\New] 0
+#time=0
+@="{d969a300-e7ff-11d0-a93b-00a0c90f2719}"
+
 [Software\\Wow6432Node\\Classes\\DirectPlay8Lobby.LobbyClient] 0
 #time=0
 @="DirectPlay8LobbyClient Object"
@@ -45012,6 +45968,12 @@ WINE REGISTRY Version 2
 "InputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7e,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7d,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7b,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7a,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7c,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 "OutputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7e,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7d,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7b,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7a,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,7c,eb,36,e4,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 
+[Software\\Wow6432Node\\Classes\\DirectShow\\MediaObjects\\2EEB4ADF-4578-4D10-BCA7-BB955F56320A] 0
+#time=0
+@="WMAudio Decoder DMO"
+"InputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,60,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,61,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,62,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,63,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+"OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,03,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+
 [Software\\Wow6432Node\\Classes\\DirectShow\\MediaObjects\\745057C7-F353-4F2D-A7EE-58434477730E] 0
 #time=0
 @="AEC"
@@ -45043,6 +46005,9 @@ WINE REGISTRY Version 2
 "OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
 
 [Software\\Wow6432Node\\Classes\\DirectShow\\MediaObjects\\Categories\\4A69B442-28BE-4991-969C-B500ADF5D8A8\\82D353DF-90BD-4382-8BC2-3F6192B76E34] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\DirectShow\\MediaObjects\\Categories\\57F2DB8B-E6BB-4513-9D43-DCD2A6593125\\2EEB4ADF-4578-4D10-BCA7-BB955F56320A] 0
 #time=0
 
 [Software\\Wow6432Node\\Classes\\DirectShow\\MediaObjects\\Categories\\57F2DB8B-E6BB-4513-9D43-DCD2A6593125\\BBEEA841-0A63-4F52-A7AB-A9B3A84ED38A] 0
@@ -45127,6 +46092,15 @@ WINE REGISTRY Version 2
 #time=0
 @="{00000303-0000-0000-C000-000000000046}"
 
+[Software\\Wow6432Node\\Classes\\folder\\shellex\\ContextMenuHandlers] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\folder\\shellnew] 0
+#time=0
+"Directory"=""
+"ItemName"="@C:\\windows\\system32\\shell32.dll,-142"
+"MenuText"="@C:\\windows\\system32\\shell32.dll,-180"
+
 [Software\\Wow6432Node\\Classes\\ftp] 0
 #time=0
 "URL Protocol"=""
@@ -45181,7 +46155,7 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Classes\\giffile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files (x86)\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Wow6432Node\\Classes\\giffile\\shell\\open\\ddeexec] 0
 #time=0
@@ -62277,7 +63251,7 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Classes\\jpegfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files (x86)\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Wow6432Node\\Classes\\jpegfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -62374,6 +63348,9 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\LiveScript Author\\OLEScript] 0
 #time=0
 
+[Software\\Wow6432Node\\Classes\\lnkfile\\shellex\\ContextMenuHandlers\\{00021401-0000-0000-C000-000000000046}] 0
+#time=0
+
 [Software\\Wow6432Node\\Classes\\mailto] 0
 #time=0
 "URL Protocol"=""
@@ -62448,6 +63425,11 @@ WINE REGISTRY Version 2
 "0"="0,4,,464f524d,8,4,,41494646"
 "Source Filter"="{e436ebb5-524f-11ce-9f53-0020af0ba770}"
 
+[Software\\Wow6432Node\\Classes\\Media Type\\{e436eb83-524f-11ce-9f53-0020af0ba770}\\{ffffffff-128f-4dd1-ad22-becfa66ce7aa}] 0
+#time=0
+"0"="0,1,00,0"
+"Source Filter"="{e436ebb5-524f-11ce-9f53-0020af0ba770}"
+
 [Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\01f36ce2-0907-4d8b-979d-f151be91c883] 0
 #time=0
 @="Frame Rate Converter"
@@ -62461,6 +63443,13 @@ WINE REGISTRY Version 2
 "InputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,16,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,14,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,17,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,29,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,18,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
 "MFTFlags"=dword:00000001
 "OutputTypes"=hex:76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,55,59,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,55,59,56,59,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,49,34,32,30,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,16,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,14,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,17,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,29,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,18,00,00,00,4f,52,ce,11,9f,53,00,20,af,0b,a7,70,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,41,59,55,56,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,56,32,31,36,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,31,32,00,00,10,00,80,00,00,aa,00,38,9b,71,76,69,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,59,56,55,39,00,00,10,00,80,00,00,aa,00,38,9b,71
+
+[Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\2eeb4adf-4578-4d10-bca7-bb955f56320a] 0
+#time=0
+@="WMAudio Decoder MFT"
+"InputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,60,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,61,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,62,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,63,01,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
+"MFTFlags"=dword:00000001
+"OutputTypes"=hex:61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,01,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71,61,75,64,73,00,00,10,00,80,00,00,aa,00,38,9b,71,03,00,00,00,00,00,10,00,80,00,00,aa,00,38,9b,71
 
 [Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\32d186a7-218f-4c75-8876-dd77273a8999] 0
 #time=0
@@ -62543,6 +63532,9 @@ WINE REGISTRY Version 2
 #time=0
 
 [Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\Categories\\302ea3fc-aa5f-47f9-9f7a-c2188bb16302\\88753b26-5b24-49bd-b2e7-0c445c78c982] 0
+#time=0
+
+[Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\Categories\\9ea73fb4-ef7a-4559-8d5d-719d8f0426c7\\2eeb4adf-4578-4d10-bca7-bb955f56320a] 0
 #time=0
 
 [Software\\Wow6432Node\\Classes\\MediaFoundation\\Transforms\\Categories\\9ea73fb4-ef7a-4559-8d5d-719d8f0426c7\\32d186a7-218f-4c75-8876-dd77273a8999] 0
@@ -65533,7 +66525,7 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Classes\\pjpegfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files (x86)\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Wow6432Node\\Classes\\pjpegfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -65557,7 +66549,7 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Classes\\pngfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files (x86)\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Wow6432Node\\Classes\\pngfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -66856,7 +67848,7 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Classes\\xbmfile\\shell\\open\\command] 0
 #time=0
-@="\"C:\\Program Files (x86)\\Internet Explorer\\iexplore.exe\" -nohome"
+@="\"C:\\windows\\system32\\winebrowser.exe\" \"%1\""
 
 [Software\\Wow6432Node\\Classes\\xbmfile\\shell\\open\\ddeexec] 0
 #time=0
@@ -66885,6 +67877,18 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Classes\\xmlfile\\CLSID] 0
 #time=0
 @="{48123BC4-99D9-11D1-A6B3-00C04FD91555}"
+
+[Software\\Wow6432Node\\Microsoft\\.NETFramework] 0
+#time=0
+"InstallRoot"="C:\\windows\\Microsoft.NET\\Framework\\"
+
+[Software\\Wow6432Node\\Microsoft\\.NETFramework\\policy\\v2.0] 0
+#time=0
+"50727"="50727-50727"
+
+[Software\\Wow6432Node\\Microsoft\\.NETFramework\\policy\\v4.0] 0
+#time=0
+"30319"="30319-30319"
 
 [Software\\Wow6432Node\\Microsoft\\Cryptography\\Defaults\\Provider\\Microsoft Base Cryptographic Provider v1.0] 0
 #time=0
@@ -67102,6 +68106,44 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Microsoft\\Multimedia\\WMPlayer\\Extensions] 0
 #time=0
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v2.0.50727] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000002
+"Version"="2.2.50727.4927"
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v3.0] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000002
+"Version"="3.0.30729.4926"
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v3.0\\Setup] 0
+#time=0
+"InstallSuccess"=dword:00000001
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v3.5] 0
+#time=0
+"Install"=dword:00000001
+"SP"=dword:00000001
+"Version"="3.5.30729.4926"
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v4\\Client] 0
+#time=0
+"Install"=dword:00000001
+"Release"=dword:00082348
+"Servicing"=dword:00000000
+"TargetVersion"="4.0.0"
+"Version"="4.7.03190"
+
+[Software\\Wow6432Node\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full] 0
+#time=0
+"Install"=dword:00000001
+"Release"=dword:00082348
+"Servicing"=dword:00000000
+"TargetVersion"="4.0.0"
+"Version"="4.7.03190"
 
 [Software\\Wow6432Node\\Microsoft\\Speech\\AudioInput] 0
 #time=0
@@ -69264,10 +70306,27 @@ WINE REGISTRY Version 2
 "msacm.msg711"="msg711.acm"
 "msacm.msgsm610"="msgsm32.acm"
 "vidc.cvid"="iccvid.dll"
+"vidc.DIV3"="ir50_32.dll"
+"vidc.DIVX"="ir50_32.dll"
+"vidc.DX50"="ir50_32.dll"
+"vidc.FMP4"="ir50_32.dll"
+"vidc.H264"="ir50_32.dll"
 "vidc.i420"="iyuv_32.dll"
+"vidc.IV31"="ir50_32.dll"
+"vidc.IV32"="ir50_32.dll"
+"vidc.IV41"="ir50_32.dll"
+"vidc.IV50"="ir50_32.dll"
 "vidc.iyuv"="iyuv_32.dll"
+"vidc.MJPG"="ir50_32.dll"
+"vidc.MP42"="ir50_32.dll"
+"vidc.MP43"="ir50_32.dll"
+"vidc.MP4V"="ir50_32.dll"
 "vidc.mrle"="msrle32.dll"
 "vidc.msvc"="msvidc32.dll"
+"vidc.TSCC"="ir50_32.dll"
+"vidc.X264"="ir50_32.dll"
+"vidc.XVID"="ir50_32.dll"
+"vidc.ZMBV"="ir50_32.dll"
 "wavemapper"="msacm32.drv"
 
 [Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\MCI] 0
@@ -69281,31 +70340,46 @@ WINE REGISTRY Version 2
 
 [Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\MCI Extensions] 0
 #time=0
+"3gp"="MPEGVideo"
 "aifc"="MPEGVideo"
 "asf"="MPEGVideo"
 "asx"="MPEGVideo"
 "au"="MPEGVideo"
 "avi"="AVIVideo"
 "cda"="CDAudio"
+"flac"="MPEGVideo"
+"flv"="MPEGVideo"
 "lsf"="MPEGVideo"
 "lsx"="MPEGVideo"
 "m1v"="MPEGVideo"
+"m2ts"="MPEGVideo"
 "m3u"="MPEGVideo"
+"m4a"="MPEGVideo"
+"m4v"="MPEGVideo"
 "mid"="Sequencer"
 "midi"="Sequencer"
+"mkv"="MPEGVideo"
+"mov"="MPEGVideo"
 "mp2"="MPEGVideo"
 "mp2v"="MPEGVideo"
 "mp3"="MPEGVideo"
+"mp4"="MPEGVideo"
 "mpa"="MPEGVideo"
 "mpe"="MPEGVideo"
 "mpeg"="MPEGVideo"
 "mpg"="MPEGVideo"
 "mpv"="MPEGVideo"
 "mpv2"="MPEGVideo"
+"ogg"="MPEGVideo"
+"ogv"="MPEGVideo"
+"opus"="MPEGVideo"
 "rmi"="Sequencer"
 "snd"="MPEGVideo"
+"ts"="MPEGVideo"
+"vob"="MPEGVideo"
 "wav"="WaveAudio"
 "wax"="MPEGVideo"
+"webm"="MPEGVideo"
 "wm"="MPEGVideo"
 "wma"="MPEGVideo"
 "wmp"="MPEGVideo"
@@ -69608,6 +70682,10 @@ WINE REGISTRY Version 2
 [Software\\Wow6432Node\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.UI.ViewManagement.UIViewSettings] 0
 #time=0
 "DllPath"="C:\\windows\\system32\\windows.ui.dll"
+
+[Software\\Wow6432Node\\Microsoft\\XNA\\Framework\\v4.0] 0
+#time=0
+"Installed"=dword:00000001
 
 [Software\\Wow6432Node\\Wine\\Time Zones\\TZ Mapping] 0
 #time=0

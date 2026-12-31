@@ -11,6 +11,7 @@
 #include <vkd3d_d3d9.h>
 
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -439,13 +440,15 @@ static const igx_host_presentation_v1 *fe9_present_svc( void )
     {
         igx_host_presentation_get_v1_fn get = (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
         const igx_host_presentation_v1 *t = get ? get() : NULL;
-        if (t && t->version >= 1 && t->struct_size >= sizeof(*t)) svc = t;
+        if (t && t->version >= 1 && t->struct_size >= IGX_PRESENTATION_BASE_SIZE) svc = t;
         resolved = 1;
     }
     return svc;
 }
 
-#define FE9_SURFACE_MAX 16
+static void fe9_state_present_target( IDirect3D9 *d3d9, void *layer, unsigned int client_w, unsigned int client_h );
+
+#define FE9_SURFACE_MAX 32
 static struct { void *device; uint64_t token; void *layer; } fe9_surfaces[FE9_SURFACE_MAX];
 static pthread_mutex_t fe9_surfaces_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -476,6 +479,80 @@ static int fe9_surface_add( void *device, uint64_t token, void *layer )
             fe9_surfaces[i].device = device, fe9_surfaces[i].token = token, fe9_surfaces[i].layer = layer, ok = 1;
     pthread_mutex_unlock( &fe9_surfaces_mtx );
     return ok;
+}
+
+static void fe9_set_frame( uint64_t token, const uint64_t *a )
+{
+    const igx_host_presentation_v1 *svc = fe9_present_svc();
+
+    if (!(a[0] & FE9_HAS_FRAME) || !token || !svc || !IGX_PRESENTATION_HAS( svc, set_frame )) return;
+    svc->set_frame( token, (int32_t)(uint32_t)a[1], (int32_t)(uint32_t)(a[1] >> 32), (uint32_t)a[2], (uint32_t)(a[2] >> 32),
+                    (uint32_t)a[3], (uint32_t)(a[3] >> 32) );
+}
+
+static HRESULT fe9_create_chain( IDirect3DDevice9 *dev, const struct fe9_swapchain_desc *in, struct fe9_present_desc *out,
+                                 IDirect3DSwapChain9 **chain )
+{
+    const igx_host_presentation_v1 *svc = fe9_present_svc();
+    const int have_client = in->pp.client_width && in->pp.client_height;
+    const unsigned int lw = have_client ? in->pp.client_width : in->pp.back_buffer_width;
+    const unsigned int lh = have_client ? in->pp.client_height : in->pp.back_buffer_height;
+    D3DPRESENT_PARAMETERS pp;
+    IDirect3D9 *parent = NULL;
+    void *layer = NULL;
+    uint64_t token;
+    HRESULT hr;
+
+    *chain = NULL;
+    if (!svc)
+    {
+        fprintf( stderr, "[fe9] CreateAdditionalSwapChain: the host has no presentation service, so there is one picture only\n" );
+        return D3DERR_NOTAVAILABLE;
+    }
+    if (!(token = svc->prepare_surface( igx_self_slot(), in->pid, in->hwnd, in->root_hwnd, 9, lw, lh, &layer )) || !layer)
+    {
+        fprintf( stderr, "[fe9] CreateAdditionalSwapChain: the host refused a surface (%ux%u)\n", lw, lh );
+        return D3DERR_NOTAVAILABLE;
+    }
+    if (SUCCEEDED(IDirect3DDevice9_GetDirect3D( dev, &parent )))
+    {
+        fe9_state_present_target( parent, layer, have_client ? lw : 0, have_client ? lh : 0 );
+        IDirect3D9_Release( parent );
+    }
+    memset( &pp, 0, sizeof(pp) );
+    pp.BackBufferWidth      = in->pp.back_buffer_width;
+    pp.BackBufferHeight     = in->pp.back_buffer_height;
+    pp.BackBufferFormat     = (D3DFORMAT)in->pp.back_buffer_format;
+    pp.BackBufferCount      = in->pp.back_buffer_count;
+    pp.SwapEffect           = (D3DSWAPEFFECT)in->pp.swap_effect;
+    pp.hDeviceWindow        = (HWND)layer;
+    pp.Windowed             = TRUE;
+    pp.PresentationInterval = in->pp.presentation_interval;
+    pp.Flags                = in->pp.flags;
+    pp.MultiSampleType      = (D3DMULTISAMPLE_TYPE)in->pp.multisample_type;
+    pp.MultiSampleQuality   = in->pp.multisample_quality;
+    hr = IDirect3DDevice9_CreateAdditionalSwapChain( dev, &pp, chain );
+    if (SUCCEEDED(hr) && *chain && !fe9_surface_add( *chain, token, layer ))
+    {
+        IDirect3DSwapChain9_Release( *chain );
+        *chain = NULL;
+        hr = D3DERR_NOTAVAILABLE;
+    }
+    if (FAILED(hr) || !*chain)
+    {
+        svc->cancel_surface( token );
+        return FAILED(hr) ? hr : D3DERR_NOTAVAILABLE;
+    }
+    {
+        const uint64_t place[4] = { FE9_HAS_FRAME, in->frame[0], in->frame[1], in->frame[2] };
+        fe9_set_frame( token, place );
+    }
+    svc->commit_surface( token, *chain );
+    out->back_buffer_width  = pp.BackBufferWidth;
+    out->back_buffer_height = pp.BackBufferHeight;
+    out->back_buffer_format = pp.BackBufferFormat;
+    out->back_buffer_count  = pp.BackBufferCount;
+    return D3D_OK;
 }
 
 void igx_fe9_op_release( struct fe9_release_params *p )
@@ -1336,7 +1413,6 @@ static int fe9_format_is_block( D3DFORMAT f )
     {
     case D3DFMT_DXT1: case D3DFMT_DXT2: case D3DFMT_DXT3:
     case D3DFMT_DXT4: case D3DFMT_DXT5:
-    case MAKEFOURCC('A','T','I','1'): case MAKEFOURCC('A','T','I','2'):
         return 1;
     default:
         return 0;
@@ -1374,7 +1450,10 @@ static unsigned fe9_format_bytes( D3DFORMAT f )
     switch ((unsigned)f)
     {
     case D3DFMT_A8: case D3DFMT_L8: case D3DFMT_P8: case D3DFMT_A4L4: case D3DFMT_R3G3B2:
+    case MAKEFOURCC('A','T','I','1'): case MAKEFOURCC('A','T','I','2'):
+    case MAKEFOURCC('N','V','1','2'):
         return 1;
+    case D3DFMT_YUY2: case D3DFMT_UYVY:
     case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
     case D3DFMT_A8R3G3B2: case D3DFMT_A8P8: case D3DFMT_A8L8: case D3DFMT_L16: case D3DFMT_V8U8: case D3DFMT_L6V5U5:
     case D3DFMT_CxV8U8: case D3DFMT_R16F: case D3DFMT_D16: case D3DFMT_D16_LOCKABLE: case D3DFMT_D15S1:
@@ -1387,10 +1466,10 @@ static unsigned fe9_format_bytes( D3DFORMAT f )
     case D3DFMT_D24X4S4: case D3DFMT_D24FS8: case D3DFMT_D32F_LOCKABLE:
         return 4;
     case D3DFMT_A16B16G16R16: case D3DFMT_Q16W16V16U16: case D3DFMT_A16B16G16R16F: case D3DFMT_G32R32F:
-    case D3DFMT_DXT1: case MAKEFOURCC('A','T','I','1'):
+    case D3DFMT_DXT1:
         return 8;
     case D3DFMT_A32B32G32R32F:
-    case D3DFMT_DXT2: case D3DFMT_DXT3: case D3DFMT_DXT4: case D3DFMT_DXT5: case MAKEFOURCC('A','T','I','2'):
+    case D3DFMT_DXT2: case D3DFMT_DXT3: case D3DFMT_DXT4: case D3DFMT_DXT5:
         return 16;
     default:
         return 0;
@@ -1409,9 +1488,16 @@ static void fe9_lock_extent( struct fe9_lock_info *info, D3DFORMAT format, unsig
         rows = (rows + 3) / 4;
         columns = (columns + 3) / 4;
     }
+    if (format == MAKEFOURCC('N','V','1','2') && !rect) rows += (height + 1) / 2;
     info->pitch = pitch;
     info->rows  = rows;
     info->bytes = (uint32_t)pitch * rows;
+    if (format == MAKEFOURCC('A','T','I','1') || format == MAKEFOURCC('A','T','I','2'))
+    {
+        uint32_t packed = (width + 3) / 4 * ((height + 3) / 4) * (format == MAKEFOURCC('A','T','I','1') ? 8 : 16);
+        if (info->bytes < packed) info->bytes = packed;
+        return;
+    }
     if (rect && rect->left && bytes) info->bytes = (uint32_t)pitch * (rows - 1) + columns * bytes;
 }
 
@@ -1559,6 +1645,7 @@ static const char *fe9_op_name( uint32_t op )
     C(FE9_OP_DEV_SET_TRANSFORM) C(FE9_OP_DEV_GET_TRANSFORM) C(FE9_OP_DEV_MULTIPLY_TRANSFORM)
     C(FE9_OP_DEV_SET_VIEWPORT) C(FE9_OP_DEV_GET_VIEWPORT)
     C(FE9_OP_DEV_SET_MATERIAL) C(FE9_OP_DEV_GET_MATERIAL)
+    C(FE9_OP_DEV_SET_PALETTE) C(FE9_OP_DEV_SET_CURRENT_PALETTE)
     C(FE9_OP_DEV_SET_LIGHT) C(FE9_OP_DEV_GET_LIGHT)
     C(FE9_OP_DEV_LIGHT_ENABLE) C(FE9_OP_DEV_GET_LIGHT_ENABLE)
     C(FE9_OP_DEV_SET_SCISSOR_RECT) C(FE9_OP_DEV_GET_SCISSOR_RECT)
@@ -1577,7 +1664,7 @@ static const char *fe9_op_name( uint32_t op )
     C(FE9_OP_DEV_GET_PS_CONST_I) C(FE9_OP_DEV_GET_PS_CONST_B)
     C(FE9_OP_DEV_CREATE_VERTEX_BUFFER) C(FE9_OP_DEV_CREATE_INDEX_BUFFER)
     C(FE9_OP_DEV_CREATE_TEXTURE) C(FE9_OP_DEV_CREATE_CUBE_TEXTURE)
-    C(FE9_OP_DEV_CREATE_RENDER_TARGET)
+    C(FE9_OP_DEV_CREATE_RENDER_TARGET) C(FE9_OP_DEV_OPEN_SHARED)
     C(FE9_OP_DEV_CREATE_DEPTH_STENCIL) C(FE9_OP_DEV_CREATE_OFFSCREEN)
     C(FE9_OP_DEV_CREATE_VERTEX_DECL) C(FE9_OP_DEV_CREATE_VERTEX_SHADER)
     C(FE9_OP_DEV_CREATE_PIXEL_SHADER) C(FE9_OP_DEV_CREATE_QUERY)
@@ -1599,6 +1686,8 @@ static const char *fe9_op_name( uint32_t op )
     C(FE9_OP_TEX_GENERATE_MIPS) C(FE9_OP_TEX_SET_AUTOGEN_FILTER) C(FE9_OP_TEX_GET_AUTOGEN_FILTER)
     C(FE9_OP_VOL_GET_LEVEL_DESC) C(FE9_OP_DEV_CREATE_VOLUME_TEXTURE) C(FE9_OP_DEV_GET_FRONT_BUFFER_DATA)
     C(FE9_OP_CUBE_GET_SURFACE)
+    C(FE9_OP_DEV_CREATE_SWAPCHAIN) C(FE9_OP_SC_PRESENT) C(FE9_OP_SC_GET_BACK_BUFFER) C(FE9_OP_SC_GET_FRONT_BUFFER_DATA)
+    C(FE9_OP_DEV_PROCESS_VERTICES)
     C(FE9_OP_SURF_GET_DESC)
     C(FE9_OP_QUERY_ISSUE) C(FE9_OP_QUERY_GET_DATA) C(FE9_OP_QUERY_GET_DATA_SIZE)
     C(FE9_OP_D3D9_GET_DEVICE_CAPS) C(FE9_OP_D3D9_GET_ADAPTER_IDENTIFIER)
@@ -1698,6 +1787,13 @@ void igx_fe9_op_call( struct fe9_call_params *p )
     case FE9_OP_DEV_GET_VIEWPORT:
         FE9_NEED( 0, sizeof(D3DVIEWPORT9) );
         p->hr = IDirect3DDevice9_GetViewport( dev, FE9_OUT( p ) );
+        break;
+    case FE9_OP_DEV_SET_PALETTE:
+        FE9_NEED( 256 * sizeof(PALETTEENTRY), 0 );
+        p->hr = IDirect3DDevice9_SetPaletteEntries( dev, a[0], FE9_IN( p ) );
+        break;
+    case FE9_OP_DEV_SET_CURRENT_PALETTE:
+        p->hr = IDirect3DDevice9_SetCurrentTexturePalette( dev, a[0] );
         break;
     case FE9_OP_DEV_SET_MATERIAL:
         FE9_NEED( sizeof(D3DMATERIAL9), 0 );
@@ -1986,6 +2082,27 @@ void igx_fe9_op_call( struct fe9_call_params *p )
                                                         (D3DFORMAT)a[5], (D3DPOOL)a[6], &obj, NULL ) );
         break;
     }
+    case FE9_OP_DEV_OPEN_SHARED:
+    {
+        HANDLE port = (HANDLE)(uintptr_t)a[3];
+        IDirect3DTexture9 *texture = NULL;
+        HRESULT hr;
+        IDirect3DSurface9 *obj = NULL;
+
+        FE9_NEED( 0, 0 );
+        hr = IDirect3DDevice9_CreateTexture( dev, (UINT)a[0], (UINT)a[1], 1, (DWORD)a[4], (D3DFORMAT)a[2],
+                D3DPOOL_DEFAULT, &texture, &port );
+        mach_port_deallocate( mach_task_self(), (mach_port_t)a[3] );
+        if (SUCCEEDED(hr) && a[5])
+        {
+            hr = IDirect3DTexture9_GetSurfaceLevel( texture, 0, &obj );
+            IDirect3DTexture9_Release( texture );
+            texture = NULL;
+        }
+        p->hr = (uint32_t)hr;
+        p->ret = SUCCEEDED(hr) ? igx_slot_own( obj ? (void *)obj : (void *)texture, IGX_SLOT_OBJECT, NULL ) : 0;
+        break;
+    }
     case FE9_OP_DEV_CREATE_RENDER_TARGET:
     {
         IDirect3DSurface9 *obj = NULL;
@@ -2152,6 +2269,34 @@ void igx_fe9_op_call( struct fe9_call_params *p )
         p->hr = IDirect3DDevice9_GetRenderTargetData( dev,
                     (IDirect3DSurface9 *)(uintptr_t)a[0], (IDirect3DSurface9 *)(uintptr_t)a[1] );
         break;
+    case FE9_OP_DEV_PROCESS_VERTICES:
+        FE9_NEED( 0, 0 );
+        p->hr = IDirect3DDevice9_ProcessVertices( dev, (UINT)a[0], (UINT)a[1], (UINT)a[2],
+                    (IDirect3DVertexBuffer9 *)(uintptr_t)a[3], (IDirect3DVertexDeclaration9 *)(uintptr_t)a[4], (DWORD)a[5] );
+        break;
+    case FE9_OP_DEV_CREATE_SWAPCHAIN:
+    {
+        IDirect3DSwapChain9 *chain = NULL;
+        FE9_NEED( sizeof(struct fe9_swapchain_desc), sizeof(struct fe9_present_desc) );
+        memset( FE9_OUT( p ), 0, sizeof(struct fe9_present_desc) );
+        p->hr = (uint32_t)fe9_create_chain( dev, FE9_IN( p ), FE9_OUT( p ), &chain );
+        p->ret = igx_slot_own( chain, IGX_SLOT_OBJECT, NULL );
+        break;
+    }
+    case FE9_OP_SC_GET_BACK_BUFFER:
+    {
+        IDirect3DSurface9 *s = NULL;
+        FE9_NEED( 0, 0 );
+        p->hr = IDirect3DSwapChain9_GetBackBuffer( (IDirect3DSwapChain9 *)(uintptr_t)p->obj, (UINT)a[0],
+                                                   D3DBACKBUFFER_TYPE_MONO, &s );
+        p->ret = igx_slot_own( s, IGX_SLOT_OBJECT, NULL );
+        break;
+    }
+    case FE9_OP_SC_GET_FRONT_BUFFER_DATA:
+        FE9_NEED( 0, 0 );
+        p->hr = IDirect3DSwapChain9_GetFrontBufferData( (IDirect3DSwapChain9 *)(uintptr_t)p->obj,
+                                                        (IDirect3DSurface9 *)(uintptr_t)a[0] );
+        break;
     case FE9_OP_DEV_GET_FRONT_BUFFER_DATA:
         FE9_NEED( 0, 0 );
         p->hr = IDirect3DDevice9_GetFrontBufferData( dev, (UINT)a[0], (IDirect3DSurface9 *)(uintptr_t)a[1] );
@@ -2209,7 +2354,24 @@ void igx_fe9_op_call( struct fe9_call_params *p )
                                         z, (DWORD)a[4] );
         break;
     }
+    case FE9_OP_DEV_SET_CLIENT_SIZE:
+    {
+        const igx_host_presentation_v1 *svc = fe9_present_svc();
+        void *layer = NULL;
+        uint64_t token = fe9_surface_of( dev, &layer, 0 );
+        IDirect3D9 *parent = NULL;
+
+        if (token && layer && svc && SUCCEEDED(IDirect3DDevice9_GetDirect3D( dev, &parent )) && parent)
+        {
+            fe9_state_present_target( parent, layer, (unsigned int)a[0], (unsigned int)a[1] );
+            svc->resize_surface( token, (uint32_t)a[0], (uint32_t)a[1] );
+            IDirect3D9_Release( parent );
+        }
+        p->hr = D3D_OK;
+        break;
+    }
     case FE9_OP_DEV_PRESENT:
+    case FE9_OP_SC_PRESENT:
     {
         const unsigned char *tail = FE9_IN( p );
         const RECT *src = (a[0] & FE9_HAS_SRC_RECT) ? (const RECT *)tail : NULL;
@@ -2221,6 +2383,12 @@ void igx_fe9_op_call( struct fe9_call_params *p )
         { fe9_payload_ok( p, need, 0, "FE9_OP_DEV_PRESENT" ); return; }
         if (a[0] & FE9_HAS_DST_RECT)
             dst = (const RECT *)(tail + ((a[0] & FE9_HAS_SRC_RECT) ? 16 : 0));
+        fe9_set_frame( fe9_surface_of( (void *)(uintptr_t)p->obj, NULL, 0 ), a );
+        if (p->op == FE9_OP_SC_PRESENT)
+        {
+            p->hr = IDirect3DSwapChain9_Present( (IDirect3DSwapChain9 *)(uintptr_t)p->obj, src, dst, NULL, NULL, 0 );
+            break;
+        }
         igx_fe9_capture_backbuffer( dev, ++rect_presents );
         p->hr = IDirect3DDevice9_Present( dev, src, dst, NULL, NULL );
         igx_fe9_paint_backbuffer( dev );

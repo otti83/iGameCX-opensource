@@ -30,7 +30,7 @@
 #include "winuser.h"
 #include "objbase.h"
 
-#include "d3d10.h"
+#include "d3d10_1.h"
 #include "d3dcompiler.h"
 #include "utils.h"
 
@@ -111,13 +111,26 @@ struct d3d10_effect_sampler_desc
     struct d3d10_effect_variable *texture;
 };
 
+struct d3d10_effect_blend_desc
+{
+    BOOL AlphaToCoverageEnable;
+    BOOL BlendEnable[8];
+    D3D10_BLEND SrcBlend[8];
+    D3D10_BLEND DestBlend[8];
+    D3D10_BLEND_OP BlendOp[8];
+    D3D10_BLEND SrcBlendAlpha[8];
+    D3D10_BLEND DestBlendAlpha[8];
+    D3D10_BLEND_OP BlendOpAlpha[8];
+    UINT8 RenderTargetWriteMask[8];
+};
+
 struct d3d10_effect_state_object_variable
 {
     union
     {
         D3D10_RASTERIZER_DESC rasterizer;
         D3D10_DEPTH_STENCIL_DESC depth_stencil;
-        D3D10_BLEND_DESC blend;
+        struct d3d10_effect_blend_desc blend;
         struct d3d10_effect_sampler_desc sampler;
     } desc;
     union

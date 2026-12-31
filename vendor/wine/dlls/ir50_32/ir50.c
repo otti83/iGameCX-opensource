@@ -1,6 +1,7 @@
 /*
- * Intel Indeo 5 Video Decoder
+ * AVI video decoders (Intel Indeo 3/4/5, MJPEG, MPEG-4, ...) as a VFW codec
  * Copyright 2023 Shaun Ren for CodeWeavers
+ * Copyright 2026 iGameCX: every codec goes to winegstreamer's FFmpeg decoders
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -15,19 +16,21 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
- *
  */
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "winternl.h"
 #include "wingdi.h"
 #include "winuser.h"
-#include "commdlg.h"
+#include "mmsystem.h"
 #include "vfw.h"
-#include "initguid.h"
 #include "ir50_private.h"
+#include "../winegstreamer/unixlib_vfw.h"
 
 #include "wine/debug.h"
 
@@ -36,278 +39,138 @@ WINE_DEFAULT_DEBUG_CHANNEL(ir50_32);
 static HINSTANCE IR50_32_hModule;
 
 #define IV50_MAGIC mmioFOURCC('I','V','5','0')
-#define compare_fourcc(fcc1, fcc2) (((fcc1)^(fcc2))&~0x20202020)
 
-DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV50, MAKEFOURCC('I','V','5','0'));
-
-static inline UINT64
-make_uint64( UINT32 high, UINT32 low )
+struct codec
 {
-    return ((UINT64)high << 32) | low;
+    UINT64 handle;
+    DWORD in_fourcc;
+    UINT width, height;
+};
+
+static DWORD upper(DWORD fourcc)
+{
+    BYTE *c = (BYTE *)&fourcc;
+    int i;
+    for (i = 0; i < 4; i++) if (c[i] >= 'a' && c[i] <= 'z') c[i] -= 'a' - 'A';
+    return fourcc;
 }
 
-
-static LRESULT
-IV50_Open( const ICINFO *icinfo )
+static BOOL handles(DWORD fourcc)
 {
-    IMFTransform *decoder = NULL;
+    static const char tags[][5] =
+    {
+        "IV31", "IV32", "IV41", "IV50", "MJPG", "XVID", "DIVX", "DX50", "FMP4", "MP4V", "M4S2", "MPG4", "MP42", "MP43",
+        "DIV3", "H264", "X264", "AVC1", "WMV1", "WMV2", "WMV3", "MPG1", "MPG2", "TSCC", "ZMBV", "HFYU", "DVSD",
+        "VP60", "VP61", "VP62", "VP80", "VP90",
+    };
+    unsigned int i;
 
-    TRACE("DRV_OPEN %p\n", icinfo);
-
-    if ( icinfo && compare_fourcc( icinfo->fccType, ICTYPE_VIDEO ) )
-        return 0;
-
-    if ( FAILED(winegstreamer_create_video_decoder( &decoder )) )
-        return 0;
-
-    return (LRESULT)decoder;
+    fourcc = upper(fourcc);
+    for (i = 0; i < ARRAY_SIZE(tags); i++)
+        if (fourcc == mmioFOURCC(tags[i][0], tags[i][1], tags[i][2], tags[i][3])) return TRUE;
+    return FALSE;
 }
 
-static LRESULT decompress_query( ICDECOMPRESSEX *params )
+static int output_format(const BITMAPINFOHEADER *out)
 {
-    const BITMAPINFO *in = (BITMAPINFO *)params->lpbiSrc, *out = (BITMAPINFO *)params->lpbiDst;
-
-    TRACE("in->planes  = %d\n", in->bmiHeader.biPlanes);
-    TRACE("in->bpp     = %d\n", in->bmiHeader.biBitCount);
-    TRACE("in->height  = %ld\n", in->bmiHeader.biHeight);
-    TRACE("in->width   = %ld\n", in->bmiHeader.biWidth);
-    TRACE("in->compr   = %#lx\n", in->bmiHeader.biCompression);
-    TRACE("in offset (%d,%d), size %dx%d\n", params->xSrc, params->ySrc, params->dxSrc, params->dySrc);
-
-    if (compare_fourcc(in->bmiHeader.biCompression, IV50_MAGIC))
+    if (out->biCompression == BI_BITFIELDS)
     {
-        TRACE("can't do %#lx compression\n", in->bmiHeader.biCompression);
-        return ICERR_BADFORMAT;
+        const DWORD *masks = (const DWORD *)((const BITMAPINFO *)out)->bmiColors;
+        return out->biBitCount == 16 && masks[0] == 0xf800 && masks[1] == 0x07e0 && masks[2] == 0x001f ? WG_VFW_RGB565 : -1;
     }
+    if (out->biCompression != BI_RGB) return -1;
+    if (out->biBitCount == 32) return WG_VFW_BGRX32;
+    if (out->biBitCount == 24) return WG_VFW_BGR24;
+    if (out->biBitCount == 16) return WG_VFW_RGB555;
+    return -1;
+}
 
-    if (params->xSrc || params->ySrc || params->dxSrc != in->bmiHeader.biWidth
-            || params->dySrc != in->bmiHeader.biHeight)
-    {
-        TRACE("nontrivial source rect\n");
-        return ICERR_BADFORMAT;
-    }
-
-    /* output must be same dimensions as input */
-    if ( out )
-    {
-        TRACE("out->planes = %d\n", out->bmiHeader.biPlanes);
-        TRACE("out->bpp    = %d\n", out->bmiHeader.biBitCount);
-        TRACE("out->height = %ld\n", out->bmiHeader.biHeight);
-        TRACE("out->width  = %ld\n", out->bmiHeader.biWidth);
-        TRACE("out->compr  = %#lx\n", out->bmiHeader.biCompression);
-        TRACE("out offset (%d,%d), size %dx%d\n", params->xDst, params->yDst, params->dxDst, params->dyDst);
-
-        if (out->bmiHeader.biCompression == BI_RGB)
-        {
-            if (out->bmiHeader.biBitCount != 32 && out->bmiHeader.biBitCount != 24 && out->bmiHeader.biBitCount != 16)
-                return ICERR_BADFORMAT;
-        }
-        else if (out->bmiHeader.biCompression == BI_BITFIELDS)
-        {
-            const DWORD *masks = (const DWORD *)(&out->bmiColors[0]);
-
-            if (out->bmiHeader.biBitCount != 16
-                    || masks[0] != 0xf800 || masks[1] != 0x07e0 || masks[2] != 0x001f)
-                return ICERR_BADFORMAT;
-        }
-        else
-        {
-            return ICERR_BADFORMAT;
-        }
-
-        if (in->bmiHeader.biWidth != params->dxDst || in->bmiHeader.biHeight != params->dyDst)
-        {
-            TRACE("incompatible output dimensions requested\n");
-            return ICERR_BADPARAM;
-        }
-    }
-
+static LRESULT decompress_query(const BITMAPINFOHEADER *in, const BITMAPINFOHEADER *out)
+{
+    if (!in || !handles(in->biCompression) || in->biWidth <= 0 || !in->biHeight) return ICERR_BADFORMAT;
+    if (!out) return ICERR_OK;
+    if (output_format(out) < 0) return ICERR_BADFORMAT;
+    if (out->biWidth != in->biWidth || abs(out->biHeight) != abs(in->biHeight)) return ICERR_BADPARAM;
     return ICERR_OK;
 }
 
-static LRESULT
-IV50_DecompressGetFormat( LPBITMAPINFO in, LPBITMAPINFO out )
+static LRESULT decompress_get_format(const BITMAPINFOHEADER *in, BITMAPINFOHEADER *out)
 {
-    TRACE("ICM_DECOMPRESS_GETFORMAT %p %p\n", in, out);
-
-    if (compare_fourcc(in->bmiHeader.biCompression, IV50_MAGIC))
-        return ICERR_BADFORMAT;
-
-    if ( out )
-    {
-        memset(&out->bmiHeader, 0, sizeof(out->bmiHeader));
-        out->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        out->bmiHeader.biWidth = in->bmiHeader.biWidth;
-        out->bmiHeader.biHeight = abs(in->bmiHeader.biHeight);
-        out->bmiHeader.biCompression = BI_RGB;
-        out->bmiHeader.biPlanes = 1;
-        out->bmiHeader.biBitCount = 24;
-        out->bmiHeader.biSizeImage = out->bmiHeader.biWidth * out->bmiHeader.biHeight * 3;
-        return ICERR_OK;
-    }
-
-    return offsetof(BITMAPINFO, bmiColors[256]);
+    if (!in || !handles(in->biCompression)) return ICERR_BADFORMAT;
+    if (!out) return sizeof(BITMAPINFOHEADER);
+    memset(out, 0, sizeof(*out));
+    out->biSize = sizeof(*out);
+    out->biWidth = in->biWidth;
+    out->biHeight = abs(in->biHeight);
+    out->biPlanes = 1;
+    out->biBitCount = 24;
+    out->biCompression = BI_RGB;
+    out->biSizeImage = ((out->biWidth * 3 + 3) & ~3) * out->biHeight;
+    return ICERR_OK;
 }
 
-static LRESULT decompress_begin( IMFTransform *decoder, ICDECOMPRESSEX *params )
+static void decompress_end(struct codec *codec)
 {
-    const BITMAPINFO *in = (BITMAPINFO *)params->lpbiSrc, *out = (BITMAPINFO *)params->lpbiDst;
-    IMFMediaType *input_type, *output_type;
-    const GUID *output_subtype;
-    LRESULT r = ICERR_INTERNAL;
-    unsigned int stride;
-
-    TRACE( "decoder %p, in %p, out %p.\n", decoder, in, out );
-
-    if ( !decoder )
-        return ICERR_BADPARAM;
-
-    if (out->bmiHeader.biCompression == BI_BITFIELDS)
-        output_subtype = &MFVideoFormat_RGB565;
-    else if (out->bmiHeader.biBitCount == 32)
-        output_subtype = &MFVideoFormat_RGB32;
-    else if ( out->bmiHeader.biBitCount == 24 )
-        output_subtype = &MFVideoFormat_RGB24;
-    else if ( out->bmiHeader.biBitCount == 16 )
-        output_subtype = &MFVideoFormat_RGB555;
-    else
-        return ICERR_BADFORMAT;
-
-    stride = (out->bmiHeader.biWidth + 3) & ~3;
-    if (out->bmiHeader.biHeight >= 0)
-        stride = -stride;
-
-    if ( FAILED(MFCreateMediaType( &input_type )) )
-        return ICERR_INTERNAL;
-
-    if ( FAILED(MFCreateMediaType( &output_type )) )
-    {
-        IMFMediaType_Release( input_type );
-        return ICERR_INTERNAL;
-    }
-
-    if ( FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video )) ||
-         FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_SUBTYPE, &MFVideoFormat_IV50 )) )
-        goto done;
-    if ( FAILED(IMFMediaType_SetUINT64(
-                    input_type, &MF_MT_FRAME_SIZE,
-                    make_uint64( in->bmiHeader.biWidth, in->bmiHeader.biHeight ) )) )
-        goto done;
-
-    if ( FAILED(IMFMediaType_SetGUID( output_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video )) ||
-         FAILED(IMFMediaType_SetGUID( output_type, &MF_MT_SUBTYPE, output_subtype )) )
-        goto done;
-    if (FAILED(IMFMediaType_SetUINT64( output_type, &MF_MT_FRAME_SIZE,
-            make_uint64( params->dxDst, params->dyDst ) )))
-        goto done;
-    if ( FAILED(IMFMediaType_SetUINT32( output_type, &MF_MT_DEFAULT_STRIDE, stride)) )
-        goto done;
-
-    if ( FAILED(IMFTransform_SetInputType( decoder, 0, input_type, 0 )) ||
-         FAILED(IMFTransform_SetOutputType( decoder, 0, output_type, 0 )) )
-        goto done;
-
-    r = ICERR_OK;
-
-done:
-    IMFMediaType_Release( input_type );
-    IMFMediaType_Release( output_type );
-    return r;
+    struct wg_vfw_close_params params = {codec->handle};
+    if (codec->handle) winegstreamer_vfw(unix_wg_vfw_close, &params);
+    codec->handle = 0;
 }
 
-static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
+static LRESULT decompress_begin(struct codec *codec, const BITMAPINFOHEADER *in, const BITMAPINFOHEADER *out)
 {
-    IMFSample *in_sample = NULL, *out_sample = NULL;
-    IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
-    MFT_OUTPUT_DATA_BUFFER mft_buf;
-    DWORD mft_status;
-    BYTE *data;
-    HRESULT hr;
-    LRESULT r = ICERR_INTERNAL;
+    struct wg_vfw_open_params params = {0};
+    LRESULT ret;
 
-    TRACE( "decoder %p, params %p.\n", decoder, params );
-
-    if ( FAILED(MFCreateSample( &in_sample )) )
-        return ICERR_INTERNAL;
-
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiSrc->biSizeImage, &in_buf )) )
-        goto done;
-
-    if ( FAILED(IMFSample_AddBuffer( in_sample, in_buf )) )
-        goto done;
-
-    if ( FAILED(MFCreateSample( &out_sample )) )
-        goto done;
-
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiDst->biSizeImage, &out_buf )) )
-        goto done;
-
-    if ( FAILED(IMFSample_AddBuffer( out_sample, out_buf )) )
-        goto done;
-
-    if ( FAILED(IMFMediaBuffer_Lock( in_buf, &data, NULL, NULL )))
-        goto done;
-
-    memcpy( data, params->lpSrc, params->lpbiSrc->biSizeImage );
-
-    if ( FAILED(IMFMediaBuffer_Unlock( in_buf )) )
-        goto done;
-
-    if ( FAILED(IMFMediaBuffer_SetCurrentLength( in_buf, params->lpbiSrc->biSizeImage )) )
-        goto done;
-
-    if ( FAILED(IMFTransform_ProcessInput( decoder, 0, in_sample, 0 )) )
-        goto done;
-
-    memset( &mft_buf, 0, sizeof(mft_buf) );
-    mft_buf.pSample = out_sample;
-
-    hr = IMFTransform_ProcessOutput( decoder, 0, 1, &mft_buf, &mft_status );
-    if ( hr == MF_E_TRANSFORM_STREAM_CHANGE )
-        hr = IMFTransform_ProcessOutput( decoder, 0, 1, &mft_buf, &mft_status );
-
-    if ( SUCCEEDED(hr) )
+    if (!codec) return ICERR_BADPARAM;
+    if ((ret = decompress_query(in, out))) return ret;
+    decompress_end(codec);
+    params.fourcc = in->biCompression;
+    params.width = in->biWidth;
+    params.height = abs(in->biHeight);
+    params.bits = in->biBitCount;
+    if (in->biSize > sizeof(*in))
     {
-        LONG depth = params->lpbiDst->biBitCount / 8;
-        LONG width = params->lpbiDst->biWidth * depth;
-        LONG stride = (width + 3) & ~3;
-        BYTE *output = params->lpDst;
-
-        if ( FAILED(IMFMediaBuffer_Lock( out_buf, &data, NULL, NULL )))
-            goto done;
-
-        output += params->yDst * stride;
-        output += params->xDst * depth;
-        MFCopyImage( output, stride, data, stride, params->dxDst * depth, params->dyDst );
-
-        IMFMediaBuffer_Unlock( out_buf );
-        r = ICERR_OK;
+        params.extra = (UINT_PTR)(in + 1);
+        params.extra_size = in->biSize - sizeof(*in);
     }
-    else if ( hr == MF_E_TRANSFORM_NEED_MORE_INPUT )
-    {
-        TRACE("no output received.\n");
-        r = ICERR_OK;
-    }
-
-done:
-    if ( in_buf )
-        IMFMediaBuffer_Release( in_buf );
-    if ( in_sample )
-        IMFSample_Release( in_sample );
-    if ( out_buf )
-        IMFMediaBuffer_Release( out_buf );
-    if ( out_sample )
-        IMFSample_Release( out_sample );
-
-    return r;
+    if (winegstreamer_vfw(unix_wg_vfw_open, &params)) return ICERR_BADFORMAT;
+    codec->handle = params.handle;
+    codec->in_fourcc = in->biCompression;
+    codec->width = params.width;
+    codec->height = params.height;
+    return ICERR_OK;
 }
 
-static LRESULT IV50_GetInfo( ICINFO *icinfo, DWORD dwSize )
+static LRESULT decompress(struct codec *codec, DWORD flags, const BITMAPINFOHEADER *in, const void *src,
+        const BITMAPINFOHEADER *out, void *dst)
 {
-    TRACE("ICM_GETINFO %p %lu\n", icinfo, dwSize);
+    struct wg_vfw_decode_params params = {0};
+    int format, stride;
+    LRESULT ret;
 
-    if ( !icinfo ) return sizeof(ICINFO);
-    if ( dwSize < sizeof(ICINFO) ) return 0;
+    if (!codec || !in || !out || (!dst && !(flags & (ICDECOMPRESS_PREROLL | ICDECOMPRESS_HURRYUP)))) return ICERR_BADPARAM;
+    if ((format = output_format(out)) < 0) return ICERR_BADFORMAT;
+    if ((!codec->handle || codec->in_fourcc != in->biCompression || codec->width != in->biWidth
+            || codec->height != abs(in->biHeight)) && (ret = decompress_begin(codec, in, out)))
+        return ret;
+    if (abs(out->biHeight) != codec->height || out->biWidth != codec->width) return ICERR_BADPARAM;
+
+    stride = ((out->biWidth * (out->biBitCount / 8)) + 3) & ~3;
+    params.handle = codec->handle;
+    params.src = (UINT_PTR)src;
+    params.src_size = flags & ICDECOMPRESS_NULLFRAME ? 0 : in->biSizeImage;
+    params.dst = flags & (ICDECOMPRESS_PREROLL | ICDECOMPRESS_HURRYUP) ? 0 : (UINT_PTR)dst;
+    params.format = format;
+    params.width = codec->width;
+    params.height = codec->height;
+    params.stride = out->biHeight > 0 ? -stride : stride;
+    return winegstreamer_vfw(unix_wg_vfw_decode, &params) ? ICERR_ERROR : ICERR_OK;
+}
+
+static LRESULT get_info(ICINFO *icinfo, DWORD size)
+{
+    if (!icinfo) return sizeof(ICINFO);
+    if (size < sizeof(ICINFO)) return 0;
 
     icinfo->dwSize       = sizeof(ICINFO);
     icinfo->fccType      = ICTYPE_VIDEO;
@@ -323,126 +186,91 @@ static LRESULT IV50_GetInfo( ICINFO *icinfo, DWORD dwSize )
     return sizeof(ICINFO);
 }
 
-static void fill_decompressex_params( ICDECOMPRESSEX *params,
-        BITMAPINFOHEADER *src, BITMAPINFOHEADER *dst )
-{
-    memset( params, 0, sizeof(*params) );
-    params->lpbiSrc = src;
-    params->lpbiDst = dst;
-    params->dxSrc = src->biWidth;
-    params->dySrc = src->biHeight;
-    if (dst)
-    {
-        params->dxDst = dst->biWidth;
-        params->dyDst = abs(dst->biHeight);
-    }
-}
-
 /***********************************************************************
  *              DriverProc (IR50_32.@)
  */
 LRESULT WINAPI IV50_DriverProc( DWORD_PTR dwDriverId, HDRVR hdrvr, UINT msg,
                                 LPARAM lParam1, LPARAM lParam2 )
 {
-    IMFTransform *decoder = (IMFTransform *) dwDriverId;
-    LRESULT r = ICERR_UNSUPPORTED;
+    struct codec *codec = (struct codec *)dwDriverId;
 
     TRACE("%Id %p %04x %08Ix %08Ix\n", dwDriverId, hdrvr, msg, lParam1, lParam2);
 
     switch( msg )
     {
     case DRV_LOAD:
-        TRACE("DRV_LOAD\n");
-        r = 1;
-        break;
+        return 1;
 
     case DRV_OPEN:
-        r = IV50_Open((ICINFO *)lParam2);
-        break;
+    {
+        const ICOPEN *open = (const ICOPEN *)lParam2;
+        if (open && open->fccType && upper(open->fccType) != mmioFOURCC('V','I','D','C')) return 0;
+        return (LRESULT)calloc(1, sizeof(struct codec));
+    }
 
     case DRV_CLOSE:
-        TRACE("DRV_CLOSE\n");
-        if ( decoder )
-            IMFTransform_Release( decoder );
-        r = 1;
-        break;
+        if (codec)
+        {
+            decompress_end(codec);
+            free(codec);
+        }
+        return 1;
 
     case DRV_ENABLE:
     case DRV_DISABLE:
     case DRV_FREE:
-        break;
+        return 1;
 
     case ICM_GETINFO:
-        r = IV50_GetInfo( (ICINFO *) lParam1, (DWORD) lParam2 );
-        break;
+        return get_info((ICINFO *)lParam1, lParam2);
 
     case ICM_DECOMPRESS_QUERY:
-    {
-        ICDECOMPRESSEX params;
-
-        fill_decompressex_params( &params, (BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2 );
-        return decompress_query( &params );
-    }
-
-    case ICM_DECOMPRESSEX_QUERY:
-        return decompress_query( (ICDECOMPRESSEX *)lParam1 );
+        return decompress_query((BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2);
 
     case ICM_DECOMPRESS_GET_FORMAT:
-        r = IV50_DecompressGetFormat( (LPBITMAPINFO) lParam1, (LPBITMAPINFO) lParam2 );
-        break;
+        return decompress_get_format((BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2);
 
-    case ICM_DECOMPRESS_GET_PALETTE:
-        FIXME("ICM_DECOMPRESS_GET_PALETTE\n");
-        break;
+    case ICM_DECOMPRESS_BEGIN:
+        return decompress_begin(codec, (BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2);
 
     case ICM_DECOMPRESS:
     {
-        const ICDECOMPRESS *params = (ICDECOMPRESS *)lParam1;
-        ICDECOMPRESSEX ex_params;
-
-        fill_decompressex_params( &ex_params, params->lpbiInput, params->lpbiOutput );
-        ex_params.dwFlags = params->dwFlags;
-        ex_params.lpSrc = params->lpInput;
-        ex_params.lpDst = params->lpOutput;
-        return decompress( decoder, &ex_params );
+        const ICDECOMPRESS *p = (const ICDECOMPRESS *)lParam1;
+        return decompress(codec, p->dwFlags, p->lpbiInput, p->lpInput, p->lpbiOutput, p->lpOutput);
     }
 
-    case ICM_DECOMPRESSEX:
-        return decompress( decoder, (ICDECOMPRESSEX *)lParam1 );
-
-    case ICM_DECOMPRESS_BEGIN:
+    case ICM_DECOMPRESSEX_QUERY:
     {
-        ICDECOMPRESSEX params;
-
-        fill_decompressex_params( &params, (BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2 );
-        return decompress_begin( decoder, &params );
+        const ICDECOMPRESSEX *p = (const ICDECOMPRESSEX *)lParam1;
+        return decompress_query(p->lpbiSrc, p->lpbiDst);
     }
 
     case ICM_DECOMPRESSEX_BEGIN:
-        return decompress_begin( decoder, (ICDECOMPRESSEX *)lParam1 );
+    {
+        const ICDECOMPRESSEX *p = (const ICDECOMPRESSEX *)lParam1;
+        return decompress_begin(codec, p->lpbiSrc, p->lpbiDst);
+    }
+
+    case ICM_DECOMPRESSEX:
+    {
+        const ICDECOMPRESSEX *p = (const ICDECOMPRESSEX *)lParam1;
+        if (p->xSrc || p->ySrc || p->xDst || p->yDst || (p->lpbiSrc && p->lpbiDst
+                && (p->dxDst != p->lpbiSrc->biWidth || p->dyDst != abs(p->lpbiSrc->biHeight))))
+            return ICERR_BADPARAM;
+        return decompress(codec, p->dwFlags, p->lpbiSrc, p->lpSrc, p->lpbiDst, p->lpDst);
+    }
 
     case ICM_DECOMPRESS_END:
     case ICM_DECOMPRESSEX_END:
-        r = ICERR_OK;
-        break;
-
-    case ICM_COMPRESS_QUERY:
-        r = ICERR_BADFORMAT;
-        /* fall through */
-    case ICM_COMPRESS_GET_FORMAT:
-    case ICM_COMPRESS_END:
-    case ICM_COMPRESS:
-        FIXME("compression not implemented\n");
-        break;
+        if (codec) decompress_end(codec);
+        return ICERR_OK;
 
     case ICM_CONFIGURE:
-        break;
-
+    case ICM_ABOUT:
     default:
-        FIXME("Unknown message: %04x %Id %Id\n", msg, lParam1, lParam2);
+        TRACE("unsupported message %#x\n", msg);
+        return ICERR_UNSUPPORTED;
     }
-
-    return r;
 }
 
 /***********************************************************************

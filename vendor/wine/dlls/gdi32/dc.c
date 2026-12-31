@@ -75,6 +75,7 @@ struct print
     WCHAR *output;
     enum print_flags flags;
     DEVMODEW *devmode;
+    struct pdf *pdf;
 };
 
 BOOL WINAPI SeekPrinter( HANDLE, LARGE_INTEGER, LARGE_INTEGER*, DWORD, BOOL );
@@ -256,6 +257,28 @@ done:
     return driver->entry_point;
 }
 
+static HDC create_pdf_dc( const DEVMODEW *devmode, const WCHAR *output )
+{
+    struct print *print;
+    struct pdf *pdf;
+    DC_ATTR *dc_attr;
+    HDC hdc;
+
+    if (!(print = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*print) ))) return 0;
+    if (!(pdf = pdf_create( devmode )))
+    {
+        HeapFree( GetProcessHeap(), 0, print );
+        return 0;
+    }
+    hdc = pdf_get_dc( pdf );
+    dc_attr = get_dc_attr( hdc );
+    print->pdf = pdf;
+    if (output && (print->output = HeapAlloc( GetProcessHeap(), 0, (lstrlenW( output ) + 1) * sizeof(WCHAR) )))
+        lstrcpyW( print->output, output );
+    dc_attr->print = (UINT_PTR)print;
+    return hdc;
+}
+
 static BOOL print_copy_devmode( struct print *print, const DEVMODEW *devmode )
 {
     size_t size;
@@ -300,6 +323,9 @@ HDC WINAPI CreateDCW( LPCWSTR driver, LPCWSTR device, LPCWSTR output,
     HANDLE hspool = NULL;
     DC_ATTR *dc_attr;
     HDC ret;
+
+    p = device ? device : driver;
+    if (p && !wcsicmp( p, L"Microsoft Print to PDF" )) return create_pdf_dc( devmode, output );
 
     if (!device || !get_driver_name( device, buf, 300 ))
     {
@@ -519,7 +545,7 @@ static void delete_print_dc( DC_ATTR *dc_attr )
 {
     struct print *print = get_dc_print( dc_attr );
 
-    ClosePrinter( print->printer );
+    if (print->printer) ClosePrinter( print->printer );
     HeapFree( GetProcessHeap(), 0, print->output );
     HeapFree( GetProcessHeap(), 0, print->devmode );
     HeapFree( GetProcessHeap(), 0, print );
@@ -537,9 +563,17 @@ BOOL WINAPI DeleteDC( HDC hdc )
     if (!(dc_attr = get_dc_attr( hdc ))) return FALSE;
     if (dc_attr->print)
     {
+        struct pdf *pdf = get_dc_print( dc_attr )->pdf;
+
         if (dc_attr->emf)
             AbortDoc( hdc );
         delete_print_dc( dc_attr );
+        if (pdf)
+        {
+            BOOL ret = NtGdiDeleteObjectApp( hdc );
+            pdf_destroy( pdf );
+            return ret;
+        }
     }
     if (dc_attr->emf) EMFDC_DeleteDC( dc_attr );
     return NtGdiDeleteObjectApp( hdc );
@@ -573,6 +607,7 @@ HDC WINAPI ResetDCW( HDC hdc, const DEVMODEW *devmode )
     if (!(dc_attr = get_dc_attr( hdc ))) return 0;
     print = get_dc_print( dc_attr );
     if (print && print->flags & CALL_END_PAGE) return 0;
+    if (print && print->pdf) return !devmode || pdf_reset( print->pdf, devmode ) ? hdc : 0;
     if (!NtGdiResetDC( hdc, devmode, NULL, NULL, NULL )) return 0;
     if (print)
     {
@@ -621,7 +656,18 @@ BOOL WINAPI RestoreDC( HDC hdc, INT level )
 INT WINAPI GetDeviceCaps( HDC hdc, INT cap )
 {
     if (is_meta_dc( hdc )) return METADC_GetDeviceCaps( hdc, cap );
-    if (!get_dc_attr( hdc )) return FALSE;
+    {
+        DC_ATTR *dc_attr = get_dc_attr( hdc );
+        struct print *print;
+
+        if (!dc_attr) return FALSE;
+        if ((print = get_dc_print( dc_attr )) && print->pdf)
+        {
+            BOOL handled;
+            INT ret = pdf_get_caps( print->pdf, cap, &handled );
+            if (handled) return ret;
+        }
+    }
     return NtGdiGetDeviceCaps( hdc, cap );
 }
 
@@ -1028,6 +1074,19 @@ INT WINAPI SetMapMode( HDC hdc, INT mode )
     if (is_meta_dc( hdc )) return METADC_SetMapMode( hdc, mode );
     if (!(dc_attr = get_dc_attr( hdc ))) return 0;
     if (dc_attr->emf && !EMFDC_SetMapMode( dc_attr, mode )) return 0;
+    if (dc_attr->print && get_dc_print( dc_attr )->pdf && mode >= MM_LOMETRIC && mode <= MM_ISOTROPIC)
+    {
+        static const int units_per_inch[] = { 254, 2540, 100, 1000, 1440, 254 };
+        int units = units_per_inch[mode - MM_LOMETRIC], dpi;
+        DWORD old = dc_attr->map_mode;
+
+        dpi = GetDeviceCaps( hdc, LOGPIXELSX );
+        if (!NtGdiGetAndSetDCDword( hdc, NtGdiSetMapMode, MM_ANISOTROPIC, &ret )) return 0;
+        SetWindowExtEx( hdc, units, units, NULL );
+        SetViewportExtEx( hdc, dpi, -dpi, NULL );
+        dc_attr->map_mode = mode;
+        return old;
+    }
     return NtGdiGetAndSetDCDword( hdc, NtGdiSetMapMode, mode, &ret ) ? ret : 0;
 }
 
@@ -2469,6 +2528,12 @@ INT WINAPI StartDocW( HDC hdc, const DOCINFOW *doc )
     if (proc && !proc( hdc, 0 )) return 0;
 
     print = get_dc_print( dc_attr );
+    if (print && print->pdf)
+    {
+        if ((ret = pdf_start_doc( print->pdf, info.lpszDocName, info.lpszOutput ? info.lpszOutput : print->output )) > 0)
+            print->flags |= CALL_START_PAGE;
+        return ret;
+    }
     if (print)
     {
         if (!info.lpszOutput) info.lpszOutput = print->output;
@@ -2557,6 +2622,7 @@ INT WINAPI StartPage( HDC hdc )
     if (print)
     {
         print->flags = (print->flags & ~CALL_START_PAGE) | CALL_END_PAGE;
+        if (print->pdf) return pdf_start_page( print->pdf );
         if (dc_attr->emf)
             return spool_start_page( dc_attr, print->printer );
     }
@@ -2579,6 +2645,7 @@ INT WINAPI EndPage( HDC hdc )
 
         if (!(print->flags & CALL_END_PAGE)) return SP_ERROR;
         print->flags = (print->flags & ~(CALL_END_PAGE | WRITE_DEVMODE)) | CALL_START_PAGE;
+        if (print->pdf) return pdf_end_page( print->pdf );
         if (dc_attr->emf)
             return spool_end_page( dc_attr, print->printer, print->devmode, write );
     }
@@ -2599,6 +2666,7 @@ INT WINAPI EndDoc( HDC hdc )
     {
         if (print->flags & CALL_END_PAGE) EndPage( hdc );
         print->flags &= ~CALL_START_PAGE;
+        if (print->pdf) return pdf_end_doc( print->pdf );
         if (dc_attr->emf)
             return spool_end_doc( dc_attr, print->printer );
     }
@@ -2614,6 +2682,12 @@ INT WINAPI AbortDoc( HDC hdc )
     DC_ATTR *dc_attr;
 
     if (!(dc_attr = get_dc_attr( hdc ))) return SP_ERROR;
+    if (get_dc_print( dc_attr ) && get_dc_print( dc_attr )->pdf)
+    {
+        get_dc_print( dc_attr )->flags &= ~(CALL_START_PAGE | CALL_END_PAGE);
+        pdf_abort( get_dc_print( dc_attr )->pdf );
+        return 1;
+    }
     print = get_dc_print( dc_attr );
     if (print)
     {

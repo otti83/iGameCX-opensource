@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <TargetConditionals.h>
@@ -245,6 +246,7 @@ static void *egl_handle, *gles_handle, *gl4es_handle;
 static EGLDisplayT egl_display = EGL_NO_DISPLAY_;
 static EGLConfigT *egl_configs;
 static UINT egl_config_count;
+static UINT egl_srgb_first, egl_srgb_end;
 
 struct ios_gl_drawable;
 
@@ -255,6 +257,7 @@ static void ios_layer_owner_evict( struct ios_gl_drawable *keep, HWND incoming )
 static unsigned int ios_contexts_created;
 
 static void (*p_initialize_gl4es)( void );
+static void (*p_gl4es_set_error)( unsigned int error );
 static void *(*p_gl4es_GetProcAddress)( const char * );
 static BOOL gl4es_ready;
 
@@ -461,6 +464,7 @@ struct ios_gl_drawable
 {
     struct opengl_drawable base;
     EGLSurfaceT surface;
+    uint64_t last_swap;
     BOOL is_window;
     unsigned long long layer_lease;
     void *client_layer;
@@ -478,7 +482,7 @@ static const igx_host_presentation_v1 *ios_present_svc(void)
         igx_host_presentation_get_v1_fn get =
             (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
         const igx_host_presentation_v1 *t = get ? get() : NULL;
-        if (t && t->version >= 1 && t->struct_size >= sizeof(*t)) svc = t;
+        if (t && t->version >= 1 && t->struct_size >= IGX_PRESENTATION_BASE_SIZE) svc = t;
         resolved = 1;
     }
     return svc;
@@ -577,6 +581,7 @@ static BOOL ios_load_backend(void)
         return FALSE;
     }
     p_initialize_gl4es     = dlsym( gl4es_handle, "initialize_gl4es" );
+    p_gl4es_set_error = dlsym( gl4es_handle, "gl4es_igx_set_error" );
     p_gl4es_GetProcAddress = dlsym( gl4es_handle, "gl4es_GetProcAddress" );
     p_NewGLState      = dlsym( gl4es_handle, "NewGLState" );
     p_DeleteGLState   = dlsym( gl4es_handle, "DeleteGLState" );
@@ -616,11 +621,15 @@ static BOOL ios_open_display(void)
     EGLintT major = 0, minor = 0;
 
     {
-        static const char *features[] = { "allowRuntimeSamplerCompareMode", NULL };
+        const char *features[3] = { NULL };
         void *(*get_platform_display)( unsigned int, void *, const intptr_t * ) = dlsym( egl_handle, "eglGetPlatformDisplay" );
         const char *knob = getenv( "IGAMECX_ANGLE_RUNTIME_COMPARE" );
+        const char *swizzle = getenv( "IGAMECX_ANGLE_SWIZZLE" );
+        int count = 0;
 
-        if (get_platform_display && !(knob && knob[0] == '0'))
+        if (!(knob && knob[0] == '0')) features[count++] = "allowRuntimeSamplerCompareMode";
+        if (!(swizzle && swizzle[0] == '0')) features[count++] = "hasTextureSwizzle";
+        if (get_platform_display && count)
         {
             intptr_t attrs[] = { EGL_PLATFORM_ANGLE_TYPE_ANGLE_, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE_,
                                  0x3466 , (intptr_t)features, EGL_NONE_ };
@@ -668,16 +677,48 @@ static BOOL ios_collect_configs(void)
         ERR( "no ES2 window+pbuffer EGL configs, egl error %#x\n", egl.GetError() );
         return FALSE;
     }
-    if (!(egl_configs = calloc( count, sizeof(*egl_configs) ))) return FALSE;
-    if (!egl.ChooseConfig( egl_display, attrs, egl_configs, count, &count ) || count <= 0)
     {
-        free( egl_configs );
-        egl_configs = NULL;
-        return FALSE;
+        EGLintT any[] = { EGL_RENDERABLE_TYPE_, EGL_OPENGL_ES2_BIT_, EGL_SURFACE_TYPE_, EGL_WINDOW_BIT_ | EGL_PBUFFER_BIT_,
+                          0x3339 , -1 , EGL_NONE_ };
+        EGLintT all_count = 0, i, n = 0, pass;
+        const char *extensions = egl.QueryString( egl_display, 0x3055 );
+        BOOL srgb = extensions && strstr( extensions, "EGL_KHR_gl_colorspace" );
+        EGLConfigT *all;
+
+        if (!extensions || !strstr( extensions, "EGL_EXT_pixel_format_float" )) any[4] = EGL_NONE_;
+        if (!egl.ChooseConfig( egl_display, any, NULL, 0, &all_count ) || all_count <= 0) return FALSE;
+        if (!(all = calloc( all_count, sizeof(*all) ))) return FALSE;
+        if (!(egl_configs = calloc( 2 * all_count, sizeof(*egl_configs) )) ||
+            !egl.ChooseConfig( egl_display, any, all, all_count, &all_count ) || all_count <= 0)
+        {
+            free( all );
+            free( egl_configs );
+            egl_configs = NULL;
+            return FALSE;
+        }
+        for (pass = 0; pass < 3; pass++)
+        {
+            if (pass == 1) egl_srgb_first = n;
+            for (i = 0; i < all_count; i++)
+            {
+                EGLintT red = 0;
+                egl.GetConfigAttrib( egl_display, all[i], EGL_RED_SIZE_, &red );
+                if (pass == 0 ? red <= 8 : pass == 1 ? (srgb && red == 8) : red > 8) egl_configs[n++] = all[i];
+            }
+            if (pass == 1) egl_srgb_end = n;
+        }
+        free( all );
+        count = n;
     }
     egl_config_count = count;
     TRACE( "%u EGL configs usable as pixel formats\n", egl_config_count );
     return TRUE;
+}
+
+static const EGLintT *srgb_attribs_for_format( int format )
+{
+    static const EGLintT srgb[] = { 0x309D , 0x3089 , EGL_NONE_ };
+    return format > egl_srgb_first && format <= egl_srgb_end ? srgb : NULL;
 }
 
 static EGLConfigT config_for_format( int format )
@@ -1041,7 +1082,6 @@ static void *ios_gl_get_proc_address( const char *name )
         {
             const struct gl_dispatch_entry *entry = &gl_dispatch_table[mid];
             core = ios_core_resolve( name );
-            if (!proc && !core) return NULL;
             *entry->compat = proc ? proc : entry->none;
             *entry->core = core ? core : entry->none;
             return entry->entry;
@@ -1055,6 +1095,12 @@ static UINT ios_init_pixel_formats( UINT *onscreen_count )
 {
     *onscreen_count = egl_config_count;
     return egl_config_count;
+}
+
+static BOOL ios_core_accum_provided(void)
+{
+    const char *env = getenv( "IGAMECX_GL_LEGACY" );
+    return ios_core_enabled() && !(env && !strcmp( env, "gl4es" ));
 }
 
 static BOOL ios_describe_pixel_format( int format, struct wgl_pixel_format *desc )
@@ -1077,8 +1123,7 @@ static BOOL ios_describe_pixel_format( int format, struct wgl_pixel_format *desc
 
     pfd->nSize    = sizeof(*pfd);
     pfd->nVersion = 1;
-    pfd->dwFlags  = PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER |
-                    PFD_GENERIC_ACCELERATED | PFD_SWAP_EXCHANGE;
+    pfd->dwFlags  = PFD_SUPPORT_OPENGL | PFD_DRAW_TO_WINDOW | PFD_DOUBLEBUFFER | PFD_SWAP_EXCHANGE;
     pfd->iPixelType   = PFD_TYPE_RGBA;
     pfd->cColorBits   = red + green + blue;
     pfd->cRedBits     = red;
@@ -1092,10 +1137,23 @@ static BOOL ios_describe_pixel_format( int format, struct wgl_pixel_format *desc
     pfd->cDepthBits   = depth;
     pfd->cStencilBits = stencil;
     pfd->iLayerType   = PFD_MAIN_PLANE;
+    if (ios_core_accum_provided())
+    {
+        pfd->cAccumBits = 64;
+        pfd->cAccumRedBits = pfd->cAccumGreenBits = pfd->cAccumBlueBits = pfd->cAccumAlphaBits = 16;
+    }
 
     desc->swap_method     = WGL_SWAP_EXCHANGE_ARB;
     desc->pixel_type      = WGL_TYPE_RGBA_ARB;
     desc->draw_to_pbuffer = TRUE;
+    desc->bind_to_texture_rgb = desc->bind_to_texture_rectangle_rgb = TRUE;
+    desc->bind_to_texture_rgba = desc->bind_to_texture_rectangle_rgba = alpha != 0;
+    desc->framebuffer_srgb_capable = srgb_attribs_for_format( format ) != NULL;
+    if (red == 16)
+    {
+        desc->pixel_type = 0x21A0;
+        desc->float_components = TRUE;
+    }
     desc->max_pbuffer_pixels = 16384 * 16384;
     desc->max_pbuffer_width  = 16384;
     desc->max_pbuffer_height = 16384;
@@ -1108,7 +1166,7 @@ static BOOL ios_describe_pixel_format( int format, struct wgl_pixel_format *desc
 static void ios_init_extensions( struct opengl_funcs *funcs, BOOLEAN extensions[GL_EXTENSION_COUNT] )
 {
     (void)funcs;
-    (void)extensions;
+    if (ios_core_enabled()) extensions[WGL_EXT_create_context_es2_profile] = TRUE;
 }
 
 static void *ios_resolve_metal_layer(void)
@@ -1286,7 +1344,7 @@ static BOOL ios_gl_surface_create( struct client_surface *client, int format,
 
     gl->native_layer = layer;
     gl->surface = ios_create_window_surface( config,
-                                           (EGLNativeWindowTypeT)layer, NULL );
+                                           (EGLNativeWindowTypeT)layer, srgb_attribs_for_format( format ) );
 
     if (!gl->surface)
     {
@@ -1297,7 +1355,7 @@ static BOOL ios_gl_surface_create( struct client_surface *client, int format,
         {
             ios_layer_owner_evict( gl, hwnd );
             gl->surface = ios_create_window_surface( config,
-                                                   (EGLNativeWindowTypeT)layer, NULL );
+                                                   (EGLNativeWindowTypeT)layer, srgb_attribs_for_format( format ) );
             if (!gl->surface)
                 ERR( "eglCreateWindowSurface still failed after taking the layer, egl error %#x\n",
                      egl.GetError() );
@@ -1355,6 +1413,18 @@ static BOOL ios_gl_surface_create( struct client_surface *client, int format,
 
 static void ios_retire_context( void *ctx );
 
+static EGLContextT ios_create_context( EGLConfigT config, EGLContextT share, const EGLintT *attribs )
+{
+    static int no_config = -1;
+
+    if (no_config < 0)
+    {
+        const char *extensions = egl.QueryString( egl_display, 0x3055 );
+        no_config = extensions && strstr( extensions, "EGL_KHR_no_config_context" );
+    }
+    return egl.CreateContext( egl_display, no_config ? (EGLConfigT)0 : config, share, attribs );
+}
+
 static struct opengl_context *ios_context_create( const struct opengl_context_attrs *attrs, struct opengl_context *share )
 {
     int format = attrs->format;
@@ -1364,11 +1434,31 @@ static struct opengl_context *ios_context_create( const struct opengl_context_at
     int profile_mask = attrs->profile;
     struct opengl_context *context;
     EGLContextT ctx;
+    BOOL compat, gles = !!(profile_mask & 4 );
 
     if (!config) return NULL;
 
-    if (ios_core_enabled() && major == 3 && minor <= 3 && !(profile_mask & 2 ) &&
-        (minor >= 2 || (attrs->flags & 2 )))
+    if (gles)
+    {
+        if (!ios_core_enabled() || !(major == 2 || (major == 3 && !minor)))
+        {
+            ERR( "REFUSED OpenGL ES %d.%d: OpenGL ES 2.0 and 3.0 are provided\n", major, minor );
+            return NULL;
+        }
+        major = 3;
+        minor = 0;
+        profile_mask = 1;
+    }
+    {
+        const char *env = getenv( "IGAMECX_GL_LEGACY" );
+        compat = ios_core_enabled() && !(profile_mask & 1 ) && !(attrs->flags & 2 ) &&
+                 (((profile_mask & 2) && (major == 3 || (major == 4 && minor <= 1))) ||
+                  (major < 3 && !(env && !strcmp( env, "gl4es" ))));
+        if (compat && major < 3) { major = 4; minor = 1; }
+    }
+    if (ios_core_enabled() && (compat || gles || (!(profile_mask & 2) &&
+        ((major == 3 && minor <= 3 && (minor >= 2 || (attrs->flags & 2 ))) ||
+         (major == 4 && (minor <= 1 || (minor == 2 && ios_core_load() && cs_available())))))))
     {
         struct ios_gl_state *share_state = NULL, *state;
         struct ios_core_share *group = NULL;
@@ -1391,7 +1481,7 @@ static struct opengl_context *ios_context_create( const struct opengl_context_at
         if (!group && (group = ios_core_share_create())) group->refs = 1;
         if (!group) return NULL;
         ctx_attribs[1] = 3;
-        if (!(ctx = egl.CreateContext( egl_display, config, share ? share->host_context : EGL_NO_CONTEXT_, ctx_attribs )))
+        if (!(ctx = ios_create_context( config, share ? share->host_context : EGL_NO_CONTEXT_, ctx_attribs )))
         {
             ERR( "eglCreateContext (OpenGL ES 3.0, for OpenGL %d.%d core) failed, egl error %#x\n", major, minor, egl.GetError() );
             ios_core_share_release( group );
@@ -1399,9 +1489,16 @@ static struct opengl_context *ios_context_create( const struct opengl_context_at
         }
         context = calloc( 1, sizeof(*context) );
         state = calloc( 1, sizeof(*state) );
-        core = ios_core_create( attrs->flags & 3, group );
+        core = ios_core_create( major, minor, attrs->flags & 3, group );
+        if (core) core->gles = gles;
         ios_core_share_release( group );
         if (!context || !state || !core)
+        {
+            egl.DestroyContext( egl_display, ctx );
+            free( context ); free( state ); ios_core_destroy( core );
+            return NULL;
+        }
+        if (compat && (!cf_load() || !(core->compat = cf_create())))
         {
             egl.DestroyContext( egl_display, ctx );
             free( context ); free( state ); ios_core_destroy( core );
@@ -1433,7 +1530,7 @@ static struct opengl_context *ios_context_create( const struct opengl_context_at
         return NULL;
     }
 
-    if (!(ctx = egl.CreateContext( egl_display, config, share ? share->host_context : EGL_NO_CONTEXT_, ctx_attribs )))
+    if (!(ctx = ios_create_context( config, share ? share->host_context : EGL_NO_CONTEXT_, ctx_attribs )))
     {
         ERR( "eglCreateContext failed, egl error %#x\n", egl.GetError() );
         return NULL;
@@ -1641,31 +1738,6 @@ static BOOL ios_context_activate( struct opengl_context *context, struct opengl_
         ios_core = NULL;
     }
 
-    if (private && !gl4es_ready)
-    {
-        const char *lie1, *lie2, *ver;
-        const GLubyte *(*get_string)( GLenum );
-
-        p_initialize_gl4es();
-        gl4es_ready = TRUE;
-        if (p_ActivateGLState) p_ActivateGLState( NULL );
-        TRACE( "gl4es initialised on the current ES2 context\n" );
-
-        if ((lie1 = getenv( "LIBGL_GL" )))
-            ERR( "LIBGL_GL=%s is set. gl4es changes only the GL_VERSION STRING for it; the "
-                 "implementation stays 2.1 and GL_SHADING_LANGUAGE_VERSION goes empty. This "
-                 "run is advertising a version it does not honour (GL_SURFACE_LEDGER), and "
-                 "P6-166 measured that it re-arms an out-of-bounds write.\n", lie1 );
-        if ((lie2 = getenv( "LIBGL_VERSION" )))
-            ERR( "LIBGL_VERSION=%s is set -- same defect as LIBGL_GL above.\n", lie2 );
-
-        if ((get_string = (void *)p_gl4es_GetProcAddress( "glGetString" )) &&
-            (ver = (const char *)get_string( GL_VERSION )) && strncmp( ver, "2.1", 3 ))
-            ERR( "gl4es reports GL_VERSION \"%s\", which does not begin with 2.1. This driver "
-                 "provides gl4es on an ES2 context and refuses every request above 2.1 "
-                 "(ios_context_create); a different string here means the two disagree and a "
-                 "title will be told it can do something this stack will not do.\n", ver );
-    }
     if (gl4es_ready && p_NewGLState)
     {
         struct ios_gl_state *state, *share_state;
@@ -1718,12 +1790,13 @@ static BOOL ios_pbuffer_create( HDC hdc, int format, SIZE size, BOOL largest, GL
                                 GLenum texture_target, GLint max_level, struct opengl_drawable **drawable )
 {
     EGLConfigT config = config_for_format( format );
-    EGLintT attribs[] = { EGL_WIDTH_, size.cx, EGL_HEIGHT_, size.cy, EGL_NONE_ };
+    EGLintT attribs[] = { EGL_WIDTH_, size.cx, EGL_HEIGHT_, size.cy, EGL_NONE_, EGL_NONE_, EGL_NONE_ };
     struct ios_gl_drawable *gl;
 
     TRACE( "hdc %p, format %d, size %s\n", hdc, format, debugstr_size( &size ) );
 
     if (!config) return FALSE;
+    if (srgb_attribs_for_format( format )) memcpy( attribs + 4, srgb_attribs_for_format( format ), 3 * sizeof(*attribs) );
     if (!(gl = opengl_drawable_create( &ios_pbuffer_funcs, format, NULL, &size ))) return FALSE;
     if (!(gl->surface = ios_own_surface( egl.CreatePbufferSurface( egl_display, config, attribs ) )))
     {
@@ -2843,6 +2916,18 @@ static BOOL ios_drawable_swap( struct opengl_drawable *base )
     if (base->client) client_surface_present( base->client );
     ++swaps;
     if (interval && (swaps % (unsigned int)interval) == 0) ios_swap_probe( gl, swaps );
+    if (base->interval != INT_MIN && base->interval)
+    {
+        uint64_t step = (uint64_t)abs( base->interval ) * 16666667u, now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+        uint64_t due = gl->last_swap + step;
+
+        if (gl->last_swap && now < due)
+        {
+            usleep( (due - now) / 1000 );
+            gl->last_swap = due;
+        }
+        else gl->last_swap = gl->last_swap && now - due < step ? due : now;
+    }
     pending = ios_cf_prepare(gl);
     result = egl.SwapBuffers( egl_display, gl->surface ) ? TRUE : FALSE;
     if (result && gl->present_token && IGX_PRESENTATION_HAS( ios_present_svc(), presented ))
@@ -2966,7 +3051,46 @@ static const struct opengl_driver_funcs ios_opengl_driver_funcs =
     .p_context_activate      = ios_context_activate,
     .p_pbuffer_create        = ios_pbuffer_create,
     .context_format          = TRUE,
+    .bind_in_context         = TRUE,
 };
+
+static BOOL ios_init_gl4es(void)
+{
+    EGLintT ctx_attribs[] = { EGL_CONTEXT_CLIENT_VERSION_, 2, EGL_NONE_ };
+    EGLintT surf_attribs[] = { EGL_WIDTH_, 1, EGL_HEIGHT_, 1, EGL_NONE_ };
+    EGLContextT ctx, prev = p_eglGetCurrentContext ? p_eglGetCurrentContext() : EGL_NO_CONTEXT_;
+    EGLSurfaceT prev_draw = egl.GetCurrentSurface( EGL_DRAW_ ), prev_read = egl.GetCurrentSurface( EGL_READ_ ), surface;
+    const char *lie1, *lie2, *ver;
+    const GLubyte *(*get_string)( GLenum );
+    EGLConfigT config = config_for_format( 1 );
+    BOOL ok = FALSE;
+
+    if (!(ctx = egl.CreateContext( egl_display, config, EGL_NO_CONTEXT_, ctx_attribs )))
+    {
+        ERR( "eglCreateContext (gl4es initialisation) failed, egl error %#x\n", egl.GetError() );
+        return FALSE;
+    }
+    surface = egl.CreatePbufferSurface( egl_display, config, surf_attribs );
+    if (surface && egl.MakeCurrent( egl_display, surface, surface, ctx ))
+    {
+        p_initialize_gl4es();
+        if (p_ActivateGLState) p_ActivateGLState( NULL );
+        gl4es_ready = ok = TRUE;
+
+        if ((lie1 = getenv( "LIBGL_GL" )))
+            ERR( "LIBGL_GL=%s is set. gl4es changes only the GL_VERSION string for it; the implementation stays 2.1\n", lie1 );
+        if ((lie2 = getenv( "LIBGL_VERSION" )))
+            ERR( "LIBGL_VERSION=%s is set -- same defect as LIBGL_GL above.\n", lie2 );
+        if ((get_string = (void *)p_gl4es_GetProcAddress( "glGetString" )) &&
+            (ver = (const char *)get_string( GL_VERSION )) && strncmp( ver, "2.1", 3 ))
+            ERR( "gl4es reports GL_VERSION \"%s\", which does not begin with 2.1\n", ver );
+        egl.MakeCurrent( egl_display, prev_draw, prev_read, prev );
+    }
+    else ERR( "no surface for the gl4es initialisation, egl error %#x\n", egl.GetError() );
+    if (surface) egl.DestroySurface( egl_display, surface );
+    egl.DestroyContext( egl_display, ctx );
+    return ok;
+}
 
 UINT IOS_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs,
                      const struct opengl_driver_funcs **driver_funcs )
@@ -2986,7 +3110,7 @@ UINT IOS_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs,
         return STATUS_NOT_IMPLEMENTED;
     }
 
-    if (!ios_load_backend() || !ios_open_display() || !ios_collect_configs())
+    if (!ios_load_backend() || !ios_open_display() || !ios_collect_configs() || !ios_init_gl4es())
     {
         ERR( "desktop OpenGL backend unavailable on this lane; falling back to the null driver\n" );
         return STATUS_NOT_SUPPORTED;

@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#ifndef HAVE_FFMPEG
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1536,3 +1538,5 @@ static void wg_stepper_init(WgStepper *stepper)
 
     GST_DEBUG("Created new stepper element %"GST_PTR_FORMAT, stepper);
 }
+
+#endif

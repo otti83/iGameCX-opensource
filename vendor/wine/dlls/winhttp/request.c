@@ -98,6 +98,12 @@ static void reset_data_stream( struct request *request )
     request->read.pos = request->read.size = 0;
 }
 
+static DWORD receive_data( struct netconn *conn, void *buf, size_t len, int flags, int *received )
+{
+    DWORD ret = netconn_recv( conn, buf, len, flags, received );
+    return ret == WSAETIMEDOUT ? ERROR_WINHTTP_TIMEOUT : ret;
+}
+
 static BOOL netconn_end_of_data( struct data_stream *stream, struct request *request )
 {
     return request->content_read == request->content_length || !netconn_is_valid( request->netconn );
@@ -121,7 +127,7 @@ static DWORD netconn_fill_buffer( struct data_stream *stream, struct request *re
 
     if (to_read > buf->size && netconn_is_valid( request->netconn ))
     {
-        if (!(ret = netconn_recv( request->netconn, buf->buf + buf->size, to_read, 0, &received )))
+        if (!(ret = receive_data( request->netconn, buf->buf + buf->size, to_read, 0, &received )))
         {
             if (!received) request->content_length = request->content_read;
             buf->size += received;
@@ -225,7 +231,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
             case CHUNKED_STREAM_STATE_READING_CHUNK_SIZE:
             case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_DATA:
                 chunked_stream->buf.pos = 0;
-                ret = netconn_recv( request->netconn, chunked_stream->buf.buf, sizeof(chunked_stream->buf.buf), 0,
+                ret = receive_data( request->netconn, chunked_stream->buf.buf, sizeof(chunked_stream->buf.buf), 0,
                                     &read_bytes );
                 if (ret == ERROR_SUCCESS)
                     chunked_stream->buf.size += read_bytes;
@@ -287,7 +293,7 @@ static DWORD chunked_fill_buffer( struct data_stream *stream, struct request *re
             }
             else
             {
-                ret = netconn_recv( request->netconn, buf->buf + offset, read_bytes, 0, (int *)&read_bytes );
+                ret = receive_data( request->netconn, buf->buf + offset, read_bytes, 0, (int *)&read_bytes );
                 if (ret != ERROR_SUCCESS)
                 {
                     continue_read = FALSE;
@@ -2861,7 +2867,7 @@ static DWORD read_more_data( struct request *request )
     }
     max_len = sizeof(request->read.buf) - request->read.size;
 
-    ret = netconn_recv( request->netconn, request->read.buf + request->read.size, max_len, 0, &len );
+    ret = receive_data( request->netconn, request->read.buf + request->read.size, max_len, 0, &len );
 
     request->reply_len += len;
     request->read.size += len;

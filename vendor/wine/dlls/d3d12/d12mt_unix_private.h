@@ -34,6 +34,7 @@ struct d12mt_fence_signal_params;
 struct d12mt_fence_wait_params;
 struct d12mt_resource_map_params;
 struct d12mt_resource_unmap_params;
+struct d12mt_resource_subresource_params;
 struct d12mt_resource_get_gpu_va_params;
 struct d12mt_resource_get_desc_params;
 struct d12mt_resource_get_heap_properties_params;
@@ -139,6 +140,8 @@ void igx_d12mt_op_fence_signal( struct d12mt_fence_signal_params *p );
 void igx_d12mt_op_fence_wait( struct d12mt_fence_wait_params *p );
 void igx_d12mt_op_resource_map( struct d12mt_resource_map_params *p );
 void igx_d12mt_op_resource_unmap( struct d12mt_resource_unmap_params *p );
+void igx_d12mt_op_resource_write_subresource( struct d12mt_resource_subresource_params *p );
+void igx_d12mt_op_resource_read_subresource( struct d12mt_resource_subresource_params *p );
 void igx_d12mt_op_resource_get_gpu_va( struct d12mt_resource_get_gpu_va_params *p );
 void igx_d12mt_op_resource_get_desc( struct d12mt_resource_get_desc_params *p );
 void igx_d12mt_op_resource_get_heap_properties( struct d12mt_resource_get_heap_properties_params *p );
@@ -179,6 +182,7 @@ void igx_d12mt_op_list_ia_set_vertex_buffers( struct d12mt_list_ia_set_vertex_bu
 void igx_d12mt_op_list_ia_set_index_buffer( struct d12mt_list_ia_set_index_buffer_params *p );
 void igx_d12mt_op_list_draw_instanced( struct d12mt_list_draw_instanced_params *p );
 void igx_d12mt_op_list_draw_indexed_instanced( struct d12mt_list_draw_indexed_params *p );
+void igx_d12mt_op_list_barrier( struct d12mt_list_barrier_params *p );
 void igx_d12mt_op_list_resource_barrier( struct d12mt_list_resource_barrier_params *p );
 void igx_d12mt_op_list_copy_resource( struct d12mt_list_copy_resource_params *p );
 void igx_d12mt_op_list_copy_texture_region( struct d12mt_list_copy_texture_region_params *p );
@@ -217,5 +221,17 @@ void igx_d12mt_op_list_fe_meta_copy_buffer(struct d12mt_list_fe_meta_copy_buffer
 
 struct d12mt_list_fe_meta_copy_texture_params;
 void igx_d12mt_op_list_fe_meta_copy_texture(struct d12mt_list_fe_meta_copy_texture_params *p);
+struct d12mt_create_reserved_resource_params;
+void igx_d12mt_op_device_create_reserved_resource( struct d12mt_create_reserved_resource_params *p );
+void igx_d12mt_op_device_open_shared_surface( struct d12mt_open_shared_surface_params *p );
+struct d12mt_get_resource_tiling_params;
+void igx_d12mt_op_device_get_resource_tiling( struct d12mt_get_resource_tiling_params *p );
+struct d12mt_update_tile_mappings_params;
+void igx_d12mt_op_queue_update_tile_mappings( struct d12mt_update_tile_mappings_params *p );
+struct d12mt_copy_tile_mappings_params;
+void igx_d12mt_op_queue_copy_tile_mappings( struct d12mt_copy_tile_mappings_params *p );
+struct d12mt_list_copy_tiles_params;
+void igx_d12mt_op_list_copy_tiles( struct d12mt_list_copy_tiles_params *p );
+extern void igx_d12mt_op_swapchain_display( struct d12mt_swapchain_display_params *p );
 
 #endif

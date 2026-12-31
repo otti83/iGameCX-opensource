@@ -111,6 +111,8 @@ D12MT_ENTRY( d12mt_unix_fence_get_completed_value, igx_d12mt_op_fence_get_comple
 D12MT_ENTRY( d12mt_unix_fence_wait, igx_d12mt_op_fence_wait, d12mt_fence_wait_params )
 D12MT_ENTRY( d12mt_unix_resource_map, igx_d12mt_op_resource_map, d12mt_resource_map_params )
 D12MT_ENTRY( d12mt_unix_resource_unmap, igx_d12mt_op_resource_unmap, d12mt_resource_unmap_params )
+D12MT_ENTRY( d12mt_unix_resource_write_subresource, igx_d12mt_op_resource_write_subresource, d12mt_resource_subresource_params )
+D12MT_ENTRY( d12mt_unix_resource_read_subresource, igx_d12mt_op_resource_read_subresource, d12mt_resource_subresource_params )
 D12MT_ENTRY( d12mt_unix_resource_get_gpu_va, igx_d12mt_op_resource_get_gpu_va, d12mt_resource_get_gpu_va_params )
 D12MT_ENTRY( d12mt_unix_resource_get_desc, igx_d12mt_op_resource_get_desc, d12mt_resource_get_desc_params )
 D12MT_ENTRY( d12mt_unix_allocator_reset, igx_d12mt_op_allocator_reset, d12mt_allocator_reset_params )
@@ -199,6 +201,16 @@ D12MT_ENTRY( d12mt_unix_list_fe_so_overflow, igx_d12mt_op_list_fe_so_overflow, d
 D12MT_ENTRY( d12mt_unix_list_fe_meta_dispatch, igx_d12mt_op_list_fe_meta_dispatch, d12mt_list_fe_meta_dispatch_params )
 D12MT_ENTRY( d12mt_unix_queue_get_clock_calibration, igx_d12mt_op_queue_get_clock_calibration, d12mt_queue_get_clock_calibration_params )
 D12MT_ENTRY( d12mt_unix_device_get_custom_heap_properties, igx_d12mt_op_device_get_custom_heap_properties, d12mt_device_get_custom_heap_properties_params )
+
+D12MT_ENTRY( d12mt_unix_list_barrier, igx_d12mt_op_list_barrier, d12mt_list_barrier_params )
+
+D12MT_ENTRY( d12mt_unix_device_create_reserved_resource, igx_d12mt_op_device_create_reserved_resource, d12mt_create_reserved_resource_params )
+D12MT_ENTRY( d12mt_unix_device_get_resource_tiling, igx_d12mt_op_device_get_resource_tiling, d12mt_get_resource_tiling_params )
+D12MT_ENTRY( d12mt_unix_queue_update_tile_mappings, igx_d12mt_op_queue_update_tile_mappings, d12mt_update_tile_mappings_params )
+D12MT_ENTRY( d12mt_unix_queue_copy_tile_mappings, igx_d12mt_op_queue_copy_tile_mappings, d12mt_copy_tile_mappings_params )
+D12MT_ENTRY( d12mt_unix_list_copy_tiles, igx_d12mt_op_list_copy_tiles, d12mt_list_copy_tiles_params )
+D12MT_ENTRY( d12mt_unix_swapchain_display, igx_d12mt_op_swapchain_display, d12mt_swapchain_display_params )
+D12MT_ENTRY( d12mt_unix_device_open_shared_surface, igx_d12mt_op_device_open_shared_surface, d12mt_open_shared_surface_params )
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
@@ -327,6 +339,16 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     d12mt_unix_list_fe_meta_dispatch,
     d12mt_unix_queue_get_clock_calibration,
     d12mt_unix_device_get_custom_heap_properties,
+    d12mt_unix_resource_write_subresource,
+    d12mt_unix_resource_read_subresource,
+    d12mt_unix_list_barrier,
+    d12mt_unix_device_create_reserved_resource,
+    d12mt_unix_device_get_resource_tiling,
+    d12mt_unix_queue_update_tile_mappings,
+    d12mt_unix_queue_copy_tile_mappings,
+    d12mt_unix_list_copy_tiles,
+    d12mt_unix_swapchain_display,
+    d12mt_unix_device_open_shared_surface,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_d12mt_funcs_count );
@@ -465,6 +487,16 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     d12mt_unix_list_fe_meta_dispatch,
     d12mt_unix_queue_get_clock_calibration,
     d12mt_unix_device_get_custom_heap_properties,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    wow64_not_converted ,
+    d12mt_unix_swapchain_display ,
+    d12mt_unix_device_open_shared_surface ,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_d12mt_funcs_count );

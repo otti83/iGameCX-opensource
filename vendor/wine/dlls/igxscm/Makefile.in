@@ -1,0 +1,10 @@
+MODULE    = igxscm.dll
+PARENTSRC = ../../programs/services
+IMPORTS   = rpcrt4 advapi32 userenv setupapi
+EXTRADEFS = -DIGX_SCM_DLL
+
+SOURCES = \
+	rpc.c \
+	services.c \
+	svcctl.idl \
+	utils.c

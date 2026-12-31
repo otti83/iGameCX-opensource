@@ -1346,7 +1346,11 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
     return 0;
 }
 
+#ifdef IGX_SCM_DLL
+static DWORD scm_run(void)
+#else
 int __cdecl main(int argc, char *argv[])
+#endif
 {
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit;
@@ -1387,6 +1391,12 @@ int __cdecl main(int argc, char *argv[])
         return err;
     if ((err = RPC_Init()) == ERROR_SUCCESS)
     {
+#ifdef IGX_SCM_DLL
+        process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
+        CloseHandle(process_monitor_thread);
+        SetEvent(started_event);
+        return ERROR_SUCCESS;
+#endif
         scmdatabase_autostart_services(active_database);
         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
         SetEvent(started_event);
@@ -1408,3 +1418,10 @@ int __cdecl main(int argc, char *argv[])
     WINE_TRACE("services.exe exited with code %ld\n", err);
     return err;
 }
+
+#ifdef IGX_SCM_DLL
+DWORD __cdecl __wine_igx_start_scm(void)
+{
+    return scm_run();
+}
+#endif

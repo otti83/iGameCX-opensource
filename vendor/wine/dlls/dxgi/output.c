@@ -738,6 +738,19 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_GetDesc1(IDXGIOutput6 *iface,
         desc->Rotation = base.Rotation;
         desc->Monitor = base.Monitor;
         desc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        desc->BitsPerColor = 8;
+        if (output->adapter->factory->d12mt_snapshot.reserved > 1000)
+        {
+            float peak = output->adapter->factory->d12mt_snapshot.reserved / 10.0f;
+
+            desc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            desc->BitsPerColor = 10;
+            desc->RedPrimary[0] = 0.680f;   desc->RedPrimary[1] = 0.320f;
+            desc->GreenPrimary[0] = 0.265f; desc->GreenPrimary[1] = 0.690f;
+            desc->BluePrimary[0] = 0.150f;  desc->BluePrimary[1] = 0.060f;
+            desc->WhitePoint[0] = 0.3127f;  desc->WhitePoint[1] = 0.3290f;
+            desc->MaxLuminance = desc->MaxFullFrameLuminance = peak;
+        }
         return S_OK;
     }
 

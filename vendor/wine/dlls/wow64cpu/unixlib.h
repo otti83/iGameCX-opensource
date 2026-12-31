@@ -17,6 +17,9 @@ enum igx_wow64_event
     IGX_EVENT_EXIT,
 };
 
+#define IGX_DIRECT_RUNNING 1
+#define IGX_DIRECT_DONE    2
+
 struct igx_wow64_process_init
 {
     ULONG   bop_syscall;
@@ -39,6 +42,8 @@ struct igx_wow64_run
 
     ULONG   stop_eip, stop_esp;
     ULONG   resume_eip, resume_esp;
+
+    ULONG   direct;
 
     ULONG   syscall_nr;
     ULONG64 args;

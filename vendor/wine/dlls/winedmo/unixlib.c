@@ -67,7 +67,7 @@ int64_t unix_seek_callback( void *opaque, int64_t offset, int whence )
 
 static int stream_context_read( struct stream_context *context )
 {
-    struct read_callback_params params = {.dispatch = {.callback = read_callback}, .context = (UINT_PTR)context};
+    struct read_callback_params params = {.dispatch = {.callback = read_callback}, .context = host_to_client( context )};
     void *ret_ptr;
     ULONG ret_len;
     int status;
@@ -179,8 +179,8 @@ static NTSTATUS wow64_demuxer_create( void *arg )
     struct demuxer_create_params params;
     NTSTATUS status;
 
-    params.url = UintToPtr( params32->url );
-    params.context = UintToPtr( params32->context );
+    params.url = igamecx_guest_to_host32( params32->url );
+    params.context = igamecx_guest_to_host32( params32->context );
     if ((status = demuxer_create( &params ))) return status;
     params32->demuxer = params.demuxer;
     memcpy( params32->mime_type, params.mime_type, 256 );
@@ -202,7 +202,7 @@ static NTSTATUS wow64_demuxer_destroy( void *arg )
 
     params.demuxer = params32->demuxer;
     if ((status = demuxer_destroy( &params ))) return status;
-    params32->context = PtrToUint( params.context );
+    params32->context = host_to_client( params.context );
 
     return status;
 }

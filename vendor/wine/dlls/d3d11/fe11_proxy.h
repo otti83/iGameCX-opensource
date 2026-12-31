@@ -9,4 +9,8 @@ BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *adapter, D3D_DRIVER_TYPE d
         ID3D11Device **device_out, D3D_FEATURE_LEVEL *obtained_fl,
         ID3D11DeviceContext **immediate_context, HRESULT *hr );
 
+BOOL igamecx_d3d11on12_create_device( IUnknown *device, UINT flags, const D3D_FEATURE_LEVEL *feature_levels,
+        UINT levels, IUnknown *const *queues, UINT queue_count, UINT node_mask, ID3D11Device **device_out,
+        ID3D11DeviceContext **immediate_context, D3D_FEATURE_LEVEL *obtained_fl, HRESULT *hr );
+
 #endif

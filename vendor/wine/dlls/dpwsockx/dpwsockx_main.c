@@ -23,7 +23,9 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winsock2.h"
+#include "ws2tcpip.h"
 #include "dpwsockx_dll.h"
+#include "dplobby.h"
 #include "wine/debug.h"
 #include "dplay.h"
 #include "wine/dplaysp.h"
@@ -94,10 +96,37 @@ static HRESULT DPWS_BindToFreePort( SOCKET sock, SOCKADDR_IN *addr, int startPor
     return DPERR_UNAVAILABLE;
 }
 
+static BOOL DPWS_Connect( SOCKET sock, const SOCKADDR_IN *addr, DWORD timeout )
+{
+    struct timeval tv = { timeout / 1000, (timeout % 1000) * 1000 };
+    u_long nonblocking = 1;
+    fd_set writable, failed;
+
+    ioctlsocket( sock, FIONBIO, &nonblocking );
+    if ( connect( sock, (const SOCKADDR *)addr, sizeof( *addr ) ) )
+    {
+        if ( WSAGetLastError() != WSAEWOULDBLOCK )
+            return FALSE;
+        FD_ZERO( &writable );
+        FD_ZERO( &failed );
+        FD_SET( sock, &writable );
+        FD_SET( sock, &failed );
+        if ( select( 0, NULL, &writable, &failed, &tv ) <= 0 || !FD_ISSET( sock, &writable ) )
+            return FALSE;
+    }
+    nonblocking = 0;
+    ioctlsocket( sock, FIONBIO, &nonblocking );
+    setsockopt( sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof( timeout ) );
+    return TRUE;
+}
+
+#define DPWS_MAX_IN_CONNECTIONS 64
+
 static void DPWS_RemoveInConnection( DPWS_IN_CONNECTION *connection )
 {
     list_remove( &connection->entry );
-    closesocket( connection->tcpSock );
+    if ( connection->tcpSock != INVALID_SOCKET )
+        closesocket( connection->tcpSock );
     free( connection->buffer );
     free( connection );
 }
@@ -214,8 +243,8 @@ static void DPWS_MessageBodyReceiveCompleted( DPWS_IN_CONNECTION *connection )
     int messageBodySize;
     int messageSize;
 
-    if ( connection->header.SockAddr.sin_addr.s_addr == INADDR_ANY )
-        connection->header.SockAddr.sin_addr = connection->addr.sin_addr;
+    connection->header.SockAddr.sin_addr = connection->addr.sin_addr;
+    connection->active = TRUE;
 
     messageSize = DPSP_MSG_SIZE( connection->header.mixed );
     messageBodySize = messageSize - sizeof( DPSP_MSG_HEADER );
@@ -231,6 +260,8 @@ static void DPWS_MessageBodyReceiveCompleted( DPWS_IN_CONNECTION *connection )
     }
 }
 
+static void DPWS_UdpReceive( DPWS_DATA *dpwsData );
+
 static void WINAPI DPWS_UdpReceiveCompleted( DWORD error, DWORD transferred,
                                              WSAOVERLAPPED *overlapped, DWORD flags )
 {
@@ -239,9 +270,12 @@ static void WINAPI DPWS_UdpReceiveCompleted( DWORD error, DWORD transferred,
     int messageBodySize;
     char *messageBody;
 
+    if ( error == ERROR_OPERATION_ABORTED )
+        return;
     if ( error != ERROR_SUCCESS )
     {
-        ERR( "WSARecv() failed\n" );
+        WARN( "WSARecv() failed %lu\n", error );
+        DPWS_UdpReceive( dpwsData );
         return;
     }
 
@@ -261,12 +295,14 @@ static void WINAPI DPWS_UdpReceiveCompleted( DWORD error, DWORD transferred,
 
             if ( messageSize < sizeof( DPSP_MSG_HEADER ))
             {
-                ERR( "message is too short: %d\n", messageSize );
+                WARN( "message is too short: %d\n", messageSize );
+                DPWS_UdpReceive( dpwsData );
                 return;
             }
             if ( messageSize > transferred )
             {
-                ERR( "truncated message\n" );
+                WARN( "truncated message\n" );
+                DPWS_UdpReceive( dpwsData );
                 return;
             }
 
@@ -275,42 +311,133 @@ static void WINAPI DPWS_UdpReceiveCompleted( DWORD error, DWORD transferred,
         }
     }
 
+    if ( header )
+    {
+        header->SockAddr.sin_family = AF_INET;
+        header->SockAddr.sin_addr = dpwsData->udpFrom.sin_addr;
+    }
     IDirectPlaySP_HandleMessage( dpwsData->lpISP, messageBody, messageBodySize, header );
 
-    if ( SOCKET_ERROR == WSARecv( dpwsData->udpSock, &dpwsData->wsaBuffer, 1, &transferred, &flags,
-                                  &dpwsData->overlapped, DPWS_UdpReceiveCompleted ) )
+    DPWS_UdpReceive( dpwsData );
+}
+
+static void DPWS_UdpReceive( DPWS_DATA *dpwsData )
+{
+    DWORD transferred, flags;
+    int i, error;
+
+    for ( i = 0; i < 64; i++ )
     {
-        if ( WSAGetLastError() != WSA_IO_PENDING )
-        {
-            ERR( "WSARecv() failed\n" );
+        flags = 0;
+        dpwsData->udpFromSize = sizeof( dpwsData->udpFrom );
+        memset( &dpwsData->overlapped, 0, sizeof( dpwsData->overlapped ) );
+        dpwsData->overlapped.hEvent = (HANDLE)dpwsData;
+        if ( !WSARecvFrom( dpwsData->udpSock, &dpwsData->wsaBuffer, 1, &transferred, &flags,
+                           (SOCKADDR *)&dpwsData->udpFrom, &dpwsData->udpFromSize,
+                           &dpwsData->overlapped, DPWS_UdpReceiveCompleted ) )
             return;
-        }
+        error = WSAGetLastError();
+        if ( error == WSA_IO_PENDING )
+            return;
+        if ( error == WSAEMSGSIZE )
+            return;
+        if ( error != WSAECONNRESET )
+            break;
     }
+    ERR( "WSARecvFrom() failed %d\n", WSAGetLastError() );
+}
+
+static void DPWS_NameServerReceive( DPWS_DATA *dpwsData );
+
+static void WINAPI DPWS_NameServerReceiveCompleted( DWORD error, DWORD transferred,
+                                                    WSAOVERLAPPED *overlapped, DWORD flags )
+{
+    DPWS_DATA *dpwsData = (DPWS_DATA *)overlapped->hEvent;
+    DPSP_MSG_HEADER *header = (DPSP_MSG_HEADER *)dpwsData->nsBuffer;
+
+    if ( error == ERROR_OPERATION_ABORTED || error == WSA_OPERATION_ABORTED )
+        return;
+
+    if ( !error && transferred >= sizeof( *header ) + sizeof( DWORD )
+         && DPSP_MSG_SIZE( header->mixed ) >= sizeof( *header )
+         && DPSP_MSG_SIZE( header->mixed ) <= transferred )
+    {
+        header->SockAddr.sin_family = AF_INET;
+        header->SockAddr.sin_addr = dpwsData->nsFrom.sin_addr;
+        IDirectPlaySP_HandleMessage( dpwsData->lpISP, dpwsData->nsBuffer + sizeof( *header ),
+                                     DPSP_MSG_SIZE( header->mixed ) - sizeof( *header ), header );
+    }
+
+    DPWS_NameServerReceive( dpwsData );
+}
+
+static void DPWS_NameServerReceive( DPWS_DATA *dpwsData )
+{
+    WSABUF buffer = { sizeof( dpwsData->nsBuffer ), dpwsData->nsBuffer };
+    DWORD transferred, flags;
+    int i, error;
+
+    if ( dpwsData->nsSock == INVALID_SOCKET )
+        return;
+    for ( i = 0; i < 64; i++ )
+    {
+        flags = 0;
+        dpwsData->nsFromSize = sizeof( dpwsData->nsFrom );
+        memset( &dpwsData->nsOverlapped, 0, sizeof( dpwsData->nsOverlapped ) );
+        dpwsData->nsOverlapped.hEvent = (HANDLE)dpwsData;
+        if ( !WSARecvFrom( dpwsData->nsSock, &buffer, 1, &transferred, &flags,
+                           (SOCKADDR *)&dpwsData->nsFrom, &dpwsData->nsFromSize,
+                           &dpwsData->nsOverlapped, DPWS_NameServerReceiveCompleted ) )
+            return;
+        error = WSAGetLastError();
+        if ( error == WSA_IO_PENDING )
+            return;
+        if ( error == WSAEMSGSIZE )
+            return;
+        if ( error != WSAECONNRESET )
+            break;
+    }
+    ERR( "WSARecvFrom() on the name server port failed, %d\n", WSAGetLastError() );
+}
+
+static HRESULT DPWS_Host( DPWS_DATA *dpwsData )
+{
+    SOCKADDR_IN addr = { 0 };
+
+    if ( dpwsData->nsSock != INVALID_SOCKET )
+        return DP_OK;
+
+    dpwsData->nsSock = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
+    if ( dpwsData->nsSock == INVALID_SOCKET )
+        return DPERR_UNAVAILABLE;
+
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons( DPWS_PORT );
+    if ( bind( dpwsData->nsSock, (SOCKADDR *)&addr, sizeof( addr ) ) )
+    {
+        ERR( "cannot host: UDP port %d is taken (%d)\n", DPWS_PORT, WSAGetLastError() );
+        closesocket( dpwsData->nsSock );
+        dpwsData->nsSock = INVALID_SOCKET;
+        return DPERR_CANNOTCREATESERVER;
+    }
+
+    WSASetEvent( dpwsData->hostEvent );
+    return DP_OK;
 }
 
 static DWORD WINAPI DPWS_ThreadProc( void *param )
 {
     DPWS_DATA *dpwsData = (DPWS_DATA *)param;
-    DWORD transferred;
-    DWORD flags = 0;
 
     SetThreadDescription( GetCurrentThread(), L"dpwsockx" );
 
-    if ( SOCKET_ERROR == WSARecv( dpwsData->udpSock, &dpwsData->wsaBuffer, 1, &transferred, &flags,
-                                  &dpwsData->overlapped, DPWS_UdpReceiveCompleted ) )
-    {
-        if ( WSAGetLastError() != WSA_IO_PENDING )
-        {
-            ERR( "WSARecv() failed\n" );
-            return 0;
-        }
-    }
+    DPWS_UdpReceive( dpwsData );
 
     for ( ;; )
     {
         DPWS_IN_CONNECTION *connection;
         WSANETWORKEVENTS networkEvents;
-        WSAEVENT events[2];
+        WSAEVENT events[3];
         SOCKADDR_IN addr;
         DWORD waitResult;
         int addrSize;
@@ -318,6 +445,7 @@ static DWORD WINAPI DPWS_ThreadProc( void *param )
 
         events[ 0 ] = dpwsData->stopEvent;
         events[ 1 ] = dpwsData->acceptEvent;
+        events[ 2 ] = dpwsData->hostEvent;
         waitResult = WSAWaitForMultipleEvents( ARRAYSIZE( events ), events, FALSE, WSA_INFINITE,
                                                TRUE );
         if ( waitResult == WSA_WAIT_FAILED )
@@ -329,11 +457,17 @@ static DWORD WINAPI DPWS_ThreadProc( void *param )
             continue;
         if ( waitResult == WSA_WAIT_EVENT_0 )
             break;
+        if ( waitResult == WSA_WAIT_EVENT_0 + 2 )
+        {
+            WSAResetEvent( dpwsData->hostEvent );
+            DPWS_NameServerReceive( dpwsData );
+            continue;
+        }
 
         if ( SOCKET_ERROR == WSAEnumNetworkEvents( dpwsData->tcpSock, dpwsData->acceptEvent,
                                                    &networkEvents ) )
         {
-            ERR( "WSAEnumNetworkEvents() failed\n" );
+            ERR( "WSAEnumNetworkEvents() failed %d, wait %lu, socket %Ix event %p\n", WSAGetLastError(), waitResult, dpwsData->tcpSock, dpwsData->acceptEvent );
             break;
         }
 
@@ -341,10 +475,30 @@ static DWORD WINAPI DPWS_ThreadProc( void *param )
         sock = accept( dpwsData->tcpSock, (SOCKADDR *)&addr, &addrSize );
         if ( sock == INVALID_SOCKET )
         {
-            if ( WSAGetLastError() == WSAEWOULDBLOCK )
+            if ( WSAGetLastError() != WSAEWOULDBLOCK )
+            {
+                WARN( "accept() failed %d\n", WSAGetLastError() );
+                Sleep( 10 );
+            }
+            continue;
+        }
+
+        if ( list_count( &dpwsData->inConnections ) >= DPWS_MAX_IN_CONNECTIONS )
+        {
+            DPWS_IN_CONNECTION *idle;
+
+            LIST_FOR_EACH_ENTRY( idle, &dpwsData->inConnections, DPWS_IN_CONNECTION, entry )
+                if ( !idle->active && !idle->closing )
+                    break;
+            if ( &idle->entry == &dpwsData->inConnections )
+            {
+                closesocket( sock );
                 continue;
-            ERR( "accept() failed\n" );
-            break;
+            }
+            idle->closing = TRUE;
+            closesocket( idle->tcpSock );
+            idle->tcpSock = INVALID_SOCKET;
+            SleepEx( 0, TRUE );
         }
 
         connection = calloc( 1, sizeof( DPWS_IN_CONNECTION ) );
@@ -456,6 +610,8 @@ static HRESULT DPWS_Start( DPWS_DATA *dpwsData )
     }
 
     InitializeCriticalSection( &dpwsData->sendCs );
+    dpwsData->nsSock = INVALID_SOCKET;
+    dpwsData->hostEvent = WSACreateEvent();
 
     dpwsData->thread = CreateThread( NULL, 0, DPWS_ThreadProc, dpwsData, 0, NULL );
     if ( !dpwsData->thread )
@@ -489,6 +645,13 @@ static void DPWS_Stop( DPWS_DATA *dpwsData )
     WSASetEvent( dpwsData->stopEvent );
     WaitForSingleObject( dpwsData->thread, INFINITE );
     CloseHandle( dpwsData->thread );
+
+    if ( dpwsData->nsSock != INVALID_SOCKET )
+    {
+        closesocket( dpwsData->nsSock );
+        dpwsData->nsSock = INVALID_SOCKET;
+    }
+    WSACloseEvent( dpwsData->hostEvent );
 
     RB_FOR_EACH_ENTRY_DESTRUCTOR( outConnection, outConnection2, &dpwsData->connections,
                                   DPWS_OUT_CONNECTION, entry )
@@ -558,6 +721,21 @@ static HRESULT WINAPI DPWSCB_EnumSessions( LPDPSP_ENUMSESSIONSDATA data )
     addr.sin_addr.s_addr = htonl( INADDR_BROADCAST );
     addr.sin_port = htons( DPWS_PORT );
 
+    if ( dpwsData->search[0] )
+    {
+        struct addrinfo hints = { 0 }, *found;
+
+        hints.ai_family = AF_INET;
+        if ( getaddrinfo( dpwsData->search, NULL, &hints, &found ) )
+        {
+            WARN( "cannot resolve %s\n", debugstr_a( dpwsData->search ) );
+            closesocket( sock );
+            return DPERR_UNAVAILABLE;
+        }
+        addr.sin_addr = ((SOCKADDR_IN *)found->ai_addr)->sin_addr;
+        freeaddrinfo( found );
+    }
+
     if ( SOCKET_ERROR == sendto( sock, data->lpMessage, data->dwMessageSize, 0, (SOCKADDR *) &addr,
                                  sizeof( addr ) ) )
     {
@@ -573,10 +751,59 @@ static HRESULT WINAPI DPWSCB_EnumSessions( LPDPSP_ENUMSESSIONSDATA data )
 
 static HRESULT WINAPI DPWSCB_Reply( LPDPSP_REPLYDATA data )
 {
-    FIXME( "(%p,%p,%ld,%ld,%p) stub\n",
+    DPSP_MSG_HEADER *header = (DPSP_MSG_HEADER *)data->lpMessage;
+    DPSP_MSG_HEADER *request = data->lpSPMessageHeader;
+    DPWS_DATA *dpwsData;
+    DWORD dpwsDataSize;
+    SOCKADDR_IN addr;
+    SOCKET sock;
+    DWORD sent;
+    HRESULT hr;
+
+    TRACE( "(%p,%p,%ld,%ld,%p)\n",
            data->lpSPMessageHeader, data->lpMessage, data->dwMessageSize,
            data->idNameServer, data->lpISP );
-    return DPERR_UNSUPPORTED;
+
+    if ( !request || data->dwMessageSize < sizeof( *header ) )
+        return DPERR_INVALIDPARAMS;
+
+    hr = IDirectPlaySP_GetSPData( data->lpISP, (void **) &dpwsData, &dpwsDataSize, DPSET_LOCAL );
+    if ( FAILED( hr ) )
+        return hr;
+
+    memset( header, 0, sizeof( *header ) );
+    header->mixed = DPSP_MSG_MAKE_MIXED( data->dwMessageSize, DPSP_MSG_TOKEN_REMOTE );
+    header->SockAddr.sin_family = AF_INET;
+    header->SockAddr.sin_port = dpwsData->tcpAddr.sin_port;
+
+    memset( &addr, 0, sizeof( addr ) );
+    addr.sin_family = AF_INET;
+    addr.sin_addr = request->SockAddr.sin_addr;
+    addr.sin_port = request->SockAddr.sin_port;
+
+    sock = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
+    if ( sock == INVALID_SOCKET )
+        return DPERR_UNAVAILABLE;
+    if ( !DPWS_Connect( sock, &addr, 3000 ) )
+    {
+        WARN( "connect() for a reply failed, %d\n", WSAGetLastError() );
+        closesocket( sock );
+        return DPERR_UNAVAILABLE;
+    }
+    hr = DP_OK;
+    for ( sent = 0; sent < data->dwMessageSize; )
+    {
+        int n = send( sock, (const char *)data->lpMessage + sent, data->dwMessageSize - sent, 0 );
+        if ( n <= 0 )
+        {
+            hr = DPERR_CONNECTIONLOST;
+            break;
+        }
+        sent += n;
+    }
+    shutdown( sock, SD_SEND );
+    closesocket( sock );
+    return hr;
 }
 
 static HRESULT WINAPI DPWSCB_Send( LPDPSP_SENDDATA data )
@@ -897,12 +1124,6 @@ static HRESULT WINAPI DPWSCB_Open( LPDPSP_OPENDATA data )
            data->bCreate, data->lpSPMessageHeader, data->lpISP,
            data->bReturnStatus, data->dwOpenFlags, data->dwSessionFlags );
 
-    if ( data->bCreate )
-    {
-        FIXME( "session creation is not yet supported\n" );
-        return DPERR_UNSUPPORTED;
-    }
-
     hr = IDirectPlaySP_GetSPData( data->lpISP, (void **)&dpwsData, &dpwsDataSize, DPSET_LOCAL );
     if ( FAILED( hr ) )
         return hr;
@@ -910,6 +1131,12 @@ static HRESULT WINAPI DPWSCB_Open( LPDPSP_OPENDATA data )
     hr = DPWS_Start( dpwsData );
     if ( FAILED (hr) )
         return hr;
+
+    if ( data->bCreate )
+    {
+        rb_init( &dpwsData->nameserver.connectionRefs, DPWS_CompareConnectionRefs );
+        return DPWS_Host( dpwsData );
+    }
 
     memset( &nameserverAddr, 0, sizeof( nameserverAddr ) );
     nameserverAddr.sin_family = AF_INET;
@@ -1035,29 +1262,30 @@ static HRESULT DPWS_SendImpl( DPWS_DATA *dpwsData, DPWS_PLAYER *player, SGBUFFER
         RB_FOR_EACH_ENTRY( connectionRef, &player->connectionRefs, DPWS_CONNECTION_REF, entry )
         {
             DPWS_OUT_CONNECTION *connection = connectionRef->connection;
+            SOCKET sock;
 
             if ( !connection->key.guaranteed )
                 continue;
             if ( connection->tcpSock != INVALID_SOCKET )
                 continue;
 
-            connection->tcpSock = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
-            if ( connection->tcpSock == INVALID_SOCKET )
+            sock = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
+            if ( sock == INVALID_SOCKET )
             {
                 ERR( "socket() failed\n" );
                 LeaveCriticalSection( &dpwsData->sendCs );
                 return DPERR_UNAVAILABLE;
             }
 
-            if ( SOCKET_ERROR == connect( connection->tcpSock, (SOCKADDR *) &connection->key.addr,
-                                          sizeof( connection->key.addr ) ) )
+            if ( !DPWS_Connect( sock, &connection->key.addr, 10000 ) )
             {
-                ERR( "connect() failed\n" );
-                closesocket( connection->tcpSock );
-                connection->tcpSock = INVALID_SOCKET;
-                LeaveCriticalSection( &dpwsData->sendCs );
-                return DPERR_UNAVAILABLE;
+                WARN( "connect() failed\n" );
+                closesocket( sock );
             }
+            else if ( connection->tcpSock != INVALID_SOCKET )
+                closesocket( sock );
+            else
+                connection->tcpSock = sock;
         }
     }
 
@@ -1073,6 +1301,11 @@ static HRESULT DPWS_SendImpl( DPWS_DATA *dpwsData, DPWS_PLAYER *player, SGBUFFER
 
         if ( guaranteed )
         {
+            if ( connection->tcpSock == INVALID_SOCKET )
+            {
+                sendResult = DPERR_UNAVAILABLE;
+                continue;
+            }
             if ( SOCKET_ERROR == WSASend( connection->tcpSock, (WSABUF *) buffers, bufferCount,
                                           &transferred, 0, &connection->overlapped, NULL ) )
             {
@@ -1111,6 +1344,8 @@ static HRESULT DPWS_SendImpl( DPWS_DATA *dpwsData, DPWS_PLAYER *player, SGBUFFER
             continue;
 
         sock = guaranteed ? connection->tcpSock : dpwsData->udpSock;
+        if ( sock == INVALID_SOCKET )
+            continue;
 
         if ( !WSAGetOverlappedResult( sock, &connection->overlapped, &transferred, TRUE, NULL ) )
         {
@@ -1204,8 +1439,9 @@ static HRESULT WINAPI DPWSCB_SendToGroupEx( LPDPSP_SENDTOGROUPEXDATA data )
     if ( FAILED( hr ) )
         return hr;
 
-    return DPWS_SendImpl( dpwsData, group, data->lpSendBuffers, data->cBuffers, data->dwMessageSize,
-                          !!( data->dwFlags & DPSEND_GUARANTEED ), FALSE );
+    hr = DPWS_SendImpl( dpwsData, group, data->lpSendBuffers, data->cBuffers, data->dwMessageSize,
+                        !!( data->dwFlags & DPSEND_GUARANTEED ), FALSE );
+    return hr == DPERR_UNAVAILABLE ? DP_OK : hr;
 }
 
 static HRESULT WINAPI DPWSCB_Cancel( LPDPSP_CANCELDATA data )
@@ -1253,6 +1489,29 @@ static void setup_callbacks( LPDPSP_SPCALLBACKS lpCB )
 
 
 
+static void DPWS_ReadAddress( const void *address, DWORD size, char *search, DWORD searchSize )
+{
+    const char *p = address, *end = p + size;
+
+    search[0] = 0;
+    while ( p && p + sizeof( DPADDRESS ) <= end )
+    {
+        const DPADDRESS *element = (const DPADDRESS *)p;
+        const char *value = p + sizeof( *element );
+
+        if ( IsEqualGUID( &element->guidDataType, &DPAID_TotalSize ) && element->dwDataSize == sizeof( DWORD ) )
+            end = (const char *)address + *(const DWORD *)value;
+        if ( element->dwDataSize > (DWORD_PTR)(end - value) )
+            break;
+        if ( IsEqualGUID( &element->guidDataType, &DPAID_INet ) )
+            lstrcpynA( search, value, min( searchSize, element->dwDataSize + 1 ) );
+        else if ( IsEqualGUID( &element->guidDataType, &DPAID_INetW ) && !search[0] )
+            WideCharToMultiByte( CP_ACP, 0, (const WCHAR *)value, element->dwDataSize / sizeof( WCHAR ),
+                                 search, searchSize - 1, NULL, NULL );
+        p = value + element->dwDataSize;
+    }
+}
+
 /******************************************************************
  *		SPInit (DPWSOCKX.1)
  */
@@ -1283,6 +1542,8 @@ HRESULT WINAPI SPInit( LPSPINITDATA lpspData )
     /* Initialize internal data */
     memset( &dpwsData, 0, sizeof(DPWS_DATA) );
     dpwsData.lpISP = lpspData->lpISP;
+    DPWS_ReadAddress( lpspData->lpAddress, lpspData->dwAddressSize, dpwsData.search,
+                      sizeof( dpwsData.search ) );
     IDirectPlaySP_SetSPData( lpspData->lpISP, &dpwsData, sizeof(DPWS_DATA),
                              DPSET_LOCAL );
 

@@ -668,6 +668,20 @@ void init_load_info(const D3DX10_IMAGE_LOAD_INFO *load_info, D3DX10_IMAGE_LOAD_I
     out->pSrcInfo = NULL;
 }
 
+static DXGI_FORMAT texel_format(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_BC1_TYPELESS: return DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_TYPELESS: return DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_TYPELESS: return DXGI_FORMAT_BC3_UNORM;
+        default: return format;
+    }
+}
+
 HRESULT load_texture_data(const void *data, SIZE_T size, D3DX10_IMAGE_LOAD_INFO *load_info,
         D3D10_SUBRESOURCE_DATA **resource_data)
 {
@@ -707,7 +721,7 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX10_IMAGE_LOAD_INFO 
 
     if (load_info->Format == D3DX10_DEFAULT || load_info->Format == DXGI_FORMAT_FROM_FILE)
         load_info->Format = img_info.Format;
-    fmt_desc = get_d3dx_pixel_format_info(d3dx_pixel_format_id_from_dxgi_format(load_info->Format));
+    fmt_desc = get_d3dx_pixel_format_info(d3dx_pixel_format_id_from_dxgi_format(texel_format(load_info->Format)));
     if (fmt_desc->format == D3DX_PIXEL_FORMAT_COUNT)
     {
         FIXME("Unknown DXGI format supplied, %#x.\n", load_info->Format);
@@ -1365,5 +1379,281 @@ HRESULT WINAPI D3DX10LoadTextureFromTexture(ID3D10Resource *src_texture, D3DX10_
                 (info.NumMips - loaded_level_count), info.MipFilter);
     }
 
+    return hr;
+}
+
+static HRESULT create_view(ID3D10Device *device, HRESULT hr, ID3D10Resource *texture, ID3D10ShaderResourceView **view,
+        HRESULT *hresult)
+{
+    if (SUCCEEDED(hr))
+    {
+        hr = ID3D10Device_CreateShaderResourceView(device, texture, NULL, view);
+        ID3D10Resource_Release(texture);
+    }
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromFileA(ID3D10Device *device, const char *src_file,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10ShaderResourceView **view, HRESULT *hresult)
+{
+    ID3D10Resource *texture = NULL;
+    HRESULT hr;
+
+    TRACE("device %p, load_info %p, pump %p, view %p, hresult %p.\n", device, load_info, pump, view, hresult);
+
+    if (!view)
+        return E_INVALIDARG;
+    *view = NULL;
+    hr = D3DX10CreateTextureFromFileA(device, src_file, load_info, NULL, &texture, NULL);
+    return create_view(device, hr, texture, view, hresult);
+}
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromFileW(ID3D10Device *device, const WCHAR *src_file,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10ShaderResourceView **view, HRESULT *hresult)
+{
+    ID3D10Resource *texture = NULL;
+    HRESULT hr;
+
+    TRACE("device %p, load_info %p, pump %p, view %p, hresult %p.\n", device, load_info, pump, view, hresult);
+
+    if (!view)
+        return E_INVALIDARG;
+    *view = NULL;
+    hr = D3DX10CreateTextureFromFileW(device, src_file, load_info, NULL, &texture, NULL);
+    return create_view(device, hr, texture, view, hresult);
+}
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromResourceA(ID3D10Device *device, HMODULE module,
+        const char *resource,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10ShaderResourceView **view, HRESULT *hresult)
+{
+    ID3D10Resource *texture = NULL;
+    HRESULT hr;
+
+    TRACE("device %p, load_info %p, pump %p, view %p, hresult %p.\n", device, load_info, pump, view, hresult);
+
+    if (!view)
+        return E_INVALIDARG;
+    *view = NULL;
+    hr = D3DX10CreateTextureFromResourceA(device, module, resource, load_info, NULL, &texture, NULL);
+    return create_view(device, hr, texture, view, hresult);
+}
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromResourceW(ID3D10Device *device, HMODULE module,
+        const WCHAR *resource,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10ShaderResourceView **view, HRESULT *hresult)
+{
+    ID3D10Resource *texture = NULL;
+    HRESULT hr;
+
+    TRACE("device %p, load_info %p, pump %p, view %p, hresult %p.\n", device, load_info, pump, view, hresult);
+
+    if (!view)
+        return E_INVALIDARG;
+    *view = NULL;
+    hr = D3DX10CreateTextureFromResourceW(device, module, resource, load_info, NULL, &texture, NULL);
+    return create_view(device, hr, texture, view, hresult);
+}
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromMemory(ID3D10Device *device, const void *data,
+        SIZE_T data_size,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10ShaderResourceView **view, HRESULT *hresult)
+{
+    ID3D10Resource *texture = NULL;
+    HRESULT hr;
+
+    TRACE("device %p, load_info %p, pump %p, view %p, hresult %p.\n", device, load_info, pump, view, hresult);
+
+    if (!view)
+        return E_INVALIDARG;
+    *view = NULL;
+    hr = D3DX10CreateTextureFromMemory(device, data, data_size, load_info, NULL, &texture, NULL);
+    return create_view(device, hr, texture, view, hresult);
+}
+
+static HRESULT blob_create(unsigned int size, struct d3dx_buffer *buffer)
+{
+    ID3D10Blob *blob;
+    HRESULT hr;
+
+    if (FAILED(hr = D3D10CreateBlob(size, &blob)))
+        return hr;
+    buffer->buffer_iface = blob;
+    buffer->buffer_data = ID3D10Blob_GetBufferPointer(blob);
+    return S_OK;
+}
+
+static void blob_destroy(struct d3dx_buffer *buffer)
+{
+    ID3D10Blob_Release((ID3D10Blob *)buffer->buffer_iface);
+}
+
+static const struct d3dx_buffer_wrapper blob_wrapper = { blob_create, blob_destroy };
+
+static HRESULT write_blob_to_file(const WCHAR *filename, ID3D10Blob *blob)
+{
+    DWORD size = ID3D10Blob_GetBufferSize(blob), written;
+    HANDLE file = CreateFileW(filename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HRESULT hr = S_OK;
+
+    if (file == INVALID_HANDLE_VALUE)
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (!WriteFile(file, ID3D10Blob_GetBufferPointer(blob), size, &written, NULL) || written != size)
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    CloseHandle(file);
+    return hr;
+}
+
+static WCHAR *filename_wide(const char *filename)
+{
+    int length = MultiByteToWideChar(CP_ACP, 0, filename, -1, NULL, 0);
+    WCHAR *wide = malloc(length * sizeof(*wide));
+
+    if (wide)
+        MultiByteToWideChar(CP_ACP, 0, filename, -1, wide, length);
+    return wide;
+}
+
+static BOOL save_format(unsigned int format, enum d3dx_image_file_format *out)
+{
+    switch (format)
+    {
+        case D3DX10_IFF_BMP: *out = D3DX_IMAGE_FILE_FORMAT_BMP; return TRUE;
+        case D3DX10_IFF_JPG: *out = D3DX_IMAGE_FILE_FORMAT_JPG; return TRUE;
+        case D3DX10_IFF_PNG: *out = D3DX_IMAGE_FILE_FORMAT_PNG; return TRUE;
+        case D3DX10_IFF_DDS: *out = D3DX_IMAGE_FILE_FORMAT_DDS; return TRUE;
+        case D3DX10_IFF_TIFF: *out = D3DX_IMAGE_FILE_FORMAT_TIFF; return TRUE;
+        default:
+            FIXME("Saving file format %u is not supported.\n", format);
+            return FALSE;
+    }
+}
+
+HRESULT WINAPI D3DX10SaveTextureToMemory(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format,
+        ID3D10Blob **buffer, UINT flags)
+{
+    struct d3dx_subresource_data *levels = NULL;
+    D3D10_RESOURCE_DIMENSION dimension;
+    enum d3dx_image_file_format file_format;
+    uint32_t width, height, depth = 1, mips, layers = 1, i, count, mapped = 0;
+    struct d3dx_buffer out = { 0 };
+    ID3D10Resource *staging = NULL;
+    ID3D10Device *device = NULL;
+    DXGI_FORMAT dxgi_format;
+    BOOL cube = FALSE, is_3d;
+    HRESULT hr;
+
+    TRACE("texture %p, format %u, buffer %p, flags %#x.\n", texture, format, buffer, flags);
+
+    if (!texture || !buffer)
+        return E_INVALIDARG;
+    *buffer = NULL;
+    if (!save_format(format, &file_format))
+        return E_NOTIMPL;
+
+    ID3D10Resource_GetDevice(texture, &device);
+    ID3D10Resource_GetType(texture, &dimension);
+    is_3d = dimension == D3D10_RESOURCE_DIMENSION_TEXTURE3D;
+    if (dimension == D3D10_RESOURCE_DIMENSION_TEXTURE2D)
+    {
+        D3D10_TEXTURE2D_DESC desc;
+
+        ID3D10Texture2D_GetDesc((ID3D10Texture2D *)texture, &desc);
+        width = desc.Width; height = desc.Height; mips = desc.MipLevels; layers = desc.ArraySize;
+        dxgi_format = desc.Format; cube = !!(desc.MiscFlags & D3D10_RESOURCE_MISC_TEXTURECUBE);
+        desc.Usage = D3D10_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        hr = desc.SampleDesc.Count == 1
+                ? ID3D10Device_CreateTexture2D(device, &desc, NULL, (ID3D10Texture2D **)&staging) : E_NOTIMPL;
+    }
+    else if (is_3d)
+    {
+        D3D10_TEXTURE3D_DESC desc;
+
+        ID3D10Texture3D_GetDesc((ID3D10Texture3D *)texture, &desc);
+        width = desc.Width; height = desc.Height; depth = desc.Depth; mips = desc.MipLevels; dxgi_format = desc.Format;
+        desc.Usage = D3D10_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        hr = ID3D10Device_CreateTexture3D(device, &desc, NULL, (ID3D10Texture3D **)&staging);
+    }
+    else hr = E_NOTIMPL;
+
+    if (SUCCEEDED(hr))
+    {
+        ID3D10Device_CopyResource(device, staging, texture);
+        count = mips * layers;
+        if (!(levels = calloc(count, sizeof(*levels))))
+            hr = E_OUTOFMEMORY;
+        for (i = 0; SUCCEEDED(hr) && i < count; ++i, ++mapped)
+        {
+            if (is_3d)
+            {
+                D3D10_MAPPED_TEXTURE3D map;
+
+                if (FAILED(hr = ID3D10Texture3D_Map((ID3D10Texture3D *)staging, i, D3D10_MAP_READ, 0, &map)))
+                    break;
+                levels[i].data = map.pData;
+                levels[i].row_pitch = map.RowPitch;
+                levels[i].slice_pitch = map.DepthPitch;
+            }
+            else
+            {
+                D3D10_MAPPED_TEXTURE2D map;
+
+                if (FAILED(hr = ID3D10Texture2D_Map((ID3D10Texture2D *)staging, i, D3D10_MAP_READ, 0, &map)))
+                    break;
+                levels[i].data = map.pData;
+                levels[i].row_pitch = map.RowPitch;
+            }
+        }
+        if (SUCCEEDED(hr))
+            hr = d3dx_save_texture_to_buffer(dxgi_format, is_3d, cube, width, height, depth, mips, layers, levels,
+                    file_format, &blob_wrapper, &out);
+        for (i = 0; i < mapped; ++i)
+        {
+            if (is_3d)
+                ID3D10Texture3D_Unmap((ID3D10Texture3D *)staging, i);
+            else
+                ID3D10Texture2D_Unmap((ID3D10Texture2D *)staging, i);
+        }
+    }
+    free(levels);
+    if (staging)
+        ID3D10Resource_Release(staging);
+    ID3D10Device_Release(device);
+    if (SUCCEEDED(hr))
+        *buffer = out.buffer_iface;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10SaveTextureToFileW(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format, const WCHAR *filename)
+{
+    ID3D10Blob *blob;
+    HRESULT hr;
+
+    TRACE("texture %p, format %u, filename %s.\n", texture, format, debugstr_w(filename));
+
+    if (!filename)
+        return E_INVALIDARG;
+    if (FAILED(hr = D3DX10SaveTextureToMemory(texture, format, &blob, 0)))
+        return hr;
+    hr = write_blob_to_file(filename, blob);
+    ID3D10Blob_Release(blob);
+    return hr;
+}
+
+HRESULT WINAPI D3DX10SaveTextureToFileA(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format, const char *filename)
+{
+    WCHAR *wide;
+    HRESULT hr;
+
+    if (!filename)
+        return E_INVALIDARG;
+    if (!(wide = filename_wide(filename)))
+        return E_OUTOFMEMORY;
+    hr = D3DX10SaveTextureToFileW(texture, format, wide);
+    free(wide);
     return hr;
 }

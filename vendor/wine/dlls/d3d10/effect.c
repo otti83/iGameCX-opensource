@@ -1056,15 +1056,15 @@ static const struct d3d10_effect_state_property_info property_infos[] =
     { "DepthStencilState.BackFaceStencilPass",       D3D10_SVT_INT,     1, 1, D3D10_C_DEPTHSTENCIL, FIELD_OFFSET(D3D10_DEPTH_STENCIL_DESC, BackFace.StencilPassOp)      },
     { "DepthStencilState.BackFaceStencilFunc",       D3D10_SVT_INT,     1, 1, D3D10_C_DEPTHSTENCIL, FIELD_OFFSET(D3D10_DEPTH_STENCIL_DESC, BackFace.StencilFunc)        },
 
-    { "BlendState.AlphaToCoverageEnable",            D3D10_SVT_BOOL,    1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         AlphaToCoverageEnable)       },
-    { "BlendState.BlendEnable",                      D3D10_SVT_BOOL,    1, 8, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         BlendEnable)                 },
-    { "BlendState.SrcBlend",                         D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         SrcBlend)                    },
-    { "BlendState.DestBlend",                        D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         DestBlend)                   },
-    { "BlendState.BlendOp",                          D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         BlendOp)                     },
-    { "BlendState.SrcBlendAlpha",                    D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         SrcBlendAlpha)               },
-    { "BlendState.DestBlendAlpha",                   D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         DestBlendAlpha)              },
-    { "BlendState.BlendOpAlpha",                     D3D10_SVT_INT,     1, 1, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         BlendOpAlpha)                },
-    { "BlendState.RenderTargetWriteMask",            D3D10_SVT_UINT8,   1, 8, D3D10_C_BLEND,        FIELD_OFFSET(D3D10_BLEND_DESC,         RenderTargetWriteMask)       },
+    { "BlendState.AlphaToCoverageEnable",            D3D10_SVT_BOOL,    1, 1, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         AlphaToCoverageEnable)       },
+    { "BlendState.BlendEnable",                      D3D10_SVT_BOOL,    1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         BlendEnable)                 },
+    { "BlendState.SrcBlend",                         D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         SrcBlend)                    },
+    { "BlendState.DestBlend",                        D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         DestBlend)                   },
+    { "BlendState.BlendOp",                          D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         BlendOp)                     },
+    { "BlendState.SrcBlendAlpha",                    D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         SrcBlendAlpha)               },
+    { "BlendState.DestBlendAlpha",                   D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         DestBlendAlpha)              },
+    { "BlendState.BlendOpAlpha",                     D3D10_SVT_INT,     1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         BlendOpAlpha)                },
+    { "BlendState.RenderTargetWriteMask",            D3D10_SVT_UINT8,   1, 8, D3D10_C_BLEND,        FIELD_OFFSET(struct d3d10_effect_blend_desc,         RenderTargetWriteMask)       },
 
     { "SamplerState.Filter",                         D3D10_SVT_INT,     1, 1, D3D10_C_SAMPLER,      FIELD_OFFSET(struct d3d10_effect_sampler_desc, desc.Filter)         },
     { "SamplerState.AddressU",                       D3D10_SVT_INT,     1, 1, D3D10_C_SAMPLER,      FIELD_OFFSET(struct d3d10_effect_sampler_desc, desc.AddressU)       },
@@ -1105,18 +1105,87 @@ static const D3D10_DEPTH_STENCIL_DESC default_depth_stencil_desc =
     {D3D10_STENCIL_OP_KEEP, D3D10_STENCIL_OP_KEEP, D3D10_STENCIL_OP_KEEP, D3D10_COMPARISON_ALWAYS},
 };
 
-static const D3D10_BLEND_DESC default_blend_desc =
+static const struct d3d10_effect_blend_desc default_blend_desc =
 {
     FALSE,
-    {FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE},
-    D3D10_BLEND_SRC_ALPHA,
-    D3D10_BLEND_INV_SRC_ALPHA,
-    D3D10_BLEND_OP_ADD,
-    D3D10_BLEND_SRC_ALPHA,
-    D3D10_BLEND_INV_SRC_ALPHA,
-    D3D10_BLEND_OP_ADD,
+    {FALSE},
+    {D3D10_BLEND_SRC_ALPHA},
+    {D3D10_BLEND_INV_SRC_ALPHA},
+    {D3D10_BLEND_OP_ADD},
+    {D3D10_BLEND_SRC_ALPHA},
+    {D3D10_BLEND_INV_SRC_ALPHA},
+    {D3D10_BLEND_OP_ADD},
     {0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf},
 };
+
+static const GUID effect_iid_d3d10_device1 = {0x9b7e4c8f, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
+
+static void get_blend_desc(const struct d3d10_effect_blend_desc *src, D3D10_BLEND_DESC *desc)
+{
+    unsigned int i;
+
+    desc->AlphaToCoverageEnable = src->AlphaToCoverageEnable;
+    desc->SrcBlend = src->SrcBlend[0];
+    desc->DestBlend = src->DestBlend[0];
+    desc->BlendOp = src->BlendOp[0];
+    desc->SrcBlendAlpha = src->SrcBlendAlpha[0];
+    desc->DestBlendAlpha = src->DestBlendAlpha[0];
+    desc->BlendOpAlpha = src->BlendOpAlpha[0];
+    for (i = 0; i < 8; ++i)
+    {
+        desc->BlendEnable[i] = src->BlendEnable[i];
+        desc->RenderTargetWriteMask[i] = src->RenderTargetWriteMask[i];
+    }
+}
+
+static HRESULT create_blend_state(ID3D10Device *device, const struct d3d10_effect_blend_desc *src,
+        ID3D10BlendState **state)
+{
+    BOOL independent = FALSE;
+    D3D10_BLEND_DESC1 desc1;
+    D3D10_BLEND_DESC desc;
+    ID3D10Device1 *device1;
+    unsigned int i;
+    HRESULT hr;
+
+    memset(&desc1, 0, sizeof(desc1));
+    desc1.AlphaToCoverageEnable = src->AlphaToCoverageEnable;
+    for (i = 0; i < 8; ++i)
+    {
+        D3D10_RENDER_TARGET_BLEND_DESC1 *t = &desc1.RenderTarget[i];
+
+        t->BlendEnable = src->BlendEnable[i];
+        t->SrcBlend = src->SrcBlend[i] ? src->SrcBlend[i] : src->SrcBlend[0];
+        t->DestBlend = src->DestBlend[i] ? src->DestBlend[i] : src->DestBlend[0];
+        t->BlendOp = src->BlendOp[i] ? src->BlendOp[i] : src->BlendOp[0];
+        t->SrcBlendAlpha = src->SrcBlendAlpha[i] ? src->SrcBlendAlpha[i] : src->SrcBlendAlpha[0];
+        t->DestBlendAlpha = src->DestBlendAlpha[i] ? src->DestBlendAlpha[i] : src->DestBlendAlpha[0];
+        t->BlendOpAlpha = src->BlendOpAlpha[i] ? src->BlendOpAlpha[i] : src->BlendOpAlpha[0];
+        t->RenderTargetWriteMask = src->RenderTargetWriteMask[i];
+
+        if (t->BlendEnable && (t->SrcBlend != src->SrcBlend[0] || t->DestBlend != src->DestBlend[0]
+                || t->BlendOp != src->BlendOp[0] || t->SrcBlendAlpha != src->SrcBlendAlpha[0]
+                || t->DestBlendAlpha != src->DestBlendAlpha[0] || t->BlendOpAlpha != src->BlendOpAlpha[0]))
+            independent = TRUE;
+    }
+
+    if (!independent)
+    {
+        get_blend_desc(src, &desc);
+        return ID3D10Device_CreateBlendState(device, &desc, state);
+    }
+
+    if (FAILED(hr = ID3D10Device_QueryInterface(device, &effect_iid_d3d10_device1, (void **)&device1)))
+    {
+        WARN("Blend state with factors per render target on a Direct3D 10.0 device.\n");
+        return hr;
+    }
+    desc1.IndependentBlendEnable = TRUE;
+    hr = ID3D10Device1_CreateBlendState1(device1, &desc1, (ID3D10BlendState1 **)state);
+    ID3D10Device1_Release(device1);
+
+    return hr;
+}
 
 static const D3D10_SAMPLER_DESC default_sampler_desc =
 {
@@ -2617,6 +2686,7 @@ static BOOL is_object_property_type_matching(const struct d3d10_effect_state_pro
         case D3D10_SVT_TEXTURE2DMSARRAY:
         case D3D10_SVT_TEXTURE3D:
         case D3D10_SVT_TEXTURECUBE:
+        case D3D10_SVT_BUFFER:
             if (property_info->type == D3D10_SVT_TEXTURE) return TRUE;
             /* fallthrough */
         default:
@@ -3543,8 +3613,7 @@ static HRESULT create_state_object(struct d3d10_effect_variable *v)
             break;
 
         case D3D10_SVT_BLEND:
-            if (FAILED(hr = ID3D10Device_CreateBlendState(device,
-                    &v->u.state.desc.blend, &v->u.state.object.blend)))
+            if (FAILED(hr = create_blend_state(device, &v->u.state.desc.blend, &v->u.state.object.blend)))
                 return hr;
             break;
 
@@ -3609,6 +3678,7 @@ static HRESULT parse_fx10_object_variable(const char *data, size_t data_size,
         case D3D10_SVT_TEXTURE2DMSARRAY:
         case D3D10_SVT_TEXTURE3D:
         case D3D10_SVT_TEXTURECUBE:
+        case D3D10_SVT_BUFFER:
             if (!(v->u.resource.srv = calloc(element_count, sizeof(*v->u.resource.srv))))
             {
                 ERR("Failed to allocate shader resource view array memory.\n");
@@ -3628,7 +3698,6 @@ static HRESULT parse_fx10_object_variable(const char *data, size_t data_size,
 
         case D3D10_SVT_RENDERTARGETVIEW:
         case D3D10_SVT_DEPTHSTENCILVIEW:
-        case D3D10_SVT_BUFFER:
             TRACE("SVT could not have elements.\n");
             break;
 
@@ -4446,6 +4515,7 @@ static void d3d10_effect_variable_destroy(struct d3d10_effect_variable *v)
             case D3D10_SVT_TEXTURE2DMSARRAY:
             case D3D10_SVT_TEXTURE3D:
             case D3D10_SVT_TEXTURECUBE:
+            case D3D10_SVT_BUFFER:
                 if (!v->u.resource.parent)
                     break;
 
@@ -9106,7 +9176,7 @@ static HRESULT STDMETHODCALLTYPE d3d10_effect_blend_variable_GetBackingStore(ID3
 
     d3d10_effect_update_dependent_props(&v->u.state.dependencies, &v->u.state.desc);
 
-    *desc = v->u.state.desc.blend;
+    get_blend_desc(&v->u.state.desc.blend, desc);
 
     return S_OK;
 }

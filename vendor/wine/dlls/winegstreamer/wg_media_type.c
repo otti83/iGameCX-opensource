@@ -22,6 +22,8 @@
 
 #include "config.h"
 
+#ifndef HAVE_FFMPEG
+
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -838,3 +840,5 @@ NTSTATUS caps_to_media_type(GstCaps *caps, struct wg_media_type *media_type, UIN
 
     return STATUS_SUCCESS;
 }
+
+#endif

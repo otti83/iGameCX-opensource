@@ -75,6 +75,7 @@ struct counter
     DWORD_PTR       user;                           /* user data */
     DWORD_PTR       queryuser;                      /* query user data */
     LONGLONG        base;                           /* samples per second */
+    ULONGLONG       idle, busy;
     FILETIME        stamp;                          /* time stamp */
     void (CALLBACK *collect)( struct counter * );   /* collect callback */
     union value     one;                            /* first value */
@@ -146,9 +147,62 @@ struct source
     LONGLONG        base;                           /* samples per second */
 };
 
+BOOL WINAPI GetSystemTimes( FILETIME *, FILETIME *, FILETIME * );
+
 static void CALLBACK collect_processor_time( struct counter *counter )
 {
-    counter->two.largevalue = 500000; /* FIXME */
+    FILETIME idle, kernel, user;
+    ULONGLONG idle_now, total_now;
+
+    if (!GetSystemTimes( &idle, &kernel, &user ))
+    {
+        counter->status = PDH_CSTATUS_INVALID_DATA;
+        return;
+    }
+    idle_now = ((ULONGLONG)idle.dwHighDateTime << 32) | idle.dwLowDateTime;
+    total_now = (((ULONGLONG)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+                (((ULONGLONG)user.dwHighDateTime << 32) | user.dwLowDateTime);
+    if (total_now > counter->busy)
+    {
+        ULONGLONG total = total_now - counter->busy, rest = idle_now - counter->idle;
+
+        if (rest > total) rest = total;
+        counter->two.largevalue = (total - rest) * 10000000 / total;
+        counter->idle = idle_now;
+        counter->busy = total_now;
+    }
+    counter->status = PDH_CSTATUS_VALID_DATA;
+}
+
+static ULONGLONG memory_value( BOOL committed )
+{
+    MEMORYSTATUSEX status = { sizeof(status) };
+
+    if (!GlobalMemoryStatusEx( &status )) return 0;
+    return committed ? status.ullTotalPageFile - status.ullAvailPageFile : status.ullAvailPhys;
+}
+
+static void CALLBACK collect_available_bytes( struct counter *counter )
+{
+    counter->two.largevalue = memory_value( FALSE );
+    counter->status = PDH_CSTATUS_VALID_DATA;
+}
+
+static void CALLBACK collect_available_kbytes( struct counter *counter )
+{
+    counter->two.largevalue = memory_value( FALSE ) >> 10;
+    counter->status = PDH_CSTATUS_VALID_DATA;
+}
+
+static void CALLBACK collect_available_mbytes( struct counter *counter )
+{
+    counter->two.largevalue = memory_value( FALSE ) >> 20;
+    counter->status = PDH_CSTATUS_VALID_DATA;
+}
+
+static void CALLBACK collect_committed_bytes( struct counter *counter )
+{
+    counter->two.largevalue = memory_value( TRUE );
     counter->status = PDH_CSTATUS_VALID_DATA;
 }
 
@@ -165,11 +219,17 @@ static void CALLBACK collect_uptime( struct counter *counter )
 #define TYPE_UPTIME \
     (PERF_SIZE_LARGE | PERF_TYPE_COUNTER | PERF_COUNTER_ELAPSED | PERF_OBJECT_TIMER | PERF_DISPLAY_SECONDS)
 
+#define TYPE_RAWCOUNT (PERF_SIZE_LARGE | PERF_TYPE_NUMBER)
+
 /* counter source registry */
 static const struct source counter_sources[] =
 {
     { 6,   L"\\Processor(_Total)\\% Processor Time", collect_processor_time, TYPE_PROCESSOR_TIME, -5, 10000000 },
-    { 674, L"\\System\\System Up Time",              collect_uptime,         TYPE_UPTIME,         -3, 1000 }
+    { 674, L"\\System\\System Up Time",              collect_uptime,         TYPE_UPTIME,         -3, 1000 },
+    { 24,  L"\\Memory\\Available Bytes",             collect_available_bytes,  TYPE_RAWCOUNT, 0, 0 },
+    { 1380, L"\\Memory\\Available KBytes",           collect_available_kbytes, TYPE_RAWCOUNT, 0, 0 },
+    { 1382, L"\\Memory\\Available MBytes",           collect_available_mbytes, TYPE_RAWCOUNT, 0, 0 },
+    { 26,  L"\\Memory\\Committed Bytes",             collect_committed_bytes,  TYPE_RAWCOUNT, 0, 0 }
 };
 
 static BOOL is_local_machine( const WCHAR *name, DWORD len )
@@ -303,7 +363,7 @@ static PDH_STATUS format_value( struct counter *counter, DWORD format, union val
     if (format & PDH_FMT_LONG)
     {
         if (format & PDH_FMT_1000) value->longValue = raw2->longvalue * 1000;
-        else value->longValue = raw2->longvalue * pow( 10, factor );
+        else value->longValue = raw2->largevalue * pow( 10, factor );
     }
     else if (format & PDH_FMT_LARGE)
     {
@@ -312,8 +372,8 @@ static PDH_STATUS format_value( struct counter *counter, DWORD format, union val
     }
     else if (format & PDH_FMT_DOUBLE)
     {
-        if (format & PDH_FMT_1000) value->doubleValue = raw2->doublevalue * 1000;
-        else value->doubleValue = raw2->doublevalue * pow( 10, factor );
+        if (format & PDH_FMT_1000) value->doubleValue = raw2->largevalue * 1000.0;
+        else value->doubleValue = raw2->largevalue * pow( 10, factor );
     }
     else
     {

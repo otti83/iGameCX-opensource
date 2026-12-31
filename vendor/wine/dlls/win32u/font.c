@@ -997,6 +997,67 @@ static BOOL add_family_replacement( const WCHAR *new_name, const WCHAR *replace 
     return TRUE;
 }
 
+#define IGX_SANS      "Liberation Sans"
+#define IGX_SERIF     "Liberation Serif"
+#define IGX_MONO      "Liberation Mono"
+#define IGX_SANS_JP   "Noto Sans CJK JP"
+#define IGX_SANS_SC   "Noto Sans CJK SC"
+#define IGX_SANS_TC   "Noto Sans CJK TC"
+#define IGX_SANS_KR   "Noto Sans CJK KR"
+#define IGX_MONO_SC   "Noto Sans Mono CJK SC"
+#define IGX_MONO_TC   "Noto Sans Mono CJK TC"
+#define IGX_MONO_KR   "Noto Sans Mono CJK KR"
+static const struct { const char *name, *family; } igx_font_defaults[] =
+{
+    { "Arial", IGX_SANS }, { "Helvetica", IGX_SANS }, { "Trebuchet MS", IGX_SANS },
+    { "Times New Roman", IGX_SERIF }, { "Times", IGX_SERIF },
+    { "Courier New", IGX_MONO }, { "Consolas", IGX_MONO }, { "Lucida Console", IGX_MONO },
+    { "Verdana", "DejaVu Sans" }, { "Lucida Sans Unicode", "DejaVu Sans" }, { "Microsoft Sans Serif", "Tahoma" },
+    { "Georgia", "Gelasio" }, { "Calibri", "Carlito" }, { "Cambria", "Caladea" },
+    { "Segoe UI", "Selawik" }, { "Segoe UI Light", "Selawik Light" }, { "Segoe UI Semilight", "Selawik Semilight" },
+    { "Segoe UI Semibold", "Selawik Semibold" },
+    { "MS Gothic", "IPAGothic" }, { "\xef\xbc\xad\xef\xbc\xb3 \xe3\x82\xb4\xe3\x82\xb7\xe3\x83\x83\xe3\x82\xaf", "IPAGothic" },
+    { "MS PGothic", "IPAPGothic" }, { "\xef\xbc\xad\xef\xbc\xb3 \xef\xbc\xb0\xe3\x82\xb4\xe3\x82\xb7\xe3\x83\x83\xe3\x82\xaf", "IPAPGothic" },
+    { "MS UI Gothic", "IPAPGothic" },
+    { "MS Mincho", "IPAMincho" }, { "\xef\xbc\xad\xef\xbc\xb3 \xe6\x98\x8e\xe6\x9c\x9d", "IPAMincho" },
+    { "MS PMincho", "IPAPMincho" }, { "\xef\xbc\xad\xef\xbc\xb3 \xef\xbc\xb0\xe6\x98\x8e\xe6\x9c\x9d", "IPAPMincho" },
+    { "Yu Mincho", "IPAPMincho" }, { "\xe6\xb8\xb8\xe6\x98\x8e\xe6\x9c\x9d", "IPAPMincho" },
+    { "Meiryo", IGX_SANS_JP }, { "Meiryo UI", IGX_SANS_JP }, { "\xe3\x83\xa1\xe3\x82\xa4\xe3\x83\xaa\xe3\x82\xaa", IGX_SANS_JP },
+    { "Yu Gothic", IGX_SANS_JP }, { "Yu Gothic UI", IGX_SANS_JP }, { "\xe6\xb8\xb8\xe3\x82\xb4\xe3\x82\xb7\xe3\x83\x83\xe3\x82\xaf", IGX_SANS_JP },
+    { "SimSun", IGX_MONO_SC }, { "NSimSun", IGX_MONO_SC }, { "\xe5\xae\x8b\xe4\xbd\x93", IGX_MONO_SC },
+    { "\xe6\x96\xb0\xe5\xae\x8b\xe4\xbd\x93", IGX_MONO_SC },
+    { "SimHei", IGX_SANS_SC }, { "\xe9\xbb\x91\xe4\xbd\x93", IGX_SANS_SC }, { "FangSong", IGX_SANS_SC }, { "KaiTi", IGX_SANS_SC },
+    { "Microsoft YaHei", IGX_SANS_SC }, { "Microsoft YaHei UI", IGX_SANS_SC }, { "DengXian", IGX_SANS_SC },
+    { "\xe5\xbe\xae\xe8\xbd\xaf\xe9\x9b\x85\xe9\xbb\x91", IGX_SANS_SC },
+    { "MingLiU", IGX_MONO_TC }, { "MingLiU_HKSCS", IGX_MONO_TC }, { "\xe7\xb4\xb0\xe6\x98\x8e\xe9\xab\x94", IGX_MONO_TC },
+    { "PMingLiU", IGX_SANS_TC }, { "\xe6\x96\xb0\xe7\xb4\xb0\xe6\x98\x8e\xe9\xab\x94", IGX_SANS_TC },
+    { "DFKai-SB", IGX_SANS_TC }, { "Microsoft JhengHei", IGX_SANS_TC }, { "Microsoft JhengHei UI", IGX_SANS_TC },
+    { "\xe5\xbe\xae\xe8\xbb\x9f\xe6\xad\xa3\xe9\xbb\x91\xe9\xab\x94", IGX_SANS_TC },
+    /* Korean */
+    { "Gulim", IGX_SANS_KR }, { "\xea\xb5\xb4\xeb\xa6\xbc", IGX_SANS_KR }, { "Dotum", IGX_SANS_KR }, { "\xeb\x8f\x8b\xec\x9b\x80", IGX_SANS_KR },
+    { "Batang", IGX_SANS_KR }, { "\xeb\xb0\x94\xed\x83\x95", IGX_SANS_KR }, { "Gungsuh", IGX_SANS_KR },
+    { "Malgun Gothic", IGX_SANS_KR }, { "\xeb\xa7\x91\xec\x9d\x80 \xea\xb3\xa0\xeb\x94\x95", IGX_SANS_KR },
+    { "GulimChe", IGX_MONO_KR }, { "DotumChe", IGX_MONO_KR }, { "BatangChe", IGX_MONO_KR }, { "GungsuhChe", IGX_MONO_KR },
+};
+
+static void add_default_replacements( HKEY hkey )
+{
+    char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[LF_FACESIZE * sizeof(WCHAR)])];
+    WCHAR name[LF_FACESIZE], family[LF_FACESIZE];
+    unsigned int i;
+    DWORD len;
+
+    for (i = 0; i < ARRAY_SIZE(igx_font_defaults); i++)
+    {
+        RtlUTF8ToUnicodeN( name, sizeof(name) - sizeof(WCHAR), &len, igx_font_defaults[i].name, strlen(igx_font_defaults[i].name) );
+        name[len / sizeof(WCHAR)] = 0;
+        asciiz_to_unicode( family, igx_font_defaults[i].family );
+        if (!find_family_from_any_name( family )) continue;
+        if (query_reg_value( hkey, name, (void *)buffer, sizeof(buffer) )) continue;
+        set_reg_value( hkey, name, REG_SZ, family, (lstrlenW(family) + 1) * sizeof(WCHAR) );
+    }
+}
+
 /*
  * The replacement list is a way to map an entire font
  * family onto another family.  For example adding
@@ -1019,7 +1080,8 @@ static void load_gdi_font_replacements(void)
     static const WCHAR replacementsW[] = {'R','e','p','l','a','c','e','m','e','n','t','s'};
 
     /* @@ Wine registry key: HKCU\Software\Wine\Fonts\Replacements */
-    if (!(hkey = reg_open_key( wine_fonts_key, replacementsW, sizeof(replacementsW) ))) return;
+    if (!(hkey = reg_create_key( wine_fonts_key, replacementsW, sizeof(replacementsW), 0, NULL ))) return;
+    add_default_replacements( hkey );
 
     while (reg_enum_value( hkey, i++, info, sizeof(buffer), value, sizeof(value) ))
     {
@@ -1389,6 +1451,7 @@ static void load_font_list_from_cache(void)
     struct gdi_font_family *family;
     HKEY hkey_family;
     WCHAR *second_name = (WCHAR *)info->Data;
+    WCHAR name[LF_FULLFACESIZE];
 
     while (!NtEnumerateKey( wine_fonts_cache_key, family_index++, KeyNodeInformation, enum_info,
                             sizeof(buffer), &total_size ))
@@ -1397,10 +1460,11 @@ static void load_font_list_from_cache(void)
                                           enum_info->NameLength )))
             continue;
         TRACE( "opened family key %s\n", debugstr_wn(enum_info->Name, enum_info->NameLength / sizeof(WCHAR)) );
+        lstrcpynW( name, enum_info->Name, min( enum_info->NameLength / sizeof(WCHAR) + 1, ARRAY_SIZE(name) ) );
         if (!query_reg_value( hkey_family, NULL, info, sizeof(buffer) ))
             second_name[0] = 0;
 
-        family = create_family( buffer, second_name );
+        family = create_family( name, second_name );
 
         load_face_from_cache( hkey_family, family, buffer, sizeof(buffer), TRUE );
 
@@ -1667,18 +1731,23 @@ static const struct font_links_defaults_list
     }
 };
 
-#define IGX_SYSTEM_LINK_REVISION 2
+#define IGX_SYSTEM_LINK_REVISION 3
 
 #ifdef __APPLE__
 # define IGX_APPLE_LINKS_JP \
+    "ipagp.ttf,IPAPGothic\0" \
+    "NotoSansCJK-Regular.ttc,Noto Sans CJK JP\0" \
     "HiraginoSans.ttc,Hiragino Sans\0" \
     "HiraginoMinchoProN.ttc,Hiragino Mincho ProN\0"
 # define IGX_APPLE_LINKS_SC \
+    "NotoSansCJK-Regular.ttc,Noto Sans CJK SC\0" \
     "PingFang.ttc,PingFang SC\0" \
     "HiraginoSansGB.ttc,Hiragino Sans GB\0"
 # define IGX_APPLE_LINKS_TC \
+    "NotoSansCJK-Regular.ttc,Noto Sans CJK TC\0" \
     "PingFang.ttc,PingFang TC\0"
 # define IGX_APPLE_LINKS_KR \
+    "NotoSansCJK-Regular.ttc,Noto Sans CJK KR\0" \
     "AppleSDGothicNeo.ttc,Apple SD Gothic Neo\0"
 #else
 # define IGX_APPLE_LINKS_JP
@@ -2312,6 +2381,14 @@ found:
     return face;
 }
 
+static const struct { DWORD fs; const char *proportional, *fixed; } igx_script_defaults[] =
+{
+    { FS_JISJAPAN, "MS PGothic", "MS Gothic" },
+    { FS_CHINESESIMP, "Microsoft YaHei", "NSimSun" },
+    { FS_CHINESETRAD, "PMingLiU", "MingLiU" },
+    { FS_WANSUNG, "Gulim", "GulimChe" },
+};
+
 static struct gdi_font_face *find_any_face( const LOGFONTW *lf, FONTSIGNATURE fs,
                                             BOOL can_use_bitmap, BOOL want_vertical )
 {
@@ -2330,6 +2407,16 @@ static struct gdi_font_face *find_any_face( const LOGFONTW *lf, FONTSIGNATURE fs
         }
 
         if (!(family = find_family_from_any_name(name))) continue;
+        if ((face = find_best_matching_face( family, lf, fs, FALSE ))) return face;
+    }
+    for (i = 0; i < ARRAY_SIZE(igx_script_defaults); i++)
+    {
+        BOOL fixed = (lf->lfPitchAndFamily & FIXED_PITCH) || (lf->lfPitchAndFamily & 0xf0) == FF_MODERN;
+
+        if (!(fs.fsCsb[0] & igx_script_defaults[i].fs)) continue;
+        asciiz_to_unicode( name + 1, fixed ? igx_script_defaults[i].fixed : igx_script_defaults[i].proportional );
+        name[0] = '@';
+        if (!(family = find_family_from_any_name( name + !want_vertical ))) continue;
         if ((face = find_best_matching_face( family, lf, fs, FALSE ))) return face;
     }
     /* otherwise try only scalable */
@@ -6648,6 +6735,23 @@ static void load_directory_fonts( WCHAR *path, UINT flags )
     NtClose( handle );
 }
 
+static void load_bundled_fonts(void)
+{
+    const char *dir = getenv( "IGAMECX_FONT_DIR" );
+    WCHAR path[1024];
+    DWORD i, len;
+
+    if (!dir || dir[0] != '/') return;
+    asciiz_to_unicode( path, "\\??\\unix" );
+    len = lstrlenW( path );
+    if (RtlUTF8ToUnicodeN( path + len, (ARRAY_SIZE(path) - len - 2) * sizeof(WCHAR), &i, dir, strlen(dir) )) return;
+    len += i / sizeof(WCHAR);
+    for (i = 0; i < len; i++) if (path[i] == '/') path[i] = '\\';
+    path[len++] = '\\';
+    path[len] = 0;
+    load_directory_fonts( path, ADDFONT_EXTERNAL_FONT );
+}
+
 static void load_file_system_fonts(void)
 {
     char value_buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024 * sizeof(WCHAR)])];
@@ -6661,6 +6765,8 @@ static void load_file_system_fonts(void)
     /* Wine data directory */
     get_fonts_data_dir_path( NULL, path );
     load_directory_fonts( path, ADDFONT_EXTERNAL_FONT );
+
+    load_bundled_fonts();
 
     /* custom paths */
     /* @@ Wine registry key: HKCU\Software\Wine\Fonts */

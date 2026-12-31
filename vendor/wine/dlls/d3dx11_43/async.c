@@ -404,3 +404,50 @@ HRESULT WINAPI D3DX11CreateAsyncResourceLoaderW(HMODULE module, const WCHAR *res
 
     return S_OK;
 }
+
+HRESULT WINAPI D3DX11CompileFromResourceA(HMODULE module, const char *resource, const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX11ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, filename %s, target %s.\n", module, debugstr_a(resource),
+            debugstr_a(filename), debugstr_a(target));
+
+    if (pump)
+        FIXME("Unimplemented ID3DX11ThreadPump handling.\n");
+    if (SUCCEEDED(hr = d3dx_load_resource_a(module, resource, &data, &size)))
+        hr = D3DCompile(data, size, filename, defines, include, entry_point, target, sflags, eflags,
+                shader, error_messages);
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX11CompileFromResourceW(HMODULE module, const WCHAR *resource, const WCHAR *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX11ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    char filename_a[MAX_PATH];
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, filename %s, target %s.\n", module, debugstr_w(resource),
+            debugstr_w(filename), debugstr_a(target));
+
+    if (pump)
+        FIXME("Unimplemented ID3DX11ThreadPump handling.\n");
+    if (filename)
+        WideCharToMultiByte(CP_ACP, 0, filename, -1, filename_a, sizeof(filename_a), NULL, NULL);
+    if (SUCCEEDED(hr = d3dx_load_resource_w(module, resource, &data, &size)))
+        hr = D3DCompile(data, size, filename ? filename_a : NULL, defines, include, entry_point, target,
+                sflags, eflags, shader, error_messages);
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}

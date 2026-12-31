@@ -282,6 +282,18 @@ int spool_abort_doc( DC_ATTR *dc_attr, HANDLE hspool );
 
 void print_call_start_page( DC_ATTR *dc_attr );
 
+struct pdf;
+extern struct pdf *pdf_create( const DEVMODEW *devmode );
+extern HDC pdf_get_dc( struct pdf *pdf );
+extern BOOL pdf_reset( struct pdf *pdf, const DEVMODEW *devmode );
+extern INT pdf_start_doc( struct pdf *pdf, const WCHAR *name, const WCHAR *output );
+extern INT pdf_start_page( struct pdf *pdf );
+extern INT pdf_end_page( struct pdf *pdf );
+extern INT pdf_end_doc( struct pdf *pdf );
+extern void pdf_abort( struct pdf *pdf );
+extern void pdf_destroy( struct pdf *pdf );
+extern INT pdf_get_caps( struct pdf *pdf, INT cap, BOOL *handled );
+
 static inline int get_dib_stride( int width, int bpp )
 {
     return ((width * bpp + 31) >> 3) & ~3;

@@ -280,6 +280,9 @@ struct fx_write_context
     struct vkd3d_bytecode_buffer unstructured;
     struct vkd3d_bytecode_buffer structured;
     struct vkd3d_bytecode_buffer objects;
+    struct vkd3d_bytecode_buffer resources;
+    uint32_t resource_count, object_entry_count, pass_index, state_index, element_index;
+    bool in_sampler;
 
     struct rb_tree strings;
     struct list types;
@@ -1108,8 +1111,10 @@ static void write_fx_2_pass(struct hlsl_ir_var *var, struct fx_write_context *fx
     count_offset = put_u32(buffer, 0);
 
     write_fx_2_annotations(var, annotation_count_offset, fx);
+    fx->in_sampler = false;
     count = write_state_block(var, 0, fx);
     set_u32(buffer, count_offset, count);
+    ++fx->pass_index;
 
     /* For some reason every pass adds to the total shader object count. */
     fx->shader_count++;
@@ -1823,6 +1828,7 @@ static void write_fx_2_technique(struct hlsl_ir_var *var, struct fx_write_contex
 
     write_fx_2_annotations(var, annotation_count_offset, fx);
 
+    fx->pass_index = 0;
     LIST_FOR_EACH_ENTRY(pass, &var->scope->vars, struct hlsl_ir_var, scope_entry)
     {
         write_pass(pass, fx);
@@ -1960,6 +1966,9 @@ static bool compile_shader(const struct hlsl_ir_compile *compile, struct fx_writ
     return ret >= 0;
 }
 
+static uint32_t write_fx_2_sampler(const struct hlsl_ir_var *var, unsigned int elements_count,
+        struct fx_write_context *fx);
+
 static uint32_t write_fx_2_object_initializer(const struct hlsl_ir_var *var, struct fx_write_context *fx)
 {
     const struct hlsl_type *type = hlsl_get_multiarray_element_type(var->data_type);
@@ -1970,58 +1979,55 @@ static uint32_t write_fx_2_object_initializer(const struct hlsl_ir_var *var, str
     struct vkd3d_shader_code code;
     const void *data;
 
+    if (type->class == HLSL_CLASS_SAMPLER)
+        return write_fx_2_sampler(var, elements_count, fx);
+
     for (i = 0; i < elements_count; ++i)
     {
-        if (type->class == HLSL_CLASS_SAMPLER)
-        {
-            hlsl_fixme(ctx, &var->loc, "Writing fx_2_0 sampler objects initializers is not implemented.");
-        }
-        else
-        {
-            size = 0;
-            memset(&code, 0, sizeof(code));
+        size = 0;
+        memset(&code, 0, sizeof(code));
 
-            switch (type->class)
+        switch (type->class)
+        {
+            case HLSL_CLASS_STRING:
             {
-                case HLSL_CLASS_STRING:
+                const char *string = var->default_values[i].string ? var->default_values[i].string : "";
+                size = strlen(string) + 1;
+                data = string;
+                break;
+            }
+            case HLSL_CLASS_TEXTURE:
+                break;
+            case HLSL_CLASS_PIXEL_SHADER:
+            case HLSL_CLASS_VERTEX_SHADER:
+                if (var->default_values
+                        && var->default_values[i].shader
+                        && compile_shader(var->default_values[i].shader, fx, &code))
                 {
-                    const char *string = var->default_values[i].string ? var->default_values[i].string : "";
-                    size = strlen(string) + 1;
-                    data = string;
-                    break;
+                    size = code.size;
+                    data = code.code;
                 }
-                case HLSL_CLASS_TEXTURE:
-                    break;
-                case HLSL_CLASS_PIXEL_SHADER:
-                case HLSL_CLASS_VERTEX_SHADER:
-                    if (var->default_values
-                            && var->default_values[i].shader
-                            && compile_shader(var->default_values[i].shader, fx, &code))
-                    {
-                        size = code.size;
-                        data = code.code;
-                    }
-                    break;
-                default:
-                    vkd3d_unreachable();
-            }
-            id = fx->object_variable_count++;
-
-            put_u32(&fx->unstructured, id);
-
-            put_u32(buffer, id);
-            put_u32(buffer, size);
-            if (size)
-            {
-                static const uint32_t pad;
-
-                bytecode_put_bytes(buffer, data, size);
-                if (size % 4)
-                    bytecode_put_bytes_unaligned(buffer, &pad, 4 - (size % 4));
-            }
-
-            vkd3d_shader_free_shader_code(&code);
+                break;
+            default:
+                vkd3d_unreachable();
         }
+        id = fx->object_variable_count++;
+
+        put_u32(&fx->unstructured, id);
+
+        put_u32(buffer, id);
+        put_u32(buffer, size);
+        ++fx->object_entry_count;
+        if (size)
+        {
+            static const uint32_t pad;
+
+            bytecode_put_bytes(buffer, data, size);
+            if (size % 4)
+                bytecode_put_bytes_unaligned(buffer, &pad, 4 - (size % 4));
+        }
+
+        vkd3d_shader_free_shader_code(&code);
     }
 
     return offset;
@@ -2191,45 +2197,243 @@ static uint32_t write_fx_2_state_type(const struct hlsl_state_block_entry *entry
     return offset;
 }
 
+struct fx_state_table
+{
+    const struct fx_state *ptr;
+    unsigned int count;
+};
+
+static struct fx_state_table fx_get_state_table(enum hlsl_type_class type_class,
+        unsigned int major, unsigned int minor);
+static bool is_object_fx_type(enum state_property_component_type type);
+static bool state_block_contains_state(const struct hlsl_state_block_entry *entry, unsigned int start_index,
+        struct hlsl_state_block *block);
+
+static void write_fx_2_resource(struct fx_write_context *fx, uint32_t usage, const void *data, uint32_t size)
+{
+    struct vkd3d_bytecode_buffer *buffer = &fx->resources;
+    static const uint32_t pad;
+
+    put_u32(buffer, fx->in_sampler ? ~0u : fx->technique_count);
+    put_u32(buffer, fx->in_sampler ? fx->parameter_count : fx->pass_index);
+    put_u32(buffer, fx->element_index);
+    put_u32(buffer, fx->state_index);
+    put_u32(buffer, usage);
+    put_u32(buffer, size);
+    bytecode_put_bytes(buffer, data, size);
+    if (size % 4)
+        bytecode_put_bytes_unaligned(buffer, &pad, 4 - (size % 4));
+    ++fx->resource_count;
+}
+
+static char *get_fx_2_reference_name(struct hlsl_ir_node *node)
+{
+    const struct hlsl_ir_var *var = NULL;
+    struct hlsl_ir_node *index = NULL;
+    struct vkd3d_string_buffer string;
+    char *ret;
+
+    if (node->type == HLSL_IR_LOAD)
+    {
+        struct hlsl_ir_load *load = hlsl_ir_load(node);
+
+        var = load->src.var;
+        if (load->src.path_len == 1)
+            index = load->src.path[0].node;
+        else if (load->src.path_len)
+            return NULL;
+    }
+    else if (node->type == HLSL_IR_INDEX)
+    {
+        struct hlsl_ir_index *i = hlsl_ir_index(node);
+
+        if (i->val.node->type != HLSL_IR_LOAD || hlsl_ir_load(i->val.node)->src.path_len)
+            return NULL;
+        var = hlsl_ir_load(i->val.node)->src.var;
+        index = i->idx.node;
+    }
+    if (!var || (index && index->type != HLSL_IR_CONSTANT))
+        return NULL;
+
+    vkd3d_string_buffer_init(&string);
+    if (index)
+        vkd3d_string_buffer_printf(&string, "%s[%u]", var->name, hlsl_ir_constant(index)->value.u[0].u);
+    else
+        vkd3d_string_buffer_printf(&string, "%s", var->name);
+    ret = vkd3d_strdup(string.buffer);
+    vkd3d_string_buffer_cleanup(&string);
+    return ret;
+}
+
+static void write_fx_2_state(const struct hlsl_ir_var *var, struct hlsl_state_block_entry *entry,
+        struct fx_write_context *fx, uint32_t *type_offset, uint32_t *value_offset)
+{
+    struct vkd3d_bytecode_buffer *unstructured = &fx->unstructured;
+    struct hlsl_ir_node *value_node = entry->args->node;
+    const struct fx_state *state = NULL;
+    struct hlsl_ctx *ctx = fx->ctx;
+    struct hlsl_ir_constant *c;
+    struct fx_state_table table;
+    struct vkd3d_shader_code code;
+    uint32_t base_type, class, rows;
+    char *name;
+    unsigned int i;
+
+    *type_offset = *value_offset = 0;
+
+    if (value_node->type == HLSL_IR_CONSTANT)
+    {
+        *type_offset = write_fx_2_state_type(entry, fx);
+        *value_offset = unstructured->size;
+        for (i = 0; i < entry->args_count; ++i)
+        {
+            c = hlsl_ir_constant(entry->args[i].node);
+            put_u32(unstructured, c->value.u[0].u);
+        }
+        return;
+    }
+
+    table = fx_get_state_table(fx->in_sampler ? HLSL_CLASS_SAMPLER : HLSL_CLASS_PASS,
+            ctx->profile->major_version, ctx->profile->minor_version);
+    for (i = 0; i < table.count; ++i)
+    {
+        if (table.ptr[i].id == entry->name_id)
+            state = &table.ptr[i];
+    }
+    if (!state || entry->args_count != 1)
+    {
+        hlsl_fixme(ctx, &var->loc, "Unsupported assignment type for state %s.", entry->name);
+        return;
+    }
+
+    switch (state->type)
+    {
+        case FX_TEXTURE:
+            base_type = D3DXPT_TEXTURE;
+            break;
+        case FX_VERTEXSHADER:
+            base_type = D3DXPT_VERTEXSHADER;
+            break;
+        case FX_PIXELSHADER:
+            base_type = D3DXPT_PIXELSHADER;
+            break;
+        case FX_BOOL:
+            base_type = D3DXPT_BOOL;
+            break;
+        case FX_FLOAT:
+            base_type = D3DXPT_FLOAT;
+            break;
+        default:
+            base_type = D3DXPT_INT;
+            break;
+    }
+    class = is_object_fx_type(state->type) ? D3DXPC_OBJECT
+            : state->class == HLSL_CLASS_SCALAR ? D3DXPC_SCALAR : D3DXPC_VECTOR;
+    rows = state->class == HLSL_CLASS_VECTOR ? state->dimx : 1;
+
+    *type_offset = put_u32(unstructured, base_type);
+    put_u32(unstructured, class);
+    put_u32(unstructured, 0); /* Name */
+    put_u32(unstructured, 0); /* Semantic */
+    put_u32(unstructured, 0); /* Element count */
+    if (class == D3DXPC_SCALAR)
+    {
+        put_u32(unstructured, 1);
+        put_u32(unstructured, 1);
+    }
+    else if (class == D3DXPC_VECTOR)
+    {
+        put_u32(unstructured, rows);
+        put_u32(unstructured, 1);
+    }
+
+    *value_offset = unstructured->size;
+    if (class == D3DXPC_OBJECT)
+        put_u32(unstructured, fx->object_variable_count++);
+    else
+        for (i = 0; i < rows; ++i)
+            put_u32(unstructured, 0);
+
+    if (value_node->type == HLSL_IR_COMPILE && (state->type == FX_VERTEXSHADER || state->type == FX_PIXELSHADER))
+    {
+        memset(&code, 0, sizeof(code));
+        if (compile_shader(hlsl_ir_compile(value_node), fx, &code))
+            write_fx_2_resource(fx, 0, code.code, code.size);
+        else
+            set_status(fx, VKD3D_ERROR_INVALID_SHADER);
+        vkd3d_shader_free_shader_code(&code);
+    }
+    else if ((name = get_fx_2_reference_name(value_node)))
+    {
+        write_fx_2_resource(fx, 1, name, strlen(name) + 1);
+        vkd3d_free(name);
+    }
+    else
+    {
+        hlsl_fixme(ctx, &var->loc, "Unsupported assignment type for state %s.", entry->name);
+    }
+}
+
 static void write_fx_2_state_assignment(const struct hlsl_ir_var *var,
         struct hlsl_state_block_entry *entry, struct fx_write_context *fx)
 {
-    struct vkd3d_bytecode_buffer *unstructured = &fx->unstructured;
     struct vkd3d_bytecode_buffer *buffer = &fx->structured;
-    uint32_t value = 0, type = 0, rhs_offset, type_offset;
-    struct hlsl_ir_node *value_node = entry->args->node;
-    struct hlsl_ctx *ctx = fx->ctx;
-    struct hlsl_ir_constant *c;
+    uint32_t type_offset, value_offset;
+
+    fx->element_index = ~0u;
+    write_fx_2_state(var, entry, fx, &type_offset, &value_offset);
 
     put_u32(buffer, entry->name_id);
     put_u32(buffer, entry->lhs_index);
-    type_offset = put_u32(buffer, 0);
-    rhs_offset = put_u32(buffer, 0);
-
-    switch (value_node->type)
-    {
-        case HLSL_IR_CONSTANT:
-        {
-            type = write_fx_2_state_type(entry, fx);
-            value = unstructured->size;
-
-            for (int i = 0; i < entry->args_count; ++i)
-            {
-                c = hlsl_ir_constant(entry->args[i].node);
-                put_u32(unstructured, c->value.u[0].u);
-            }
-            break;
-        }
-        default:
-            hlsl_fixme(ctx, &var->loc, "Unsupported assignment type for state %s.", entry->name);
-    }
-
-    set_u32(buffer, type_offset, type);
-    set_u32(buffer, rhs_offset, value);
+    put_u32(buffer, type_offset);
+    put_u32(buffer, value_offset);
 }
 
 static void resolve_fx_2_state_block_values(struct hlsl_ir_var *var, struct hlsl_state_block_entry *entry,
         struct fx_write_context *fx);
+
+static uint32_t write_fx_2_sampler(const struct hlsl_ir_var *var, unsigned int elements_count,
+        struct fx_write_context *fx)
+{
+    struct vkd3d_bytecode_buffer list = { 0 };
+    unsigned int element, i;
+    uint32_t offset;
+
+    fx->in_sampler = true;
+    for (element = 0; element < elements_count; ++element)
+    {
+        struct hlsl_state_block *block = var->state_blocks && element < var->state_block_count
+                ? var->state_blocks[element] : NULL;
+        uint32_t count_offset = put_u32(&list, 0), count = 0;
+
+        fx->element_index = elements_count > 1 ? element : ~0u;
+        for (i = 0; block && i < block->count; ++i)
+        {
+            struct hlsl_state_block_entry *entry = block->entries[i];
+            uint32_t type_offset, value_offset;
+
+            if (state_block_contains_state(entry, i + 1, block))
+                continue;
+
+            resolve_fx_2_state_block_values((struct hlsl_ir_var *)var, entry, fx);
+            fx->state_index = count;
+            write_fx_2_state(var, entry, fx, &type_offset, &value_offset);
+
+            put_u32(&list, entry->name_id);
+            put_u32(&list, entry->lhs_index);
+            put_u32(&list, type_offset);
+            put_u32(&list, value_offset);
+            ++count;
+        }
+        set_u32(&list, count_offset, count);
+    }
+    fx->in_sampler = false;
+
+    offset = fx->unstructured.size;
+    bytecode_put_bytes(&fx->unstructured, list.data, list.size);
+    vkd3d_free(list.data);
+    return offset;
+}
 
 static const struct fx_write_context_ops fx_2_ops =
 {
@@ -2265,11 +2469,11 @@ static int hlsl_fx_2_write(struct hlsl_ctx *ctx, struct vkd3d_shader_code *out)
 
     write_fx_2_parameters(&fx);
     write_techniques(ctx->globals, &fx);
-    put_u32(structured, fx.object_variable_count - 1);
-    put_u32(structured, 0); /* Resource count */
+    put_u32(structured, fx.object_entry_count);
+    put_u32(structured, fx.resource_count);
 
     bytecode_put_bytes(structured, fx.objects.data, fx.objects.size);
-    /* TODO: resources */
+    bytecode_put_bytes(structured, fx.resources.data, fx.resources.size);
 
     set_u32(structured, parameter_count, fx.parameter_count);
     set_u32(structured, object_count, fx.object_variable_count);
@@ -2285,6 +2489,7 @@ static int hlsl_fx_2_write(struct hlsl_ctx *ctx, struct vkd3d_shader_code *out)
     vkd3d_free(fx.unstructured.data);
     vkd3d_free(fx.structured.data);
     vkd3d_free(fx.objects.data);
+    vkd3d_free(fx.resources.data);
 
     if (!fx.technique_count)
         hlsl_error(ctx, &ctx->location, VKD3D_SHADER_ERROR_HLSL_MISSING_TECHNIQUE, "No techniques found.");
@@ -3084,11 +3289,6 @@ static const struct fx_state fx_5_blend_states[] =
     { "RenderTargetWriteMask", HLSL_CLASS_BLEND_STATE, HLSL_CLASS_SCALAR, FX_UINT8, 1, 8, 44 },
 };
 
-struct fx_state_table
-{
-    const struct fx_state *ptr;
-    unsigned int count;
-};
 
 static struct fx_state_table fx_get_state_table(enum hlsl_type_class type_class,
         unsigned int major, unsigned int minor)
@@ -3243,6 +3443,9 @@ static void resolve_fx_2_state_block_values(struct hlsl_ir_var *var,
 
         return;
     }
+
+    if (entry->args->node->type == HLSL_IR_LOAD || entry->args->node->type == HLSL_IR_INDEX)
+        return;
 
     base_type = hlsl_type_from_fx_type(state->type);
     switch (state->class)
@@ -3625,6 +3828,7 @@ static uint32_t write_state_block(struct hlsl_ir_var *var, unsigned int block_in
             /* Resolve special constant names and property names. */
             resolve_state_block_values(var, entry, fx);
 
+            fx->state_index = count;
             write_state_assignment(var, entry, fx);
             ++count;
         }

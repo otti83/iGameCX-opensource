@@ -53,6 +53,8 @@ typedef UInt32 AudioDeviceID;
 enum { kAudioObjectUnknown = 0 };
 #define IGX_IOS_OUTPUT_DEV_ID 1
 #define IGX_IOS_OUTPUT_UID "ios-default-out"
+#define IGX_IOS_INPUT_DEV_ID 2
+#define IGX_IOS_INPUT_UID "ios-default-in"
 #else
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioFormat.h>
@@ -120,6 +122,7 @@ struct coreaudio_stream
     INT32 getbuf_last;
     WAVEFORMATEX *fmt;
     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
+    float peak[4];
 };
 
 static ULONG_PTR zero_bits = 0;
@@ -229,29 +232,34 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
 static NTSTATUS unix_get_endpoint_ids(void *args)
 {
     struct get_endpoint_ids_params *params = args;
-    static const WCHAR nameW[] = {'i','O','S',' ','O','u','t','p','u','t',0};
-    static const char uid[] = IGX_IOS_OUTPUT_UID;
+    static const WCHAR outputW[] = {'i','O','S',' ','O','u','t','p','u','t',0};
+    static const WCHAR inputW[] = {'i','O','S',' ','M','i','c','r','o','p','h','o','n','e',0};
+    const BOOL capture = params->flow == eCapture;
+    const WCHAR *nameW = capture ? inputW : outputW;
+    const char *uid = capture ? IGX_IOS_INPUT_UID : IGX_IOS_OUTPUT_UID;
+    const size_t name_size = capture ? sizeof(inputW) : sizeof(outputW);
+    const size_t uid_size = strlen(uid) + 1;
     struct endpoint *endpoint = params->endpoints;
     unsigned int needed, offset;
 
     params->num = 0;
     params->default_idx = 0;
 
-    if(params->flow != eRender){
+    if(params->flow != eRender && !(capture && dlsym(RTLD_DEFAULT, "igx_audio_record_begin"))){
         params->result = S_OK;
         return STATUS_SUCCESS;
     }
 
     params->num = 1;
     offset = needed = sizeof(*endpoint) * params->num;
-    needed += sizeof(nameW) + ((sizeof(uid) + 1) & ~1);
+    needed += name_size + ((uid_size + 1) & ~1);
 
     if(needed <= params->size){
         endpoint->name = offset;
-        memcpy((char *)params->endpoints + offset, nameW, sizeof(nameW));
-        offset += sizeof(nameW);
+        memcpy((char *)params->endpoints + offset, nameW, name_size);
+        offset += name_size;
         endpoint->device = offset;
-        memcpy((char *)params->endpoints + offset, uid, sizeof(uid));
+        memcpy((char *)params->endpoints + offset, uid, uid_size);
         params->result = S_OK;
     }else{
         params->size = needed;
@@ -735,6 +743,8 @@ static AudioDeviceID dev_id_from_device(const char *device)
 {
     if(!strcmp(device, IGX_IOS_OUTPUT_UID))
         return IGX_IOS_OUTPUT_DEV_ID;
+    if(!strcmp(device, IGX_IOS_INPUT_UID))
+        return IGX_IOS_INPUT_DEV_ID;
     WARN("Unknown device UID %s\n", device);
     return kAudioObjectUnknown;
 }
@@ -1474,6 +1484,19 @@ static NTSTATUS unix_create_stream(void *args)
     stream->flags = params->flags;
     stream->share = params->share;
 
+#if TARGET_OS_IPHONE
+    if (stream->flow == eCapture)
+    {
+        int (*begin)(void) = dlsym(RTLD_DEFAULT, "igx_audio_record_begin");
+        if (!begin || !begin())
+        {
+            ERR("no microphone: %s\n", begin ? "the user has not allowed it" : "the host has no recording hook");
+            params->result = E_ACCESSDENIED;
+            goto end;
+        }
+    }
+#endif
+
 #if !TARGET_OS_IPHONE
     if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
                                                               &min_period_frames,
@@ -1572,6 +1595,10 @@ static NTSTATUS unix_release_stream( void *args )
 #if TARGET_OS_IPHONE
     ca_host_unregister(stream);
 #endif
+
+    if (stream->flow == eRender)
+        TRACE("stream peak %.3f %.3f %.3f %.3f (%u channels, %u frames)\n", stream->peak[0], stream->peak[1],
+                stream->peak[2], stream->peak[3], stream->fmt->nChannels, (unsigned int)stream->written_frames);
 
     if(stream->unit){
         AudioOutputUnitStop(stream->unit);
@@ -2105,6 +2132,28 @@ end:
     return STATUS_SUCCESS;
 }
 
+static void trace_peaks(struct coreaudio_stream *stream, const BYTE *buffer, UINT32 frames)
+{
+    const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)stream->fmt;
+    unsigned int channels = stream->fmt->nChannels, bits = stream->fmt->wBitsPerSample, c;
+    BOOL is_float = stream->fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+            || (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && ext->SubFormat.Data1 == WAVE_FORMAT_IEEE_FLOAT);
+    UINT32 i;
+
+    for (i = 0; i < frames; ++i)
+    {
+        for (c = 0; c < channels && c < ARRAY_SIZE(stream->peak); ++c)
+        {
+            float v;
+            if (is_float && bits == 32) v = ((const float *)buffer)[i * channels + c];
+            else if (bits == 16) v = ((const short *)buffer)[i * channels + c] / 32768.0f;
+            else return;
+            if (v < 0) v = -v;
+            if (v > stream->peak[c]) stream->peak[c] = v;
+        }
+    }
+}
+
 static NTSTATUS unix_release_render_buffer(void *args)
 {
     struct release_render_buffer_params *params = args;
@@ -2134,6 +2183,9 @@ static NTSTATUS unix_release_render_buffer(void *args)
                            stream->wri_offs_frames * stream->fmt->nBlockAlign,
                            stream->bufsize_frames * stream->fmt->nBlockAlign,
                            buffer, params->written_frames * stream->fmt->nBlockAlign);
+
+        if (TRACE_ON(coreaudio) && !(params->flags & AUDCLNT_BUFFERFLAGS_SILENT))
+            trace_peaks(stream, buffer, params->written_frames);
 
         stream->wri_offs_frames += params->written_frames;
         stream->wri_offs_frames %= stream->bufsize_frames;

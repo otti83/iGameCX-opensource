@@ -710,25 +710,43 @@ static HRESULT WINAPI d3drm_device1_InitFromClipper(IDirect3DRMDevice *iface,
         clipper, guid, width, height);
 }
 
+static HRESULT d3drm_device_show(struct d3drm_device *device)
+{
+    BOOL (WINAPI *client_to_screen)(HWND, POINT *);
+    HWND window;
+    POINT at = {0, 0};
+    RECT rect;
+
+    if (!device->primary_surface || !device->render_target)
+        return D3DRM_OK;
+    if (FAILED(IDirectDrawClipper_GetHWnd(device->clipper, &window)) || !window)
+        return D3DRM_OK;
+    if (!(client_to_screen = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "ClientToScreen")))
+        return D3DRMERR_BADOBJECT;
+    client_to_screen(window, &at);
+    SetRect(&rect, at.x, at.y, at.x + device->width, at.y + device->height);
+    return IDirectDrawSurface_Blt(device->primary_surface, &rect, device->render_target, NULL, DDBLT_WAIT, NULL);
+}
+
 static HRESULT WINAPI d3drm_device3_Update(IDirect3DRMDevice3 *iface)
 {
-    FIXME("iface %p stub!\n", iface);
+    TRACE("iface %p.\n", iface);
 
-    return D3DRM_OK;
+    return d3drm_device_show(impl_from_IDirect3DRMDevice3(iface));
 }
 
 static HRESULT WINAPI d3drm_device2_Update(IDirect3DRMDevice2 *iface)
 {
-    FIXME("iface %p stub!\n", iface);
+    TRACE("iface %p.\n", iface);
 
-    return D3DRM_OK;
+    return d3drm_device_show(impl_from_IDirect3DRMDevice2(iface));
 }
 
 static HRESULT WINAPI d3drm_device1_Update(IDirect3DRMDevice *iface)
 {
-    FIXME("iface %p stub!\n", iface);
+    TRACE("iface %p.\n", iface);
 
-    return D3DRM_OK;
+    return d3drm_device_show(impl_from_IDirect3DRMDevice(iface));
 }
 
 static HRESULT WINAPI d3drm_device3_AddUpdateCallback(IDirect3DRMDevice3 *iface,

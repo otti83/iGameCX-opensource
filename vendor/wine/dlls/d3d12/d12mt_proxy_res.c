@@ -18,6 +18,7 @@ struct name                                                                     
     UINT64 handle;                                                               \
     ID3D12Device *device;                                                        \
     UINT sparse_kind;                                                           \
+    struct d12mt_private_store private_store;                                    \
 };                                                                               \
 static inline struct name *name##_from_iface( itype *iface )                     \
 {                                                                                \
@@ -38,6 +39,7 @@ static ULONG STDMETHODCALLTYPE name##_Release( itype *iface )                   
     if (!refcount)                                                               \
     {                                                                            \
         d12mt_release_handle( object->handle );                                  \
+        d12mt_private_store_cleanup( &object->private_store );                   \
         if (object->device) ID3D12Device_Release( object->device );              \
         free( object );                                                          \
     }                                                                            \
@@ -46,20 +48,17 @@ static ULONG STDMETHODCALLTYPE name##_Release( itype *iface )                   
 static HRESULT STDMETHODCALLTYPE name##_GetPrivateData( itype *iface,            \
         REFGUID guid, UINT *data_size, void *data )                              \
 {                                                                                \
-    FIXME( #name " %p stub (d12mt M1).\n", iface );                              \
-    return E_NOTIMPL;                                                            \
+    return d12mt_private_store_get( &name##_from_iface( iface )->private_store, guid, data_size, data );\
 }                                                                                \
 static HRESULT STDMETHODCALLTYPE name##_SetPrivateData( itype *iface,            \
         REFGUID guid, UINT data_size, const void *data )                         \
 {                                                                                \
-    FIXME( #name " %p stub (d12mt M1).\n", iface );                              \
-    return E_NOTIMPL;                                                            \
+    return d12mt_private_store_set( &name##_from_iface( iface )->private_store, guid, data_size, data, FALSE );\
 }                                                                                \
 static HRESULT STDMETHODCALLTYPE name##_SetPrivateDataInterface( itype *iface,   \
         REFGUID guid, const IUnknown *data )                                     \
 {                                                                                \
-    FIXME( #name " %p stub (d12mt M1).\n", iface );                              \
-    return E_NOTIMPL;                                                            \
+    return d12mt_private_store_set( &name##_from_iface( iface )->private_store, guid, 0, data, TRUE );\
 }                                                                                \
 static HRESULT STDMETHODCALLTYPE name##_SetName( itype *iface, const WCHAR *n )  \
 {                                                                                \
@@ -596,6 +595,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_resource_Map( ID3D12Resource *iface,
     params.subresource = sub_resource;
     params.range_ptr = (UINT64)(UINT_PTR)read_range;
     params.hr = (UINT32)E_FAIL;
+    params.data = !data;
     if ((status = D12MT_CALL( resource_map, &params )))
     {
         ERR( "dispatch failed, status %#lx.\n", (long)status );
@@ -664,20 +664,46 @@ static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE d12mt_resource_GetGPUVirtualA
     return params.va;
 }
 
+static HRESULT d12mt_resource_subresource( struct d12mt_resource *resource, enum d12mt_funcs func, UINT sub_resource,
+        const D3D12_BOX *box, const void *data, UINT row_pitch, UINT slice_pitch )
+{
+    struct d12mt_resource_subresource_params params;
+    NTSTATUS status;
+
+    memset( &params, 0, sizeof(params) );
+    params.resource = resource->handle;
+    params.data = (UINT64)(UINT_PTR)data;
+    params.box_ptr = (UINT64)(UINT_PTR)box;
+    params.subresource = sub_resource;
+    params.row_pitch = row_pitch;
+    params.slice_pitch = slice_pitch;
+    params.hr = (UINT32)E_FAIL;
+    status = func == unix_d12mt_resource_write_subresource ? D12MT_CALL( resource_write_subresource, &params )
+                                                           : D12MT_CALL( resource_read_subresource, &params );
+    if (status)
+    {
+        ERR( "dispatch failed, status %#lx.\n", (long)status );
+        return E_FAIL;
+    }
+    return (HRESULT)params.hr;
+}
+
 static HRESULT STDMETHODCALLTYPE d12mt_resource_WriteToSubresource( ID3D12Resource *iface,
         UINT dst_sub_resource, const D3D12_BOX *dst_box, const void *src_data,
         UINT src_row_pitch, UINT src_slice_pitch )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sub_resource %u, box %p, data %p.\n", iface, dst_sub_resource, dst_box, src_data );
+    return d12mt_resource_subresource( d12mt_resource_from_iface( iface ), unix_d12mt_resource_write_subresource,
+            dst_sub_resource, dst_box, src_data, src_row_pitch, src_slice_pitch );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_resource_ReadFromSubresource( ID3D12Resource *iface,
         void *dst_data, UINT dst_row_pitch, UINT dst_slice_pitch, UINT src_sub_resource,
         const D3D12_BOX *src_box )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    TRACE( "iface %p, sub_resource %u, box %p, data %p.\n", iface, src_sub_resource, src_box, dst_data );
+    return d12mt_resource_subresource( d12mt_resource_from_iface( iface ), unix_d12mt_resource_read_subresource,
+            src_sub_resource, src_box, dst_data, dst_row_pitch, dst_slice_pitch );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_resource_GetHeapProperties( ID3D12Resource *iface,
@@ -769,6 +795,7 @@ struct d12mt_descriptor_heap
     UINT64 gpu_handle_start;
     LONG   gpu_cached;
     D3D12_DESCRIPTOR_HEAP_DESC desc;
+    struct d12mt_private_store private_store;
 };
 
 static inline struct d12mt_descriptor_heap *d12mt_descriptor_heap_from_iface( ID3D12DescriptorHeap *iface )
@@ -789,6 +816,7 @@ static ULONG STDMETHODCALLTYPE d12mt_descriptor_heap_Release( ID3D12DescriptorHe
     if (!refcount)
     {
         d12mt_release_handle( heap->handle );
+        d12mt_private_store_cleanup( &heap->private_store );
         free( heap );
     }
     return refcount;
@@ -804,22 +832,19 @@ static HRESULT STDMETHODCALLTYPE d12mt_descriptor_heap_QueryInterface( ID3D12Des
 static HRESULT STDMETHODCALLTYPE d12mt_descriptor_heap_GetPrivateData( ID3D12DescriptorHeap *iface,
         REFGUID guid, UINT *data_size, void *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_get( &d12mt_descriptor_heap_from_iface( iface )->private_store, guid, data_size, data );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_descriptor_heap_SetPrivateData( ID3D12DescriptorHeap *iface,
         REFGUID guid, UINT data_size, const void *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &d12mt_descriptor_heap_from_iface( iface )->private_store, guid, data_size, data, FALSE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_descriptor_heap_SetPrivateDataInterface( ID3D12DescriptorHeap *iface,
         REFGUID guid, const IUnknown *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &d12mt_descriptor_heap_from_iface( iface )->private_store, guid, 0, data, TRUE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_descriptor_heap_SetName( ID3D12DescriptorHeap *iface,
@@ -916,6 +941,7 @@ struct d12mt_heap
     D3D12_HEAP_DESC desc;
     ID3D12Device *sparse_device;
     UINT sparse_kind;
+    struct d12mt_private_store private_store;
 };
 
 static inline struct d12mt_heap *d12mt_heap_from_iface( ID3D12Heap *iface )
@@ -936,6 +962,7 @@ static ULONG STDMETHODCALLTYPE d12mt_heap_Release( ID3D12Heap *iface )
     if (!refcount)
     {
         d12mt_release_handle( heap->handle );
+        d12mt_private_store_cleanup( &heap->private_store );
         if (heap->sparse_device) ID3D12Device_Release(heap->sparse_device);
         free( heap );
     }
@@ -952,22 +979,19 @@ static HRESULT STDMETHODCALLTYPE d12mt_heap_QueryInterface( ID3D12Heap *iface,
 static HRESULT STDMETHODCALLTYPE d12mt_heap_GetPrivateData( ID3D12Heap *iface,
         REFGUID guid, UINT *data_size, void *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_get( &d12mt_heap_from_iface( iface )->private_store, guid, data_size, data );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_heap_SetPrivateData( ID3D12Heap *iface,
         REFGUID guid, UINT data_size, const void *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &d12mt_heap_from_iface( iface )->private_store, guid, data_size, data, FALSE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_heap_SetPrivateDataInterface( ID3D12Heap *iface,
         REFGUID guid, const IUnknown *data )
 {
-    FIXME( "iface %p stub (d12mt M1).\n", iface );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &d12mt_heap_from_iface( iface )->private_store, guid, 0, data, TRUE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_heap_SetName( ID3D12Heap *iface, const WCHAR *name )

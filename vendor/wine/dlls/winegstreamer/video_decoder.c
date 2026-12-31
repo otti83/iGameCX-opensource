@@ -1830,18 +1830,26 @@ HRESULT wmv_decoder_create(IUnknown *outer, IUnknown **out)
         .videoInfo = {.dwWidth = 1920, .dwHeight = 1080},
         .guidFormat = MFVideoFormat_I420,
     };
-    const MFVIDEOFORMAT input_format =
+    static const BYTE sequence_header[] = {0x4e, 0x29, 0x1a, 0x01};
+    struct
     {
-        .dwSize = sizeof(MFVIDEOFORMAT),
-        .videoInfo = {.dwWidth = 1920, .dwHeight = 1080},
-        .guidFormat = MFVideoFormat_WMV3,
+        MFVIDEOFORMAT format;
+        BYTE header[sizeof(sequence_header)];
+    } input_format =
+    {
+        {
+            .dwSize = sizeof(MFVIDEOFORMAT) + sizeof(sequence_header),
+            .videoInfo = {.dwWidth = 1920, .dwHeight = 1080},
+            .guidFormat = MFVideoFormat_WMV3,
+        },
     };
     struct video_decoder *decoder;
     HRESULT hr;
 
     TRACE("outer %p, out %p.\n", outer, out);
 
-    if (FAILED(hr = check_video_transform_support(&input_format, &output_format)))
+    memcpy((BYTE *)(&input_format.format + 1), sequence_header, sizeof(sequence_header));
+    if (FAILED(hr = check_video_transform_support(&input_format.format, &output_format)))
     {
         ERR_(winediag)("GStreamer doesn't support WMV decoding, please install appropriate plugins\n");
         return hr;

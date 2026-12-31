@@ -229,6 +229,9 @@ static HRESULT WINAPI IDirectPlaySPImpl_HandleMessage( IDirectPlaySP *iface, voi
                                  gameMsg->dwPlayerFrom, gameMsg->dwPlayerTo );
   }
 
+  if ( !lpMessageHeader )
+    return DPERR_GENERIC;
+
   wCommandId = lpMsg->wCommandId;
   wVersion   = lpMsg->wVersion;
 
@@ -274,8 +277,9 @@ static HRESULT WINAPI IDirectPlaySPImpl_HandleMessage( IDirectPlaySP *iface, voi
 
     if( FAILED(hr) )
     {
-      ERR( "Reply failed %s\n", DPLAYX_HresultToString(hr) );
+      WARN( "Reply failed %s\n", DPLAYX_HresultToString(hr) );
     }
+    free( data.lpMessage );
   }
 
   return hr;

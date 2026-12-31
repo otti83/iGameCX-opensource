@@ -47,6 +47,8 @@ static void d3drm_texture_destroy(struct d3drm_texture *texture)
         IDirect3DRM_Release(texture->d3drm);
     if (texture->surface)
         IDirectDrawSurface_Release(texture->surface);
+    if (texture->upload)
+        IDirectDrawSurface_Release(texture->upload);
     free(texture);
 }
 

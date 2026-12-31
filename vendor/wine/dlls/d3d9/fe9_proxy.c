@@ -9,6 +9,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "d3d9.h"
+#include "d3d11.h"
 
 #include "wine/debug.h"
 #include "wine/unixlib.h"
@@ -23,9 +24,10 @@ static BOOL fe9_multithreaded;
 
 BOOL fe9_enter( void )
 {
-    BOOL entered = fe9_multithreaded;
-    if (entered) EnterCriticalSection( &fe9_cs );
-    return entered;
+    if (!fe9_multithreaded) return FALSE;
+    if (fe9_cs.OwningThread == ULongToHandle( GetCurrentThreadId() )) return FALSE;
+    EnterCriticalSection( &fe9_cs );
+    return TRUE;
 }
 
 void fe9_leave( BOOL entered )
@@ -114,6 +116,7 @@ struct fe9_device
     D3DDEVICE_CREATION_PARAMETERS creation;
     HWND             present_window;
     struct fe9_fullscreen fullscreen;
+    D3DGAMMARAMP    *gamma;
     UINT             picture_width, picture_height;
 
     struct fe9_bindings          b;
@@ -137,7 +140,8 @@ struct fe9_device
     HCURSOR                      cursor;
     BOOL                         cursor_visible;
 
-    unsigned char    sf_off;
+    BOOL             lost;
+    BOOL             quick;
     unsigned int     sf_frame;
     LONGLONG         sf_last_qpc;
     double           sf_ms[2];
@@ -148,7 +152,16 @@ struct fe9_device
     DWORD            ss[20][16];
     unsigned char    tss_valid[8][33];
     DWORD            tss[8][33];
+    unsigned int     freq_valid;
+    UINT             freq[16];
     unsigned int     sf_dropped, sf_forwarded;
+
+    unsigned char   *wire;
+    size_t           wire_size;
+
+    LONG             chains;
+    struct { HWND window; uint64_t native; UINT width, height; } over[4];
+    BOOL             framed;
 };
 
 static int igx_fe9_state_filter( void )
@@ -188,12 +201,18 @@ static unsigned int igx_fe9_state_filter_every( void )
 
 static int fe9_state_filter_shadowed( const struct fe9_device *device )
 {
-    return !device->sf_off && !device->recording && igx_fe9_state_filter();
+    return !device->recording && !device->lost && igx_fe9_state_filter();
 }
 
 static BOOL fe9_bindings_trusted( const struct fe9_device *device )
 {
-    return !device->recording && !(device->creation.BehaviorFlags & D3DCREATE_MULTITHREADED);
+    return !device->recording && !device->lost;
+}
+
+static void fe9_quick_update( struct fe9_device *device )
+{
+    if (device->creation.BehaviorFlags & D3DCREATE_MULTITHREADED) return;
+    device->quick = !device->recording && !device->lost && igx_fe9_state_filter() && !igx_fe9_state_filter_every();
 }
 
 static void fe9_forget_states( struct fe9_device *device )
@@ -201,6 +220,7 @@ static void fe9_forget_states( struct fe9_device *device )
     memset( device->rs_valid, 0, sizeof(device->rs_valid) );
     memset( device->ss_valid, 0, sizeof(device->ss_valid) );
     memset( device->tss_valid, 0, sizeof(device->tss_valid) );
+    device->freq_valid = 0;
 }
 
 static int fe9_state_filter_active( const struct fe9_device *device )
@@ -250,16 +270,6 @@ static void fe9_state_filter_tick( struct fe9_device *device )
     }
     device->sf_ms[0] = device->sf_ms[1] = 0.0;
     device->sf_frames[0] = device->sf_frames[1] = 0;
-}
-
-static void fe9_state_filter_disable( struct fe9_device *device, const char *why )
-{
-    if (device->sf_off) return;
-    device->sf_off = 1;
-    if (!igx_fe9_state_filter()) return;
-    fprintf( stderr, "[fe9] state filter OFF for this device: %s (dropped %u, forwarded %u"
-             " before this point)\n", why, device->sf_dropped, device->sf_forwarded );
-    fflush( stderr );
 }
 
 static struct fe9_d3d9 *impl_from_IDirect3D9( IDirect3D9 *iface )
@@ -508,7 +518,7 @@ static struct fe9_block *fe9_block_create( D3DSTATEBLOCKTYPE type )
     return block;
 }
 
-static void fe9_block_copy( const struct fe9_block *block, struct fe9_bindings *dst, const struct fe9_bindings *src )
+static void fe9_block_copy( const struct fe9_block *block, struct fe9_bindings *dst, const struct fe9_bindings *src, BOOL apply )
 {
     unsigned int i;
 
@@ -522,7 +532,7 @@ static void fe9_block_copy( const struct fe9_block *block, struct fe9_bindings *
     for (i = 0; i < ARRAY_SIZE(dst->texture); i++)
         if (block->textures & (1u << i)) FE9_REBIND( dst->texture[i], src->texture[i] );
     if (block->indices) FE9_REBIND( dst->indices, src->indices );
-    if (block->decl)
+    if (block->decl && (!apply || src->decl || src->fvf))
     {
         FE9_REBIND( dst->decl, src->decl );
         dst->fvf = src->fvf;
@@ -533,12 +543,12 @@ static void fe9_block_copy( const struct fe9_block *block, struct fe9_bindings *
 
 void fe9_block_capture( struct fe9_device *device, struct fe9_block *block )
 {
-    fe9_block_copy( block, &block->b, &device->b );
+    fe9_block_copy( block, &block->b, &device->b, FALSE );
 }
 
 void fe9_block_apply( struct fe9_device *device, const struct fe9_block *block )
 {
-    fe9_block_copy( block, &device->b, &block->b );
+    fe9_block_copy( block, &device->b, &block->b, TRUE );
     fe9_forget_states( device );
 }
 
@@ -556,6 +566,8 @@ struct fe9_palette
     PALETTEENTRY        entries[256];
 };
 
+static void fe9_drop_override_chains( struct fe9_device *device );
+
 static ULONG WINAPI fe9_device_Release( IDirect3DDevice9 *iface )
 {
     struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
@@ -570,8 +582,11 @@ static ULONG WINAPI fe9_device_Release( IDirect3DDevice9 *iface )
         fe9_block_free( device->recording );
         fe9_bindings_clear( &device->b );
         fe9_forget_surfaces( device );
+        fe9_drop_override_chains( device );
         for (i = 0; i < device->fvf_decl_count; i++) FE9_REBIND( device->fvf_decls[i].decl, NULL );
         free( device->fvf_decls );
+        free( device->wire );
+        free( device->gamma );
         while ((palette = device->palettes))
         {
             device->palettes = palette->next;
@@ -637,13 +652,129 @@ static HRESULT fe9_present( struct fe9_device *device )
     return params.hr;
 }
 
+static void fe9_client_size( HWND window, uint32_t *w, uint32_t *h );
+
+static void fe9_window_frame( HWND window, uint64_t frame[3] )
+{
+    HWND root = window ? GetAncestor( window, GA_ROOT ) : NULL;
+    RECT part, whole;
+
+    memset( frame, 0, 3 * sizeof(*frame) );
+    if (!root || root == window || !GetClientRect( window, &part ) || !GetClientRect( root, &whole )) return;
+    MapWindowPoints( window, root, (POINT *)&part, 2 );
+    if (part.right <= part.left || part.bottom <= part.top || whole.right <= 0 || whole.bottom <= 0) return;
+    if (part.left <= 0 && part.top <= 0 && part.right >= whole.right && part.bottom >= whole.bottom) return;
+    frame[0] = (uint32_t)part.left | (uint64_t)(uint32_t)part.top << 32;
+    frame[1] = (uint32_t)(part.right - part.left) | (uint64_t)(uint32_t)(part.bottom - part.top) << 32;
+    frame[2] = (uint32_t)whole.right | (uint64_t)(uint32_t)whole.bottom << 32;
+}
+
+static HRESULT fe9_present_call( uint64_t obj, unsigned int op, const RECT *src, const RECT *dst, const uint64_t *frame )
+{
+    RECT payload[2];
+    uint64_t args[4] = { 0 };
+    unsigned int n = 0;
+
+    if (src) { payload[n++] = *src; args[0] |= FE9_HAS_SRC_RECT; }
+    if (dst) { payload[n++] = *dst; args[0] |= FE9_HAS_DST_RECT; }
+    if (frame)
+    {
+        args[0] |= FE9_HAS_FRAME;
+        memcpy( args + 1, frame, 3 * sizeof(*frame) );
+    }
+    return fe9_invoke( obj, op, args, 4, n ? payload : NULL, n * sizeof(RECT), NULL, 0, NULL );
+}
+
+static void fe9_drop_override_chains( struct fe9_device *device )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(device->over); i++)
+    {
+        if (device->over[i].native) fe9_release_native( device->over[i].native );
+        memset( &device->over[i], 0, sizeof(device->over[i]) );
+    }
+}
+
+static HRESULT fe9_present_into( struct fe9_device *device, uint64_t from, UINT from_width, UINT from_height, HWND window,
+                                 const RECT *src, const RECT *dst )
+{
+    struct fe9_swapchain_desc in = { { 0 } };
+    struct fe9_present_desc out = { 0 };
+    uint32_t width, height;
+    uint64_t back = 0, frame[3];
+    RECT rects[2];
+    unsigned int i;
+    HRESULT hr;
+
+    fe9_client_size( window, &width, &height );
+    if (!width || !height) return D3D_OK;
+    for (i = 0; i < ARRAY_SIZE(device->over) && device->over[i].window != window; i++) {}
+    if (i == ARRAY_SIZE(device->over))
+    {
+        for (i = 0; i < ARRAY_SIZE(device->over) && device->over[i].native && IsWindow( device->over[i].window ); i++) {}
+        if (i == ARRAY_SIZE(device->over)) i = 0;
+    }
+    if (device->over[i].native && (device->over[i].window != window || device->over[i].width != width ||
+                                   device->over[i].height != height))
+    {
+        fe9_release_native( device->over[i].native );
+        device->over[i].native = 0;
+    }
+    if (!device->over[i].native)
+    {
+        in.pp.back_buffer_width = in.pp.client_width = width;
+        in.pp.back_buffer_height = in.pp.client_height = height;
+        in.pp.back_buffer_format = D3DFMT_X8R8G8B8;
+        in.pp.back_buffer_count = 1;
+        in.pp.swap_effect = D3DSWAPEFFECT_COPY;
+        in.pp.windowed = 1;
+        in.pp.presentation_interval = device->pp.PresentationInterval;
+        in.hwnd = (UINT64)(ULONG_PTR)window;
+        in.root_hwnd = (UINT64)(ULONG_PTR)GetAncestor( window, GA_ROOT );
+        in.pid = GetCurrentProcessId();
+        fe9_window_frame( window, in.frame );
+        hr = fe9_invoke( device->native, FE9_OP_DEV_CREATE_SWAPCHAIN, NULL, 0, &in, sizeof(in), &out, sizeof(out),
+                         &device->over[i].native );
+        if (FAILED(hr) || !device->over[i].native) return FAILED(hr) ? hr : D3DERR_INVALIDCALL;
+        device->over[i].window = window;
+        device->over[i].width = width;
+        device->over[i].height = height;
+    }
+    hr = FE9_SCALAR_RET( device->over[i].native, FE9_OP_SC_GET_BACK_BUFFER, &back, 0 );
+    if (FAILED(hr) || !back) return FAILED(hr) ? hr : D3DERR_INVALIDCALL;
+    if (src) rects[0] = *src;
+    else SetRect( &rects[0], 0, 0, from_width, from_height );
+    if (dst) rects[1] = *dst;
+    else SetRect( &rects[1], 0, 0, width, height );
+    hr = fe9_invoke( device->native, FE9_OP_DEV_STRETCH_RECT, FE9_ARGS( from, back, D3DTEXF_LINEAR ), 3,
+                     rects, sizeof(rects), NULL, 0, NULL );
+    fe9_release_native( back );
+    if (FAILED(hr)) return hr;
+    fe9_window_frame( window, frame );
+    return fe9_present_call( device->over[i].native, FE9_OP_SC_PRESENT, NULL, NULL, frame );
+}
+
+
+static void fe9_follow_window( struct fe9_device *device )
+{
+    uint32_t w = 0, h = 0;
+
+    if (device->fullscreen.on) return;
+    fe9_client_size( device->present_window, &w, &h );
+    if (!w || !h || (w == device->picture_width && h == device->picture_height)) return;
+    {
+        FE9_GUARD;
+        fe9_invoke( device->native, FE9_OP_DEV_SET_CLIENT_SIZE, FE9_ARGS( w, h ), 2, NULL, 0, NULL, 0, NULL );
+        device->picture_width = w;
+        device->picture_height = h;
+    }
+}
+
 static HRESULT WINAPI fe9_device_Present( IDirect3DDevice9 *iface, const RECT *src, const RECT *dst,
                                           HWND override, const RGNDATA *dirty )
 {
     struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
-    RECT payload[2];
-    uint64_t has = 0;
-    unsigned int n = 0;
     HRESULT hr;
 
     if (igx_fe9_state_filter() && igx_fe9_state_filter_every())
@@ -654,18 +785,38 @@ static HRESULT WINAPI fe9_device_Present( IDirect3DDevice9 *iface, const RECT *s
         if (++frames % 600 == 0) fe9_p6156_report( "per 600 frames" );
     }
 
-    if (!src && !dst && !override && !dirty) return fe9_present( device );
+    fe9_follow_window( device );
     if (override && override != device->present_window && override != device->creation.hFocusWindow)
     {
-        fe9_unimplemented( "device_Present retargeted to a window other than the device's own" );
-        return D3DERR_INVALIDCALL;
+        uint64_t back = 0;
+
+        hr = FE9_SCALAR_RET( device->native, FE9_OP_DEV_GET_BACK_BUFFER, &back, 0, 0, D3DBACKBUFFER_TYPE_MONO );
+        if (FAILED(hr) || !back) return FAILED(hr) ? hr : D3DERR_INVALIDCALL;
+        {
+            FE9_GUARD;
+            hr = fe9_present_into( device, back, device->pp.BackBufferWidth, device->pp.BackBufferHeight, override, src, dst );
+        }
+        fe9_release_native( back );
     }
-    if (!src && !dst && !dirty) return fe9_present( device );
-    if (dirty) fe9_unimplemented( "device_Present dirty region (ignored, as D3D9 permits)" );
-    if (src) { payload[n++] = *src; has |= FE9_HAS_SRC_RECT; }
-    if (dst) { payload[n++] = *dst; has |= FE9_HAS_DST_RECT; }
-    hr = fe9_invoke( device->native, FE9_OP_DEV_PRESENT, FE9_ARGS( has ), 1,
-                     payload, n * sizeof(RECT), NULL, 0, NULL );
+    else
+    {
+        if (dirty) fe9_unimplemented( "device_Present dirty region (ignored, as D3D9 permits)" );
+        if (device->chains || device->framed)
+        {
+            uint64_t frame[3] = { 0 };
+
+            FE9_GUARD;
+            if (device->chains) fe9_window_frame( device->present_window, frame );
+            device->framed = frame[1] != 0;
+            hr = fe9_present_call( device->native, FE9_OP_DEV_PRESENT, src, dst, frame );
+        }
+        else if (!src && !dst) return fe9_present( device );
+        else
+        {
+            FE9_GUARD;
+            hr = fe9_present_call( device->native, FE9_OP_DEV_PRESENT, src, dst, NULL );
+        }
+    }
     if (SUCCEEDED(hr)) device->present_count++;
     return hr;
 }
@@ -742,11 +893,9 @@ static void fe9_p6156_note_rs( DWORD state, DWORD value )
         fe9_p6156_report( "periodic" );
 }
 
-static HRESULT WINAPI fe9_device_SetRenderState( IDirect3DDevice9 *iface, D3DRENDERSTATETYPE state,
-                                                 DWORD value )
+static DECLSPEC_NOINLINE HRESULT set_render_state( struct fe9_device *device, D3DRENDERSTATETYPE state, DWORD value )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
     fe9_p6156_note_rs( (DWORD)state, value );
@@ -766,6 +915,14 @@ static HRESULT WINAPI fe9_device_SetRenderState( IDirect3DDevice9 *iface, D3DREN
     return FE9_SCALAR( device->native, FE9_OP_DEV_SET_RENDER_STATE, state, value );
 }
 
+static HRESULT WINAPI fe9_device_SetRenderState( IDirect3DDevice9 *iface, D3DRENDERSTATETYPE state, DWORD value )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && state < 256 && device->rs_valid[state] && device->rs[state] == value) return D3D_OK;
+    return set_render_state( device, state, value );
+}
+
 static HRESULT WINAPI fe9_device_GetRenderState( IDirect3DDevice9 *iface, D3DRENDERSTATETYPE state,
                                                  DWORD *value )
 {
@@ -774,11 +931,9 @@ static HRESULT WINAPI fe9_device_GetRenderState( IDirect3DDevice9 *iface, D3DREN
                           FE9_OP_DEV_GET_RENDER_STATE, FE9_ARGS( state ), 1, value );
 }
 
-static HRESULT WINAPI fe9_device_SetTextureStageState( IDirect3DDevice9 *iface, DWORD stage,
-                                                       D3DTEXTURESTAGESTATETYPE type, DWORD value )
+static DECLSPEC_NOINLINE HRESULT set_texture_stage_state( struct fe9_device *device, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
     if (!fe9_state_filter_shadowed( device ) || stage >= ARRAY_SIZE(device->tss) || type >= ARRAY_SIZE(device->tss[0]))
@@ -794,6 +949,15 @@ static HRESULT WINAPI fe9_device_SetTextureStageState( IDirect3DDevice9 *iface, 
     return hr;
 }
 
+static HRESULT WINAPI fe9_device_SetTextureStageState( IDirect3DDevice9 *iface, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && stage < ARRAY_SIZE(device->tss) && type < ARRAY_SIZE(device->tss[0]) &&
+        device->tss_valid[stage][type] && device->tss[stage][type] == value) return D3D_OK;
+    return set_texture_stage_state( device, stage, type, value );
+}
+
 static HRESULT WINAPI fe9_device_GetTextureStageState( IDirect3DDevice9 *iface, DWORD stage,
                                                        D3DTEXTURESTAGESTATETYPE type, DWORD *value )
 {
@@ -802,11 +966,9 @@ static HRESULT WINAPI fe9_device_GetTextureStageState( IDirect3DDevice9 *iface, 
                           FE9_OP_DEV_GET_TEXTURE_STAGE_STATE, FE9_ARGS( stage, type ), 2, value );
 }
 
-static HRESULT WINAPI fe9_device_SetSamplerState( IDirect3DDevice9 *iface, DWORD sampler,
-                                                  D3DSAMPLERSTATETYPE type, DWORD value )
+static DECLSPEC_NOINLINE HRESULT set_sampler_state( struct fe9_device *device, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     int slot;
     HRESULT hr;
 
@@ -825,6 +987,14 @@ static HRESULT WINAPI fe9_device_SetSamplerState( IDirect3DDevice9 *iface, DWORD
         return hr;
     }
     return FE9_SCALAR( device->native, FE9_OP_DEV_SET_SAMPLER_STATE, sampler, type, value );
+}
+
+static HRESULT WINAPI fe9_device_SetSamplerState( IDirect3DDevice9 *iface, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && sampler < 16 && type < 16 && device->ss_valid[sampler][type] && device->ss[sampler][type] == value) return D3D_OK;
+    return set_sampler_state( device, sampler, type, value );
 }
 
 static HRESULT WINAPI fe9_device_GetSamplerState( IDirect3DDevice9 *iface, DWORD sampler,
@@ -1022,14 +1192,50 @@ static UINT fe9_vertex_count( D3DPRIMITIVETYPE type, UINT primitive_count )
     }
 }
 
+static HRESULT fe9_draw_up( struct fe9_device *device, unsigned int op, const uint64_t *args, unsigned int nargs,
+                            const void *first, ULONGLONG first_size, const void *second, ULONGLONG second_size )
+{
+    const size_t keep = 1024 * 1024;
+    const ULONGLONG total = sizeof(struct fe9_call_params) + first_size + second_size;
+    size_t size = device->wire ? device->wire_size : 0;
+    struct fe9_call_params *p = (struct fe9_call_params *)device->wire;
+    HRESULT hr;
+
+    if (total > 0x7fffffff) return E_OUTOFMEMORY;
+    device->wire = NULL;
+    if (total > size)
+    {
+        free( p );
+        size = max( total, 4096 );
+        if (total <= keep) for (size = 4096; size < total; ) size *= 2;
+        if (!(p = malloc( size ))) return E_OUTOFMEMORY;
+    }
+    memset( p, 0, sizeof(*p) );
+    p->obj = device->native;
+    p->op = op;
+    p->in_size = first_size + second_size;
+    memcpy( p->args, args, nargs * sizeof(*args) );
+    memcpy( p + 1, first, first_size );
+    if (second_size) memcpy( (unsigned char *)(p + 1) + first_size, second, second_size );
+    FE9_CALL( call, p );
+    hr = (HRESULT)p->hr;
+    if (size > keep || device->wire) free( p );
+    else
+    {
+        device->wire = (unsigned char *)p;
+        device->wire_size = size;
+    }
+    return hr;
+}
+
 static HRESULT WINAPI fe9_device_DrawPrimitiveUP( IDirect3DDevice9 *iface, D3DPRIMITIVETYPE type,
                                                   UINT primitive_count, const void *data,
                                                   UINT stride )
 {
     FE9_GUARD;
     struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
-    UINT vertices = fe9_vertex_count( type, primitive_count );
-    UINT size;
+    UINT vertices = primitive_count > 0x10000000 ? 0 : fe9_vertex_count( type, primitive_count );
+    ULONGLONG size;
     HRESULT hr;
 
     if (!data || !stride || !primitive_count || !vertices)
@@ -1038,11 +1244,9 @@ static HRESULT WINAPI fe9_device_DrawPrimitiveUP( IDirect3DDevice9 *iface, D3DPR
             fe9_unimplemented( "device_DrawPrimitiveUP with an unknown primitive type" );
         return D3DERR_INVALIDCALL;
     }
-    size = vertices * stride;
+    size = (ULONGLONG)vertices * stride;
     fe9_texres_draw( device );
-    hr = fe9_invoke( device->native, FE9_OP_DEV_DRAW_PRIMITIVE_UP,
-                     FE9_ARGS( type, primitive_count, stride ), 3,
-                     data, size, NULL, 0, NULL );
+    hr = fe9_draw_up( device, FE9_OP_DEV_DRAW_PRIMITIVE_UP, FE9_ARGS( type, primitive_count, stride ), 3, data, size, NULL, 0 );
     if (SUCCEEDED(hr))
     {
         FE9_REBIND( device->b.stream[0], NULL );
@@ -1059,6 +1263,89 @@ static HRESULT fe9_check_create( const struct fe9_device *device, const HANDLE *
         return E_NOTIMPL;
     }
     return device->extended && pool == D3DPOOL_MANAGED ? D3DERR_INVALIDCALL : D3D_OK;
+}
+
+typedef HRESULT (WINAPI *share_surface_fn)( ID3D11Device *, UINT, UINT, UINT, UINT, UINT *, ID3D11Texture2D **, UINT * );
+static const GUID fe9_guid_shared = { 0x6b1f3c92, 0x2a41, 0x4f0e, { 0x9a, 0x37, 0x5d, 0x11, 0x84, 0xc6, 0x0b, 0x7e } };
+
+static UINT fe9_shared_dxgi_format( D3DFORMAT format )
+{
+    switch (format)
+    {
+    case D3DFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case D3DFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case D3DFMT_A8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DFMT_A2B10G10R10: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case D3DFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case D3DFMT_A32B32G32R32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case D3DFMT_G32R32F: return DXGI_FORMAT_R32G32_FLOAT;
+    case D3DFMT_R32F: return DXGI_FORMAT_R32_FLOAT;
+    case D3DFMT_G16R16F: return DXGI_FORMAT_R16G16_FLOAT;
+    case D3DFMT_R16F: return DXGI_FORMAT_R16_FLOAT;
+    default: return 0;
+    }
+}
+
+static HRESULT fe9_open_shared( struct fe9_device *device, UINT width, UINT height, DWORD usage, D3DFORMAT format,
+                                BOOL surface, void **out, HANDLE *shared )
+{
+    static HRESULT (WINAPI *create_device)( IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
+            UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext ** );
+    static share_surface_fn share;
+    const UINT dxgi = fe9_shared_dxgi_format( format );
+    ID3D11Device *d3d11_device = NULL;
+    ID3D11Texture2D *texture = NULL;
+    IDirect3DTexture9 *wrapped = NULL;
+    UINT token = 0, port = 0;
+    uint64_t native = 0;
+    HMODULE module;
+    HRESULT hr;
+
+    if (!dxgi || !width || !height)
+    {
+        fe9_unimplemented( "sharing a resource of this format" );
+        return D3DERR_INVALIDCALL;
+    }
+    if (!share)
+    {
+        if (!(module = LoadLibraryW( L"d3d11.dll" ))) return D3DERR_NOTAVAILABLE;
+        create_device = (void *)GetProcAddress( module, "D3D11CreateDevice" );
+        share = (share_surface_fn)GetProcAddress( module, "igamecx_d11_share_surface" );
+        if (!create_device || !share) return D3DERR_NOTAVAILABLE;
+    }
+    if (FAILED(create_device( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+            &d3d11_device, NULL, NULL )))
+        return D3DERR_NOTAVAILABLE;
+    hr = share( d3d11_device, (UINT)(UINT_PTR)*shared, dxgi, width, height, &token, &texture, &port );
+    ID3D11Device_Release( d3d11_device );
+    if (FAILED(hr)) return D3DERR_INVALIDCALL;
+    hr = FE9_SCALAR_RET( device->native, FE9_OP_DEV_OPEN_SHARED, &native, width, height, format, port, usage, surface );
+    if (SUCCEEDED(hr) && !native) hr = E_FAIL;
+    if (SUCCEEDED(hr))
+    {
+        *out = surface ? (void *)fe9_surface_create( device, native )
+                : (void *)fe9_texture_create( device, native, usage, D3DPOOL_DEFAULT );
+        if (!*out)
+        {
+            fe9_release_native( native );
+            hr = E_OUTOFMEMORY;
+        }
+    }
+    if (SUCCEEDED(hr))
+    {
+        if (surface)
+            hr = IDirect3DSurface9_SetPrivateData( (IDirect3DSurface9 *)*out, &fe9_guid_shared, texture,
+                    sizeof(IUnknown *), D3DSPD_IUNKNOWN );
+        else
+        {
+            wrapped = *out;
+            hr = IDirect3DTexture9_SetPrivateData( wrapped, &fe9_guid_shared, texture, sizeof(IUnknown *),
+                    D3DSPD_IUNKNOWN );
+        }
+        if (SUCCEEDED(hr)) *shared = (HANDLE)(ULONG_PTR)token;
+    }
+    ID3D11Texture2D_Release( texture );
+    return hr;
 }
 
 #define FE9_WRAP( wrapper_call )                                                  \
@@ -1113,6 +1400,11 @@ static HRESULT WINAPI fe9_device_CreateTexture( IDirect3DDevice9 *iface, UINT wi
 
     if (!out) return D3DERR_INVALIDCALL;
     *out = NULL;
+    if (shared && device->extended)
+    {
+        if (pool != D3DPOOL_DEFAULT || levels != 1) return D3DERR_INVALIDCALL;
+        return fe9_open_shared( device, width, height, usage, format, FALSE, (void **)out, shared );
+    }
     if (FAILED(hr = fe9_check_create( device, shared, pool ))) return hr;
     hr = FE9_SCALAR_RET( device->native, FE9_OP_DEV_CREATE_TEXTURE, &native,
                          width, height, levels, usage, format, pool );
@@ -1174,6 +1466,11 @@ static HRESULT WINAPI fe9_device_CreateRenderTarget( IDirect3DDevice9 *iface, UI
 
     if (!out) return D3DERR_INVALIDCALL;
     *out = NULL;
+    if (shared && device->extended)
+    {
+        if (ms != D3DMULTISAMPLE_NONE) return D3DERR_INVALIDCALL;
+        return fe9_open_shared( device, width, height, D3DUSAGE_RENDERTARGET, format, TRUE, (void **)out, shared );
+    }
     if (FAILED(hr = fe9_check_create( device, shared, D3DPOOL_DEFAULT ))) return hr;
     hr = FE9_SCALAR_RET( device->native, FE9_OP_DEV_CREATE_RENDER_TARGET, &native,
                          width, height, format, ms, ms_quality, lockable ? 1 : 0 );
@@ -1319,12 +1616,10 @@ static HRESULT WINAPI fe9_device_CreateQuery( IDirect3DDevice9 *iface, D3DQUERYT
         else { FE9_REBIND( device->recording->b.field, value ); device->recording->flag; } \
     } while (0)
 
-static HRESULT WINAPI fe9_device_SetStreamSource( IDirect3DDevice9 *iface, UINT stream,
-                                                  IDirect3DVertexBuffer9 *buffer, UINT offset,
+static DECLSPEC_NOINLINE HRESULT set_stream_source( struct fe9_device *device, UINT stream, IDirect3DVertexBuffer9 *buffer, UINT offset,
                                                   UINT stride )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     struct fe9_bindings *b;
     HRESULT hr;
 
@@ -1342,6 +1637,16 @@ static HRESULT WINAPI fe9_device_SetStreamSource( IDirect3DDevice9 *iface, UINT 
     return hr;
 }
 
+static HRESULT WINAPI fe9_device_SetStreamSource( IDirect3DDevice9 *iface, UINT stream, IDirect3DVertexBuffer9 *buffer, UINT offset,
+                                                  UINT stride )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && stream < ARRAY_SIZE(device->b.stream) && device->b.stream[stream] == buffer &&
+        device->b.stream_offset[stream] == offset && device->b.stream_stride[stream] == stride) return D3D_OK;
+    return set_stream_source( device, stream, buffer, offset, stride );
+}
+
 static HRESULT WINAPI fe9_device_GetStreamSource( IDirect3DDevice9 *iface, UINT stream,
                                                   IDirect3DVertexBuffer9 **buffer, UINT *offset,
                                                   UINT *stride )
@@ -1356,24 +1661,44 @@ static HRESULT WINAPI fe9_device_GetStreamSource( IDirect3DDevice9 *iface, UINT 
     return D3D_OK;
 }
 
-static HRESULT WINAPI fe9_device_SetStreamSourceFreq( IDirect3DDevice9 *iface, UINT stream,
-                                                      UINT divider )
+static DECLSPEC_NOINLINE HRESULT set_stream_source_freq( struct fe9_device *device, UINT stream, UINT divider )
 {
     FE9_GUARD;
-    return FE9_SCALAR( impl_from_IDirect3DDevice9( iface )->native,
-                       FE9_OP_DEV_SET_STREAM_SOURCE_FREQ, stream, divider );
+    HRESULT hr;
+
+    if (!fe9_state_filter_shadowed( device ) || stream >= ARRAY_SIZE(device->freq))
+        return FE9_SCALAR( device->native, FE9_OP_DEV_SET_STREAM_SOURCE_FREQ, stream, divider );
+    if (fe9_state_filter_active( device ) && (device->freq_valid & (1u << stream)) && device->freq[stream] == divider) return D3D_OK;
+    hr = FE9_SCALAR( device->native, FE9_OP_DEV_SET_STREAM_SOURCE_FREQ, stream, divider );
+    if (SUCCEEDED( hr )) { device->freq[stream] = divider; device->freq_valid |= 1u << stream; }
+    return hr;
 }
 
-static HRESULT WINAPI fe9_device_SetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuffer9 *buffer )
+static HRESULT WINAPI fe9_device_SetStreamSourceFreq( IDirect3DDevice9 *iface, UINT stream, UINT divider )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && stream < ARRAY_SIZE(device->freq) && (device->freq_valid & (1u << stream)) && device->freq[stream] == divider) return D3D_OK;
+    return set_stream_source_freq( device, stream, divider );
+}
+
+static DECLSPEC_NOINLINE HRESULT set_indices( struct fe9_device *device, IDirect3DIndexBuffer9 *buffer )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
     if (fe9_bindings_trusted( device ) && device->b.indices == buffer) return D3D_OK;
     hr = FE9_SCALAR( device->native, FE9_OP_DEV_SET_INDICES, fe9_native_of_indexbuffer( buffer ) );
     if (SUCCEEDED(hr)) FE9_BIND( indices, indices = TRUE, buffer );
     return hr;
+}
+
+static HRESULT WINAPI fe9_device_SetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuffer9 *buffer )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && device->b.indices == buffer) return D3D_OK;
+    return set_indices( device, buffer );
 }
 
 static HRESULT WINAPI fe9_device_GetIndices( IDirect3DDevice9 *iface, IDirect3DIndexBuffer9 **out )
@@ -1428,11 +1753,9 @@ static void fe9_hi_stage_note( DWORD stage, int bound, int slot )
     }
 }
 
-static HRESULT WINAPI fe9_device_SetTexture( IDirect3DDevice9 *iface, DWORD stage,
-                                             IDirect3DBaseTexture9 *texture )
+static DECLSPEC_NOINLINE HRESULT set_texture( struct fe9_device *device, DWORD stage, IDirect3DBaseTexture9 *texture )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     int slot = fe9_ss_slot( stage );
     HRESULT hr;
 
@@ -1449,6 +1772,14 @@ static HRESULT WINAPI fe9_device_SetTexture( IDirect3DDevice9 *iface, DWORD stag
     return hr;
 }
 
+static HRESULT WINAPI fe9_device_SetTexture( IDirect3DDevice9 *iface, DWORD stage, IDirect3DBaseTexture9 *texture )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && stage < 8 && device->b.texture[stage] == texture) return D3D_OK;
+    return set_texture( device, stage, texture );
+}
+
 static HRESULT WINAPI fe9_device_GetTexture( IDirect3DDevice9 *iface, DWORD stage,
                                              IDirect3DBaseTexture9 **out )
 {
@@ -1461,14 +1792,12 @@ static HRESULT WINAPI fe9_device_GetTexture( IDirect3DDevice9 *iface, DWORD stag
     return D3D_OK;
 }
 
-static HRESULT WINAPI fe9_device_SetVertexDeclaration( IDirect3DDevice9 *iface,
-                                                       IDirect3DVertexDeclaration9 *decl )
+static DECLSPEC_NOINLINE HRESULT set_vertex_declaration( struct fe9_device *device, IDirect3DVertexDeclaration9 *decl )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
-    if (decl && *fe9_vertexdecl_fvf( decl )) return IDirect3DDevice9_SetFVF( iface, *fe9_vertexdecl_fvf( decl ) );
+    if (decl && *fe9_vertexdecl_fvf( decl )) return fe9_device_SetFVF( fe9_device_iface( device ), *fe9_vertexdecl_fvf( decl ) );
     if (fe9_bindings_trusted( device ) && device->b.decl == decl && !device->b.fvf) return D3D_OK;
     hr = FE9_SCALAR( device->native, FE9_OP_DEV_SET_VERTEX_DECL, fe9_native_of_vertexdecl( decl ) );
     if (SUCCEEDED(hr))
@@ -1477,6 +1806,14 @@ static HRESULT WINAPI fe9_device_SetVertexDeclaration( IDirect3DDevice9 *iface,
         (device->recording ? &device->recording->b : &device->b)->fvf = 0;
     }
     return hr;
+}
+
+static HRESULT WINAPI fe9_device_SetVertexDeclaration( IDirect3DDevice9 *iface, IDirect3DVertexDeclaration9 *decl )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && decl && device->b.decl == decl && !device->b.fvf) return D3D_OK;
+    return set_vertex_declaration( device, decl );
 }
 
 static IDirect3DVertexDeclaration9 *fe9_fvf_decl( struct fe9_device *device, DWORD fvf )
@@ -1514,17 +1851,23 @@ static HRESULT WINAPI fe9_device_GetVertexDeclaration( IDirect3DDevice9 *iface,
     return D3D_OK;
 }
 
-static HRESULT WINAPI fe9_device_SetVertexShader( IDirect3DDevice9 *iface,
-                                                  IDirect3DVertexShader9 *shader )
+static DECLSPEC_NOINLINE HRESULT set_vertex_shader( struct fe9_device *device, IDirect3DVertexShader9 *shader )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
     if (fe9_bindings_trusted( device ) && device->b.vs == shader) return D3D_OK;
     hr = FE9_SCALAR( device->native, FE9_OP_DEV_SET_VERTEX_SHADER, fe9_native_of_vertexshader( shader ) );
     if (SUCCEEDED(hr)) FE9_BIND( vs, vs = TRUE, shader );
     return hr;
+}
+
+static HRESULT WINAPI fe9_device_SetVertexShader( IDirect3DDevice9 *iface, IDirect3DVertexShader9 *shader )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && device->b.vs == shader) return D3D_OK;
+    return set_vertex_shader( device, shader );
 }
 
 static HRESULT WINAPI fe9_device_GetVertexShader( IDirect3DDevice9 *iface,
@@ -1538,17 +1881,23 @@ static HRESULT WINAPI fe9_device_GetVertexShader( IDirect3DDevice9 *iface,
     return D3D_OK;
 }
 
-static HRESULT WINAPI fe9_device_SetPixelShader( IDirect3DDevice9 *iface,
-                                                 IDirect3DPixelShader9 *shader )
+static DECLSPEC_NOINLINE HRESULT set_pixel_shader( struct fe9_device *device, IDirect3DPixelShader9 *shader )
 {
     FE9_GUARD;
-    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
     HRESULT hr;
 
     if (fe9_bindings_trusted( device ) && device->b.ps == shader) return D3D_OK;
     hr = FE9_SCALAR( device->native, FE9_OP_DEV_SET_PIXEL_SHADER, fe9_native_of_pixelshader( shader ) );
     if (SUCCEEDED(hr)) FE9_BIND( ps, ps = TRUE, shader );
     return hr;
+}
+
+static HRESULT WINAPI fe9_device_SetPixelShader( IDirect3DDevice9 *iface, IDirect3DPixelShader9 *shader )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (device->quick && device->b.ps == shader) return D3D_OK;
+    return set_pixel_shader( device, shader );
 }
 
 static HRESULT WINAPI fe9_device_GetPixelShader( IDirect3DDevice9 *iface,
@@ -1751,10 +2100,9 @@ static HRESULT WINAPI fe9_device_DrawIndexedPrimitiveUP( IDirect3DDevice9 *iface
                                                          const void *vertex_data, UINT stride )
 {
     FE9_GUARD;
-    UINT indices = fe9_vertex_count( type, primitive_count );
+    UINT indices = primitive_count > 0x10000000 ? 0 : fe9_vertex_count( type, primitive_count );
     UINT index_size = index_format == D3DFMT_INDEX16 ? 2 : 4;
-    UINT index_bytes, vertex_bytes;
-    unsigned char *blob;
+    ULONGLONG index_bytes, vertex_bytes;
     HRESULT hr;
 
     if (!index_data || !vertex_data || !stride || !indices ||
@@ -1763,18 +2111,14 @@ static HRESULT WINAPI fe9_device_DrawIndexedPrimitiveUP( IDirect3DDevice9 *iface
         fe9_unimplemented( "DrawIndexedPrimitiveUP with an unsupported index format or topology" );
         return D3DERR_INVALIDCALL;
     }
-    index_bytes  = indices * index_size;
-    vertex_bytes = (min_index + vertex_count) * stride;
+    index_bytes  = (ULONGLONG)indices * index_size;
+    vertex_bytes = ((ULONGLONG)min_index + vertex_count) * stride;
     fe9_texres_draw( impl_from_IDirect3DDevice9( iface ) );
 
-    if (!(blob = malloc( index_bytes + vertex_bytes ))) return E_OUTOFMEMORY;
-    memcpy( blob, index_data, index_bytes );
-    memcpy( blob + index_bytes, vertex_data, vertex_bytes );
-    hr = fe9_invoke( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_DRAW_INDEXED_PRIM_UP,
-                     FE9_ARGS( type, min_index, vertex_count, primitive_count,
-                               (uint64_t)index_format | ((uint64_t)stride << 32), index_bytes ), 6,
-                     blob, index_bytes + vertex_bytes, NULL, 0, NULL );
-    free( blob );
+    hr = fe9_draw_up( impl_from_IDirect3DDevice9( iface ), FE9_OP_DEV_DRAW_INDEXED_PRIM_UP,
+                      FE9_ARGS( type, min_index, vertex_count, primitive_count,
+                                (uint64_t)index_format | ((uint64_t)stride << 32), index_bytes ), 6,
+                      index_data, index_bytes, vertex_data, vertex_bytes );
     if (SUCCEEDED(hr))
     {
         struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
@@ -1841,21 +2185,45 @@ static HRESULT WINAPI fe9_device_GetClipPlane( IDirect3DDevice9 *iface, DWORD in
                        FE9_ARGS( index ), 1, NULL, 0, plane, 4 * sizeof(float), NULL );
 }
 
+static void fe9_send_gamma( struct fe9_device *device )
+{
+    D3DGAMMARAMP identity, *ramp = device->gamma;
+    unsigned int i;
+
+    if (!ramp) return;
+    if (!device->fullscreen.on)
+    {
+        for (i = 0; i < 256; i++) identity.red[i] = identity.green[i] = identity.blue[i] = i * 257;
+        ramp = &identity;
+    }
+    fe9_invoke( device->native, FE9_OP_DEV_SET_GAMMA_RAMP, FE9_ARGS( 0, 0 ), 2, ramp, sizeof(*ramp), NULL, 0, NULL );
+}
+
 static void WINAPI fe9_device_SetGammaRamp( IDirect3DDevice9 *iface, UINT swapchain, DWORD flags,
                                             const D3DGAMMARAMP *ramp )
 {
     FE9_GUARD;
-    if (!ramp) return;
-    fe9_invoke( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_SET_GAMMA_RAMP,
-                FE9_ARGS( swapchain, flags ), 2, ramp, sizeof(*ramp), NULL, 0, NULL );
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
+    if (!ramp || swapchain) return;
+    if (!device->gamma && !(device->gamma = malloc( sizeof(*ramp) ))) return;
+    *device->gamma = *ramp;
+    fe9_send_gamma( device );
 }
 
 static void WINAPI fe9_device_GetGammaRamp( IDirect3DDevice9 *iface, UINT swapchain,
                                             D3DGAMMARAMP *ramp )
 {
     FE9_GUARD;
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+
     if (!ramp) return;
-    fe9_invoke( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_GET_GAMMA_RAMP,
+    if (!swapchain && device->gamma)
+    {
+        *ramp = *device->gamma;
+        return;
+    }
+    fe9_invoke( device->native, FE9_OP_DEV_GET_GAMMA_RAMP,
                 FE9_ARGS( swapchain ), 1, NULL, 0, ramp, sizeof(*ramp), NULL );
 }
 
@@ -1965,10 +2333,12 @@ static HRESULT WINAPI fe9_device_BeginStateBlock( IDirect3DDevice9 *iface )
 
     if (device->recording) return D3DERR_INVALIDCALL;
     if (!(device->recording = fe9_block_create( 0 ))) return E_OUTOFMEMORY;
+    fe9_quick_update( device );
     if (FAILED(hr = FE9_SCALAR( device->native, FE9_OP_DEV_BEGIN_STATE_BLOCK, 0 )))
     {
         fe9_block_free( device->recording );
         device->recording = NULL;
+        fe9_quick_update( device );
     }
     return hr;
 }
@@ -1986,6 +2356,7 @@ static HRESULT WINAPI fe9_device_EndStateBlock( IDirect3DDevice9 *iface,
     *out = NULL;
     hr = FE9_SCALAR_RET0( device->native, FE9_OP_DEV_END_STATE_BLOCK, &native );
     device->recording = NULL;
+    fe9_quick_update( device );
     if (FAILED(hr) || !native)
     {
         fe9_block_free( block );
@@ -2054,14 +2425,20 @@ static HRESULT fe9_reset_device( struct fe9_device *device, D3DPRESENT_PARAMETER
     struct fe9_present_desc in = { 0 }, out;
     HRESULT hr;
 
-    fe9_forget_states( device );
-    if (!device->extended)
+    if (device->recording)
     {
+        uint64_t native = 0;
+
+        if (SUCCEEDED(FE9_SCALAR_RET0( device->native, FE9_OP_DEV_END_STATE_BLOCK, &native )) && native) fe9_release_native( native );
         fe9_block_free( device->recording );
         device->recording = NULL;
-        fe9_bindings_clear( &device->b );
     }
+    fe9_forget_states( device );
+    device->lost = TRUE;
+    fe9_quick_update( device );
+    if (!device->extended) fe9_bindings_clear( &device->b );
     fe9_forget_surfaces( device );
+    fe9_drop_override_chains( device );
     fe9_sync_display_mode( device->parent );
     fe9_target_size( &device->fullscreen, device->present_window, &in.client_width, &in.client_height );
     device->picture_width     = in.client_width;
@@ -2082,10 +2459,13 @@ static HRESULT fe9_reset_device( struct fe9_device *device, D3DPRESENT_PARAMETER
     hr = fe9_invoke( device->native, FE9_OP_DEV_RESET, FE9_ARGS( device->extended ), 1,
                      &in, sizeof(in), &out, sizeof(out), NULL );
     if (FAILED(hr)) return hr;
+    device->lost = FALSE;
+    fe9_quick_update( device );
     pp->BackBufferWidth  = out.back_buffer_width;
     pp->BackBufferHeight = out.back_buffer_height;
     pp->BackBufferFormat = (D3DFORMAT)out.back_buffer_format;
     fe9_complete_present_parameters( device, pp );
+    fe9_send_gamma( device );
     return hr;
 }
 
@@ -2094,6 +2474,7 @@ static HRESULT fe9_reset( struct fe9_device *device, D3DPRESENT_PARAMETERS *pp, 
     HRESULT hr;
 
     if (!pp || !fe9_check_present_parameters( pp, device->extended )) return D3DERR_INVALIDCALL;
+    if (device->chains && !device->extended) return D3DERR_INVALIDCALL;
     if (pp->hDeviceWindow) device->present_window = pp->hDeviceWindow;
     if (pp->Windowed) fe9_fullscreen_leave( &device->fullscreen );
     else if (FAILED(hr = fe9_fullscreen_enter( &device->fullscreen, device->present_window, device->creation.hFocusWindow,
@@ -2109,10 +2490,225 @@ static HRESULT WINAPI fe9_device_Reset( IDirect3DDevice9 *iface, D3DPRESENT_PARA
 
 #undef FE9_WRAP
 
+static HRESULT WINAPI fe9_swapchain_GetPresentStats( IDirect3DSwapChain9Ex *iface, D3DPRESENTSTATS *stats );
+
+static HRESULT WINAPI fe9_chain_QueryInterface( IDirect3DSwapChain9 *iface, REFIID riid, void **out )
+{
+    struct fe9_chain_info *info = fe9_chain_info( iface );
+
+    if (!out) return E_POINTER;
+    if (IsEqualGUID( riid, &IID_IDirect3DSwapChain9 ) || IsEqualGUID( riid, &IID_IUnknown ) ||
+        (IsEqualGUID( riid, &IID_IDirect3DSwapChain9Ex ) && info->device->extended))
+    {
+        fe9_chain_addref( iface );
+        *out = iface;
+        return S_OK;
+    }
+    fe9_qi_refused( "IDirect3DSwapChain9", riid );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI fe9_chain_AddRef( IDirect3DSwapChain9 *iface )
+{
+    return fe9_chain_addref( iface );
+}
+
+static ULONG WINAPI fe9_chain_Release( IDirect3DSwapChain9 *iface )
+{
+    return fe9_chain_release( iface );
+}
+
+static HRESULT WINAPI fe9_chain_Present( IDirect3DSwapChain9 *iface, const RECT *src, const RECT *dst,
+        HWND override, const RGNDATA *dirty, DWORD flags )
+{
+    struct fe9_chain_info *info = fe9_chain_info( iface );
+    uint64_t frame[3];
+    HRESULT hr;
+
+    (void)dirty; (void)flags;
+    if (override && override != info->window)
+    {
+        IDirect3DSurface9 *back;
+
+        if (FAILED(hr = fe9_chain_back_buffer( iface, 0, &back ))) return hr;
+        {
+            FE9_GUARD;
+            hr = fe9_present_into( info->device, fe9_native_of_surface( back ), info->pp.BackBufferWidth,
+                                   info->pp.BackBufferHeight, override, src, dst );
+        }
+        IDirect3DSurface9_Release( back );
+    }
+    else
+    {
+        FE9_GUARD;
+        fe9_window_frame( info->window, frame );
+        hr = fe9_present_call( info->native, FE9_OP_SC_PRESENT, src, dst, frame );
+    }
+    if (SUCCEEDED(hr)) info->present_count++;
+    return hr;
+}
+
+static HRESULT WINAPI fe9_chain_GetFrontBufferData( IDirect3DSwapChain9 *iface, IDirect3DSurface9 *surface )
+{
+    FE9_GUARD;
+    if (!surface) return D3DERR_INVALIDCALL;
+    return FE9_SCALAR( fe9_chain_info( iface )->native, FE9_OP_SC_GET_FRONT_BUFFER_DATA, fe9_native_of_surface( surface ) );
+}
+
+static HRESULT WINAPI fe9_chain_GetBackBuffer( IDirect3DSwapChain9 *iface, UINT index,
+        D3DBACKBUFFER_TYPE type, IDirect3DSurface9 **out )
+{
+    FE9_GUARD;
+    if (type != D3DBACKBUFFER_TYPE_MONO) return D3DERR_INVALIDCALL;
+    return fe9_chain_back_buffer( iface, index, out );
+}
+
+static HRESULT WINAPI fe9_chain_GetRasterStatus( IDirect3DSwapChain9 *iface, D3DRASTER_STATUS *status )
+{
+    return IDirect3DDevice9_GetRasterStatus( fe9_device_iface( fe9_chain_info( iface )->device ), 0, status );
+}
+
+static HRESULT WINAPI fe9_chain_GetDisplayMode( IDirect3DSwapChain9 *iface, D3DDISPLAYMODE *mode )
+{
+    return IDirect3DDevice9_GetDisplayMode( fe9_device_iface( fe9_chain_info( iface )->device ), 0, mode );
+}
+
+static HRESULT WINAPI fe9_chain_GetDevice( IDirect3DSwapChain9 *iface, IDirect3DDevice9 **out )
+{
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = fe9_device_iface( fe9_chain_info( iface )->device );
+    IDirect3DDevice9_AddRef( *out );
+    return D3D_OK;
+}
+
+static HRESULT WINAPI fe9_chain_GetPresentParameters( IDirect3DSwapChain9 *iface, D3DPRESENT_PARAMETERS *pp )
+{
+    if (!pp) return D3DERR_INVALIDCALL;
+    *pp = fe9_chain_info( iface )->pp;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI fe9_chain_GetLastPresentCount( IDirect3DSwapChain9Ex *iface, UINT *count )
+{
+    if (!count) return D3DERR_INVALIDCALL;
+    *count = fe9_chain_info( (IDirect3DSwapChain9 *)iface )->present_count;
+    return D3D_OK;
+}
+
+static HRESULT WINAPI fe9_chain_GetDisplayModeEx( IDirect3DSwapChain9Ex *iface, D3DDISPLAYMODEEX *mode,
+                                                  D3DDISPLAYROTATION *rotation )
+{
+    struct fe9_device *device = fe9_chain_info( (IDirect3DSwapChain9 *)iface )->device;
+
+    return IDirect3DDevice9Ex_GetDisplayModeEx( &device->IDirect3DDevice9_iface, 0, mode, rotation );
+}
+
+static const struct
+{
+    IDirect3DSwapChain9Vtbl base;
+    HRESULT (WINAPI *GetLastPresentCount)( IDirect3DSwapChain9Ex *, UINT * );
+    HRESULT (WINAPI *GetPresentStats)( IDirect3DSwapChain9Ex *, D3DPRESENTSTATS * );
+    HRESULT (WINAPI *GetDisplayModeEx)( IDirect3DSwapChain9Ex *, D3DDISPLAYMODEEX *, D3DDISPLAYROTATION * );
+} fe9_chain_vtbl =
+{
+    {
+        fe9_chain_QueryInterface,
+        fe9_chain_AddRef,
+        fe9_chain_Release,
+        fe9_chain_Present,
+        fe9_chain_GetFrontBufferData,
+        fe9_chain_GetBackBuffer,
+        fe9_chain_GetRasterStatus,
+        fe9_chain_GetDisplayMode,
+        fe9_chain_GetDevice,
+        fe9_chain_GetPresentParameters,
+    },
+    fe9_chain_GetLastPresentCount,
+    fe9_swapchain_GetPresentStats,
+    fe9_chain_GetDisplayModeEx,
+};
+
+void fe9_chain_ended( struct fe9_device *device )
+{
+    InterlockedDecrement( &device->chains );
+}
+
+static HRESULT WINAPI fe9_device_CreateAdditionalSwapChain( IDirect3DDevice9 *iface, D3DPRESENT_PARAMETERS *pp,
+                                                            IDirect3DSwapChain9 **out )
+{
+    struct fe9_device *device = impl_from_IDirect3DDevice9( iface );
+    struct fe9_swapchain_desc in = { { 0 } };
+    struct fe9_present_desc got = { 0 };
+    IDirect3DSwapChain9Ex *chain;
+    struct fe9_chain_info *info;
+    IDirect3DSurface9 *back;
+    D3DSURFACE_DESC desc;
+    HWND window;
+    uint64_t native = 0;
+    HRESULT hr;
+
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (!pp || !fe9_check_present_parameters( pp, device->extended ) || !pp->Windowed || device->fullscreen.on)
+        return D3DERR_INVALIDCALL;
+    if (!(window = pp->hDeviceWindow ? pp->hDeviceWindow : device->creation.hFocusWindow) || !IsWindow( window ))
+        return D3DERR_INVALIDCALL;
+
+    fe9_client_size( window, &in.pp.client_width, &in.pp.client_height );
+    in.pp.back_buffer_width     = pp->BackBufferWidth ? pp->BackBufferWidth : in.pp.client_width;
+    in.pp.back_buffer_height    = pp->BackBufferHeight ? pp->BackBufferHeight : in.pp.client_height;
+    in.pp.back_buffer_format    = pp->BackBufferFormat;
+    in.pp.back_buffer_count     = pp->BackBufferCount;
+    in.pp.swap_effect           = fe9_swap_effect( pp->SwapEffect );
+    in.pp.windowed              = 1;
+    in.pp.presentation_interval = pp->PresentationInterval;
+    in.pp.flags                 = pp->Flags;
+    in.pp.multisample_type      = pp->MultiSampleType;
+    in.pp.multisample_quality   = pp->MultiSampleQuality;
+    in.hwnd = (UINT64)(ULONG_PTR)window;
+    in.root_hwnd = (UINT64)(ULONG_PTR)GetAncestor( window, GA_ROOT );
+    in.pid = GetCurrentProcessId();
+    fe9_window_frame( window, in.frame );
+
+    FE9_GUARD;
+    hr = fe9_invoke( device->native, FE9_OP_DEV_CREATE_SWAPCHAIN, NULL, 0, &in, sizeof(in), &got, sizeof(got), &native );
+    if (FAILED(hr) || !native) return FAILED(hr) ? hr : D3DERR_INVALIDCALL;
+    if (!(chain = fe9_chain_create( device, native, &fe9_chain_vtbl )))
+    {
+        fe9_release_native( native );
+        return E_OUTOFMEMORY;
+    }
+    InterlockedIncrement( &device->chains );
+    info = fe9_chain_info( (IDirect3DSwapChain9 *)chain );
+    info->window = window;
+    pp->BackBufferWidth = got.back_buffer_width;
+    pp->BackBufferHeight = got.back_buffer_height;
+    if (!pp->BackBufferCount) pp->BackBufferCount = 1;
+    if (pp->BackBufferFormat == D3DFMT_UNKNOWN &&
+        SUCCEEDED(fe9_chain_back_buffer( (IDirect3DSwapChain9 *)chain, 0, &back )))
+    {
+        if (SUCCEEDED(IDirect3DSurface9_GetDesc( back, &desc ))) pp->BackBufferFormat = desc.Format;
+        IDirect3DSurface9_Release( back );
+    }
+    info->pp = *pp;
+    info->pp.hDeviceWindow = window;
+    *out = (IDirect3DSwapChain9 *)chain;
+    return D3D_OK;
+}
+
 #define S(name, ret, proto, argexpr) FE9_STUB_HR( ret, name, proto, argexpr )
 
-S( device_CreateAdditionalSwapChain, HRESULT, ( IDirect3DDevice9 *iface, D3DPRESENT_PARAMETERS *a, IDirect3DSwapChain9 **b ), (void)a; (void)b )
-S( device_ProcessVertices,       HRESULT, ( IDirect3DDevice9 *iface, UINT a, UINT b, UINT c, IDirect3DVertexBuffer9 *d, IDirect3DVertexDeclaration9 *e, DWORD f ), (void)a; (void)b; (void)c; (void)d; (void)e; (void)f )
+
+static HRESULT WINAPI fe9_device_ProcessVertices( IDirect3DDevice9 *iface, UINT src_start, UINT dst_index, UINT count,
+        IDirect3DVertexBuffer9 *dst, IDirect3DVertexDeclaration9 *decl, DWORD flags )
+{
+    FE9_GUARD;
+    if (!dst) return D3DERR_INVALIDCALL;
+    return FE9_SCALAR( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_PROCESS_VERTICES, src_start, dst_index, count,
+                       fe9_native_of_vertexbuffer( dst ), decl ? fe9_native_of_vertexdecl( decl ) : 0, flags );
+}
+
 S( device_DrawRectPatch,         HRESULT, ( IDirect3DDevice9 *iface, UINT a, const float *b, const D3DRECTPATCH_INFO *c ), (void)a; (void)b; (void)c )
 S( device_DrawTriPatch,          HRESULT, ( IDirect3DDevice9 *iface, UINT a, const float *b, const D3DTRIPATCH_INFO *c ), (void)a; (void)b; (void)c )
 S( device_DeletePatch,           HRESULT, ( IDirect3DDevice9 *iface, UINT a ), (void)a )
@@ -2172,7 +2768,8 @@ static HRESULT WINAPI fe9_device_SetPaletteEntries( IDirect3DDevice9 *iface, UIN
     if (!entries || number > 0xffff) return D3DERR_INVALIDCALL;
     if (!(palette = fe9_palette( impl_from_IDirect3DDevice9( iface ), number, TRUE ))) return E_OUTOFMEMORY;
     memcpy( palette->entries, entries, sizeof(palette->entries) );
-    return D3D_OK;
+    return fe9_invoke( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_SET_PALETTE, FE9_ARGS( number ), 1,
+                       palette->entries, sizeof(palette->entries), NULL, 0, NULL );
 }
 
 static HRESULT WINAPI fe9_device_GetPaletteEntries( IDirect3DDevice9 *iface, UINT number, PALETTEENTRY *entries )
@@ -2190,7 +2787,7 @@ static HRESULT WINAPI fe9_device_SetCurrentTexturePalette( IDirect3DDevice9 *ifa
     FE9_GUARD;
     if (number > 0xffff) return D3DERR_INVALIDCALL;
     impl_from_IDirect3DDevice9( iface )->palette = number;
-    return D3D_OK;
+    return FE9_SCALAR( impl_from_IDirect3DDevice9( iface )->native, FE9_OP_DEV_SET_CURRENT_PALETTE, number );
 }
 
 static HRESULT WINAPI fe9_device_GetCurrentTexturePalette( IDirect3DDevice9 *iface, UINT *number )
@@ -2981,11 +3578,8 @@ static HRESULT fe9_create_device( struct fe9_d3d9 *d3d9, UINT adapter, D3DDEVTYP
     device->present_window          = window;
     device->picture_width           = params.client_width;
     device->picture_height          = params.client_height;
-    if (behavior_flags & D3DCREATE_MULTITHREADED)
-    {
-        fe9_multithreaded = TRUE;
-        fe9_state_filter_disable( device, "D3DCREATE_MULTITHREADED" );
-    }
+    if (behavior_flags & D3DCREATE_MULTITHREADED) fe9_multithreaded = TRUE;
+    fe9_quick_update( device );
     IDirect3D9_AddRef( fe9_d3d9_iface( d3d9 ) );
 
     pp->BackBufferWidth = params.got_width;

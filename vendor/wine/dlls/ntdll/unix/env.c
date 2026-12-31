@@ -807,6 +807,17 @@ static void init_locale(void)
     }
 #endif
 
+#ifdef __APPLE__
+    {
+        const char *chosen = getenv( "IGAMECX_LOCALE" );
+        if (chosen && *chosen && strlen( chosen ) < LOCALE_NAME_MAX_LENGTH)
+        {
+            strcpy( system_locale, chosen );
+            strcpy( user_locale, chosen );
+        }
+    }
+#endif
+
     if ((header = read_nls_file( "locale.nls" )))
     {
         locale_table = (const NLS_LOCALE_HEADER *)((char *)header + header->locales);
@@ -1038,6 +1049,16 @@ static void add_system_dll_path_var( WCHAR **env, SIZE_T *pos, SIZE_T *size )
 }
 
 
+static void add_dotnet_gc_range( WCHAR **env, SIZE_T *pos, SIZE_T *size )
+{
+    const char *low_va = getenv( "IGAMECX_WINE_LOW_VA" );
+
+    if (!low_va || getenv( "DOTNET_GCRegionRange" ) || getenv( "COMPlus_GCRegionRange" )) return;
+    append_envA( env, pos, size, "DOTNET_GCRegionRange",
+                 strtoull( low_va, NULL, 0 ) >= 0x1000000000ull ? "0x100000000" : "0x40000000" );
+}
+
+
 /*************************************************************************
  *		add_dynamic_environment
  *
@@ -1074,6 +1095,7 @@ static void add_dynamic_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
     append_envA( env, pos, size, "WINEUSERLOCALE", user_locale );
     append_envA( env, pos, size, "SystemDrive", "C:" );
     append_envA( env, pos, size, "SystemRoot", "C:\\windows" );
+    add_dotnet_gc_range( env, pos, size );
 }
 
 
@@ -1211,6 +1233,19 @@ static WCHAR *get_registry_value( WCHAR *env, SIZE_T pos, HKEY key, const WCHAR 
 }
 
 
+static void add_missing_variable( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const char *value )
+{
+    WCHAR nameW[32], valueW[64];
+    unsigned int len;
+
+    for (len = 0; name[len]; len++) nameW[len] = name[len];
+    nameW[len] = 0;
+    if (find_env_var( *env, *pos, nameW, len )) return;
+    ascii_to_unicode( valueW, value, strlen(value) + 1 );
+    set_env_var( env, pos, size, nameW, len, valueW );
+}
+
+
 /***********************************************************************
  *           add_registry_environment
  *
@@ -1345,6 +1380,20 @@ static void add_registry_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
             free( value );
         }
         NtClose( key );
+    }
+
+    add_missing_variable( env, pos, size, "ProgramData", "C:\\ProgramData" );
+    add_missing_variable( env, pos, size, "ALLUSERSPROFILE", "C:\\ProgramData" );
+    add_missing_variable( env, pos, size, "PUBLIC", "C:\\users\\Public" );
+    {
+        SYSTEM_BASIC_INFORMATION info;
+        char count[12];
+
+        if (!NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL ))
+        {
+            snprintf( count, sizeof(count), "%u", (unsigned int)info.NumberOfProcessors );
+            add_missing_variable( env, pos, size, "NUMBER_OF_PROCESSORS", count );
+        }
     }
 }
 

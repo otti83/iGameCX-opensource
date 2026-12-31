@@ -10,7 +10,7 @@
 #endif
 
 #define FE11_ABI_MAGIC   0x46453131u
-#define FE11_ABI_VERSION 9u
+#define FE11_ABI_VERSION 11u
 
 enum fe11_funcs
 {
@@ -139,6 +139,8 @@ enum fe11_funcs
     unix_fe11_device_create_fence,
     unix_fe11_fence_get_completed,
     unix_fe11_context_fence,
+    unix_fe11_create_device_on12,
+    unix_fe11_shared_fence,
     unix_fe11_funcs_count
 };
 
@@ -184,6 +186,14 @@ struct fe11_create_device_params
     uint32_t requested_fl[FE11_MAX_FEATURE_LEVELS];
 };
 FE11_STATIC_ASSERT( sizeof(struct fe11_create_device_params) == 104 );
+
+struct fe11_create_device_on12_params
+{
+    struct fe11_create_device_params create;
+    uint64_t device12;
+    uint64_t queue12;
+};
+FE11_STATIC_ASSERT( sizeof(struct fe11_create_device_on12_params) == 120 );
 
 struct fe11_release_params
 {
@@ -491,6 +501,7 @@ struct fe11_create_shader_params
 };
 FE11_STATIC_ASSERT( sizeof(struct fe11_create_shader_params) == 40 );
 
+#define FE11_MAX_SO_ENTRIES 128
 struct fe11_so_decl_entry
 {
     uint32_t stream;
@@ -514,15 +525,15 @@ struct fe11_create_so_shader_params
     uint32_t wants_output;
     uint32_t reserved;
     uint32_t strides[4];
-    struct fe11_so_decl_entry entries[16];
+    struct fe11_so_decl_entry entries[FE11_MAX_SO_ENTRIES];
     uint32_t hr;
     uint32_t reserved_out;
     uint64_t shader;
 };
-FE11_STATIC_ASSERT( sizeof(struct fe11_create_so_shader_params) == 976 );
+FE11_STATIC_ASSERT( sizeof(struct fe11_create_so_shader_params) == 64 + 56 * FE11_MAX_SO_ENTRIES + 16 );
 FE11_STATIC_ASSERT( offsetof(struct fe11_create_so_shader_params, entries) == 64 );
-FE11_STATIC_ASSERT( offsetof(struct fe11_create_so_shader_params, hr) == 960 );
-FE11_STATIC_ASSERT( offsetof(struct fe11_create_so_shader_params, shader) == 968 );
+FE11_STATIC_ASSERT( offsetof(struct fe11_create_so_shader_params, hr) == 64 + 56 * FE11_MAX_SO_ENTRIES );
+FE11_STATIC_ASSERT( offsetof(struct fe11_create_so_shader_params, shader) == 64 + 56 * FE11_MAX_SO_ENTRIES + 8 );
 
 struct fe11_so_set_targets_params
 {
@@ -905,8 +916,10 @@ struct fe11_shared_surface_transfer_params
     uint32_t hr;
     uint32_t broker_status;
     uint32_t format;
+    uint32_t keep_port;
+    uint32_t port;
 };
-FE11_STATIC_ASSERT( sizeof(struct fe11_shared_surface_transfer_params) == 56 );
+FE11_STATIC_ASSERT( sizeof(struct fe11_shared_surface_transfer_params) == 64 );
 FE11_STATIC_ASSERT( offsetof(struct fe11_shared_surface_transfer_params, format) == 52 );
 
 struct fe11_shared_surface_make_texture_params
@@ -1083,6 +1096,16 @@ struct fe11_context_fence_params
     uint32_t hr;
 };
 FE11_STATIC_ASSERT( sizeof(struct fe11_context_fence_params) == 32 );
+
+struct fe11_shared_fence_params
+{
+    uint64_t device;
+    uint64_t fence;
+    uint64_t backend;
+    uint32_t hr;
+    uint32_t pad;
+};
+FE11_STATIC_ASSERT( sizeof(struct fe11_shared_fence_params) == 32 );
 #pragma pack(pop)
 
 #endif

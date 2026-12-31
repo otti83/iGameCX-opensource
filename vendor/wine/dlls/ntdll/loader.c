@@ -1277,8 +1277,13 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
     if (status)
     {
         if (status == STATUS_DLL_NOT_FOUND)
+        {
             ERR("Library %s (which is needed by %s) not found\n",
                 name, debugstr_w(wm->ldr.FullDllName.Buffer));
+            if (!_strnicmp( name, "mfc", 3 ) || !_strnicmp( name, "msvbvm", 6 ))
+                ERR("%s is a Microsoft runtime that this app does not include; put the program's own copy of %s "
+                    "beside its .exe (Microsoft's redistributable package for this program contains it)\n", name, name);
+        }
         else
             ERR("Loading library %s (which is needed by %s) failed (error %lx).\n",
                 name, debugstr_w(wm->ldr.FullDllName.Buffer), status);
@@ -2498,8 +2503,14 @@ static void *build_ntdll_module(void)
     WINE_MODREF *wm;
     void *module;
 
-    NtQueryVirtualMemory( GetCurrentProcess(), LdrInitializeThunk, MemoryBasicInformation,
-                          &meminfo, sizeof(meminfo), NULL );
+    NTSTATUS status;
+
+    if ((status = NtQueryVirtualMemory( GetCurrentProcess(), LdrInitializeThunk, MemoryBasicInformation,
+                                        &meminfo, sizeof(meminfo), NULL )) || !meminfo.AllocationBase)
+    {
+        ERR( "cannot find ntdll itself at %p, status %lx\n", LdrInitializeThunk, status );
+        NtTerminateProcess( GetCurrentProcess(), status ? status : STATUS_INVALID_ADDRESS );
+    }
     module = meminfo.AllocationBase;
     wm = alloc_module( module, &nt_name, TRUE );
     assert( wm );
@@ -4539,11 +4550,28 @@ static void build_wow64_main_module(void)
 
 static void (WINAPI *pWow64LdrpInitialize)( CONTEXT *ctx );
 
+static const UNICODE_STRING devices_event = RTL_CONSTANT_STRING( L"\\BaseNamedObjects\\__igx_devices" );
+
+static void warn_without_devices(void)
+{
+    static const UNICODE_STRING env_name = RTL_CONSTANT_STRING( L"IGAMECX_NTOSKRNL_BOOTSTRAP" );
+    UNICODE_STRING value = { 0 };
+    OBJECT_ATTRIBUTES attr;
+    HANDLE event;
+
+    if (RtlQueryEnvironmentVariable_U( NULL, &env_name, &value ) == STATUS_VARIABLE_NOT_FOUND) return;
+    InitializeObjectAttributes( &attr, (UNICODE_STRING *)&devices_event, 0, 0, NULL );
+    if (!NtOpenEvent( &event, SYNCHRONIZE, &attr )) NtClose( event );
+    else ERR( "no controllers: a 32-bit program started as the first program has no device drivers\n" );
+}
+
 void (WINAPI *pWow64PrepareForException)( EXCEPTION_RECORD *rec, CONTEXT *context ) = NULL;
 
 static void init_wow64( CONTEXT *context )
 {
-    if (!imports_fixup_done)
+    BOOL first = !imports_fixup_done;
+
+    if (first)
     {
         HMODULE wow64, ntdll_module;
         WINE_MODREF *wm;
@@ -4570,6 +4598,7 @@ static void init_wow64( CONTEXT *context )
     }
 
     RtlLeaveCriticalSection( &loader_section );
+    if (first) warn_without_devices();
     pWow64LdrpInitialize( context );
 }
 
@@ -4677,12 +4706,7 @@ void igamecx_defer_spawn_rpcss( void )
     int use_ping = 0;
 
 #define IGX_DEFER_LOG(s_) do { \
-        HANDLE _h = NtCurrentTeb()->Peb->ProcessParameters->hStdError; \
-        if (_h && _h != INVALID_HANDLE_VALUE) { \
-            IO_STATUS_BLOCK _io = {{0}}; \
-            SIZE_T _n = 0; while ((s_)[_n]) _n++; \
-            NtWriteFile( _h, NULL, NULL, NULL, &_io, (PVOID)(s_), (ULONG)_n, NULL, NULL ); \
-        } \
+        __wine_dbg_write( s_, strlen(s_) ); \
     } while (0)
 
     if (InterlockedExchange( &spawned, 1 )) return;
@@ -4848,12 +4872,7 @@ void igamecx_defer_spawn_plugplay( void )
     char dbg[200];
 
 #define IGX_DEFER_LOG(s_) do { \
-        HANDLE _h = NtCurrentTeb()->Peb->ProcessParameters->hStdError; \
-        if (_h && _h != INVALID_HANDLE_VALUE) { \
-            IO_STATUS_BLOCK _io = {{0}}; \
-            SIZE_T _n = 0; while ((s_)[_n]) _n++; \
-            NtWriteFile( _h, NULL, NULL, NULL, &_io, (PVOID)(s_), (ULONG)_n, NULL, NULL ); \
-        } \
+        __wine_dbg_write( s_, strlen(s_) ); \
     } while (0)
 
     if (InterlockedExchange( &spawned, 1 )) return;
@@ -4950,14 +4969,7 @@ cleanup:
 
 static void igamecx_ndiag_log( const char *msg )
 {
-    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
-    if (h && h != INVALID_HANDLE_VALUE)
-    {
-        IO_STATUS_BLOCK io = {{0}};
-        SIZE_T n = 0;
-        while (msg[n]) n++;
-        NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)msg, (ULONG)n, NULL, NULL );
-    }
+    __wine_dbg_write( msg, strlen(msg) );
 }
 
 struct igamecx_ndiag_args
@@ -5201,6 +5213,16 @@ void igamecx_ntoskrnl_winebus_bootstrap( void )
     env_val.MaximumLength = 0;
     env_s = RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_val );
     if (env_s == STATUS_VARIABLE_NOT_FOUND) return;
+
+#ifdef _WIN64
+    {
+        OBJECT_ATTRIBUTES attr;
+        HANDLE event;
+
+        InitializeObjectAttributes( &attr, (UNICODE_STRING *)&devices_event, OBJ_OPENIF, 0, NULL );
+        NtCreateEvent( &event, SYNCHRONIZE, &attr, NotificationEvent, FALSE );
+    }
+#endif
 
     env_val.MaximumLength = 0;
     if (RtlQueryEnvironmentVariable_U( NULL, &enum_env_name, &env_val )

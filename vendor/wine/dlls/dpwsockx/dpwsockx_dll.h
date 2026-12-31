@@ -72,6 +72,9 @@ struct tagDPWS_IN_CONNECTION
     DWORD                    bufferSize;
 
     IDirectPlaySP           *sp;
+
+    BOOL                     active;
+    BOOL                     closing;
 };
 
 typedef struct
@@ -114,6 +117,17 @@ typedef struct tagDPWS_DATA
 
     SOCKET                udpSock;
     SOCKADDR_IN           udpAddr;
+
+    SOCKET                nsSock;
+    WSAOVERLAPPED         nsOverlapped;
+    SOCKADDR_IN           nsFrom;
+    int                   nsFromSize;
+    char                  nsBuffer[ 2048 ];
+    SOCKADDR_IN           udpFrom;
+    INT                   udpFromSize;
+    WSAEVENT              hostEvent;
+
+    char                  search[ 128 ];
     WSAOVERLAPPED         overlapped;
     WSABUF                wsaBuffer;
     char                  buffer[ 65536 ];

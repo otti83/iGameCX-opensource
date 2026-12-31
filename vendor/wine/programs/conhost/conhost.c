@@ -29,7 +29,19 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(console);
 
-static const char_info_t empty_char_info = { ' ', 0x0007 };  /* white on black space */
+static const struct cell empty_cell = { ' ', 0x0007, CLR_INVALID, CLR_INVALID };  /* white on black space */
+
+static struct cell blank_cell( const struct screen_buffer *screen_buffer )
+{
+    struct cell cell = empty_cell;
+    if (screen_buffer->console->window)
+    {
+        cell.attr = screen_buffer->attr & 0xff;
+        cell.fg   = screen_buffer->fg;
+        cell.bg   = screen_buffer->bg;
+    }
+    return cell;
+}
 
 static CRITICAL_SECTION console_section;
 static CRITICAL_SECTION_DEBUG critsect_debug =
@@ -75,6 +87,7 @@ static void destroy_screen_buffer( struct screen_buffer *screen_buffer )
     wine_rb_remove( &screen_buffer_map, &screen_buffer->entry );
     free( screen_buffer->font.face_name );
     free( screen_buffer->data );
+    free( screen_buffer->vt.main_data );
     free( screen_buffer );
 }
 
@@ -91,6 +104,8 @@ static struct screen_buffer *create_screen_buffer( struct console *console, int 
     screen_buffer->cursor_visible = 1;
     screen_buffer->width          = width;
     screen_buffer->height         = height;
+    screen_buffer->fg             = CLR_INVALID;
+    screen_buffer->bg             = CLR_INVALID;
 
     if (console->active)
     {
@@ -143,11 +158,11 @@ static struct screen_buffer *create_screen_buffer( struct console *console, int 
     }
 
     /* clear the first row */
-    for (i = 0; i < screen_buffer->width; i++) screen_buffer->data[i] = empty_char_info;
+    for (i = 0; i < screen_buffer->width; i++) screen_buffer->data[i] = blank_cell( screen_buffer );
     /* and copy it to all other rows */
     for (i = 1; i < screen_buffer->height; i++)
         memcpy( &screen_buffer->data[i * screen_buffer->width], screen_buffer->data,
-                screen_buffer->width * sizeof(char_info_t) );
+                screen_buffer->width * sizeof(*screen_buffer->data) );
 
     return screen_buffer;
 }
@@ -330,7 +345,7 @@ static void init_tty_output( struct console *console )
         set_tty_attr( console, console->active->attr );
         tty_write( console, "\x1b[H", 3 );  /* move cursor to (0,0) */
     }
-    else console->tty_attr = empty_char_info.attr;
+    else console->tty_attr = empty_cell.attr;
     console->tty_cursor_visible = TRUE;
 }
 
@@ -362,7 +377,7 @@ static void scroll_to_cursor( struct screen_buffer *screen_buffer )
 static void update_output( struct screen_buffer *screen_buffer, RECT *rect )
 {
     int x, y, size, trailing_spaces;
-    char_info_t *ch;
+    struct cell *ch;
     char buf[8];
     WCHAR wch;
     const unsigned int mask = (1u << '\0') | (1u << '\b') | (1u << '\t') | (1u << '\n') | (1u << '\a') | (1u << '\r');
@@ -414,7 +429,7 @@ static void update_output( struct screen_buffer *screen_buffer, RECT *rect )
     empty_update_rect( screen_buffer, rect );
 }
 
-static void new_line( struct screen_buffer *screen_buffer, RECT *update_rect )
+void new_line( struct screen_buffer *screen_buffer, RECT *update_rect )
 {
     unsigned int i;
 
@@ -429,7 +444,7 @@ static void new_line( struct screen_buffer *screen_buffer, RECT *update_rect )
     memmove( screen_buffer->data, screen_buffer->data + screen_buffer->width,
              screen_buffer->width * (screen_buffer->height - 1) * sizeof(*screen_buffer->data) );
     for (i = 0; i < screen_buffer->width; i++)
-        screen_buffer->data[screen_buffer->width * (screen_buffer->height - 1) + i] = empty_char_info;
+        screen_buffer->data[screen_buffer->width * (screen_buffer->height - 1) + i] = blank_cell( screen_buffer );
     if (is_active( screen_buffer ))
     {
         screen_buffer->console->tty_cursor_y--;
@@ -439,8 +454,113 @@ static void new_line( struct screen_buffer *screen_buffer, RECT *update_rect )
     }
 }
 
+static BOOL is_dbcs( unsigned int cp )
+{
+    return cp == 932 || cp == 936 || cp == 949 || cp == 950;
+}
+
+BOOL is_wide_char( struct console *console, WCHAR ch )
+{
+    static BYTE known[0x10000 / 8], wide[0x10000 / 8];
+    static unsigned int known_cp;
+    unsigned int cp;
+
+    if (ch < 0x80 || !console->window) return FALSE;
+    if ((ch >= 0x1100 && ch <= 0x115f) || (ch >= 0x2e80 && ch <= 0x303e) || (ch >= 0x3041 && ch <= 0x4dbf) ||
+        (ch >= 0x4e00 && ch <= 0xa4cf) || (ch >= 0xa960 && ch <= 0xa97c) || (ch >= 0xac00 && ch <= 0xd7a3) ||
+        (ch >= 0xf900 && ch <= 0xfaff) || (ch >= 0xfe30 && ch <= 0xfe6f) || (ch >= 0xff01 && ch <= 0xff60) ||
+        (ch >= 0xffe0 && ch <= 0xffe6)) return TRUE;
+
+    cp = console->output_cp == CP_UTF8 ? GetACP() : console->output_cp;
+    if (!is_dbcs( cp ) || ch < 0xa0 || (ch >= 0xd800 && ch <= 0xf8ff) || (ch >= 0xff61 && ch <= 0xff9f)) return FALSE;
+    if (cp != known_cp)
+    {
+        memset( known, 0, sizeof(known) );
+        known_cp = cp;
+    }
+    if (!(known[ch / 8] & (1 << (ch % 8))))
+    {
+        BOOL used_default = FALSE;
+        char bytes[8];
+        int len = WideCharToMultiByte( cp, WC_NO_BEST_FIT_CHARS, &ch, 1, bytes, sizeof(bytes), NULL, &used_default );
+        known[ch / 8] |= 1 << (ch % 8);
+        wide[ch / 8] &= ~(1 << (ch % 8));
+        if (len == 2 && !used_default) wide[ch / 8] |= 1 << (ch % 8);
+    }
+    return (wide[ch / 8] >> (ch % 8)) & 1;
+}
+
+static WCHAR visible_char( struct console *console, WCHAR ch )
+{
+    static const WCHAR pictures[] =
+        L"\x263a\x263b\x2665\x2666\x2663\x2660\x2022\x25d8\x25cb\x25d9\x2642\x2640\x266a\x266b\x263c\x25ba"
+        L"\x25c4\x2195\x203c\x00b6\x00a7\x25ac\x21a8\x2191\x2193\x2192\x2190\x221f\x2194\x25b2\x25bc";
+
+    if (!console->window) return ch;
+    if (ch && ch < ' ') return pictures[ch - 1];
+    return ch == 0x7f ? 0x2302 : ch;
+}
+
+static void leave_cell( struct screen_buffer *screen_buffer, struct cell *cell, int x )
+{
+    if ((cell->attr & COMMON_LVB_LEADING_BYTE) && x + 1 < screen_buffer->width && (cell[1].attr & COMMON_LVB_TRAILING_BYTE))
+    {
+        cell[1].ch = ' ';
+        cell[1].attr &= ~COMMON_LVB_TRAILING_BYTE;
+    }
+    if ((cell->attr & COMMON_LVB_TRAILING_BYTE) && x > 0 && (cell[-1].attr & COMMON_LVB_LEADING_BYTE))
+    {
+        cell[-1].ch = ' ';
+        cell[-1].attr &= ~COMMON_LVB_LEADING_BYTE;
+    }
+}
+
+static int set_cell_char( struct screen_buffer *screen_buffer, int x, int y, WCHAR ch, BOOL wide )
+{
+    struct cell *cell = &screen_buffer->data[y * screen_buffer->width + x];
+
+    if (x + 1 >= screen_buffer->width) wide = FALSE;
+    leave_cell( screen_buffer, cell, x );
+    cell->ch = visible_char( screen_buffer->console, ch );
+    cell->attr &= ~(COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE);
+    if (wide)
+    {
+        leave_cell( screen_buffer, cell + 1, x + 1 );
+        cell->attr |= COMMON_LVB_LEADING_BYTE;
+        cell[1].ch = ch;
+        cell[1].attr = (cell[1].attr & ~COMMON_LVB_LEADING_BYTE) | COMMON_LVB_TRAILING_BYTE;
+    }
+    return 1 + wide;
+}
+
+static void set_cell_attr( struct cell *cell, unsigned int attr )
+{
+    const unsigned int halves = COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE;
+    cell->attr = (attr & ~halves) | (cell->attr & halves);
+    cell->fg = cell->bg = CLR_INVALID;
+}
+
+int put_char( struct screen_buffer *screen_buffer, int x, int y, WCHAR ch, BOOL wide )
+{
+    struct cell *cell = &screen_buffer->data[y * screen_buffer->width + x];
+    int i, count = set_cell_char( screen_buffer, x, y, ch, wide );
+
+    for (i = 0; i < count; i++)
+    {
+        set_cell_attr( &cell[i], screen_buffer->attr );
+        cell[i].fg = screen_buffer->fg;
+        cell[i].bg = screen_buffer->bg;
+    }
+    return count;
+}
+
 static void write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *update_rect, unsigned int *home_y )
 {
+    BOOL wide = is_wide_char( screen_buffer->console, ch );
+    int count;
+
+    if (wide && screen_buffer->cursor_x && screen_buffer->cursor_x == screen_buffer->width - 1)
+        write_char( screen_buffer, ' ', update_rect, home_y );
     if (screen_buffer->cursor_x == screen_buffer->width)
     {
         screen_buffer->cursor_x = 0;
@@ -456,13 +576,12 @@ static void write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *upd
         new_line( screen_buffer, update_rect );
     }
 
-    screen_buffer->data[screen_buffer->cursor_y * screen_buffer->width + screen_buffer->cursor_x].ch = ch;
-    screen_buffer->data[screen_buffer->cursor_y * screen_buffer->width + screen_buffer->cursor_x].attr = screen_buffer->attr;
+    count = put_char( screen_buffer, screen_buffer->cursor_x, screen_buffer->cursor_y, ch, wide );
     update_rect->left   = min( update_rect->left,   screen_buffer->cursor_x );
     update_rect->top    = min( update_rect->top,    screen_buffer->cursor_y );
-    update_rect->right  = max( update_rect->right,  screen_buffer->cursor_x );
+    update_rect->right  = max( update_rect->right,  screen_buffer->cursor_x + count - 1 );
     update_rect->bottom = max( update_rect->bottom, screen_buffer->cursor_y );
-    screen_buffer->cursor_x++;
+    screen_buffer->cursor_x += count;
 }
 
 static NTSTATUS read_complete( struct console *console, NTSTATUS status, const void *buf, size_t size, int signal )
@@ -1227,10 +1346,10 @@ static const struct edit_line_key_map win32_key_map[] =
 };
 #undef CTRL
 
-static unsigned int edit_line_string_width( const WCHAR *str, unsigned int len)
+static unsigned int edit_line_string_width( struct console *console, const WCHAR *str, unsigned int len)
 {
     unsigned int i, offset = 0;
-    for (i = 0; i < len; i++) offset += str[i] < ' ' ? 2 : 1;
+    for (i = 0; i < len; i++) offset += str[i] < ' ' || is_wide_char( console, str[i] ) ? 2 : 1;
     return offset;
 }
 
@@ -1250,7 +1369,7 @@ static void update_read_output( struct console *console, BOOL newline )
 
         hide_tty_cursor( screen_buffer->console );
 
-        offset = edit_line_string_width( ctx->buf, ctx->update_begin );
+        offset = edit_line_string_width( console, ctx->buf, ctx->update_begin );
         screen_buffer->cursor_x = (ctx->home_x + offset) % screen_buffer->width;
         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
         for (j = ctx->update_begin; j <= ctx->update_end; j++)
@@ -1266,7 +1385,7 @@ static void update_read_output( struct console *console, BOOL newline )
             else
             {
                 write_char( screen_buffer, ctx->buf[j], &update_rect, &ctx->home_y );
-                offset++;
+                offset += 1 + is_wide_char( console, ctx->buf[j] );
             }
         }
         end_offset = ctx->end_offset;
@@ -1284,7 +1403,7 @@ static void update_read_output( struct console *console, BOOL newline )
 
     if (newline)
     {
-        offset = edit_line_string_width( ctx->buf, ctx->len );
+        offset = edit_line_string_width( console, ctx->buf, ctx->len );
         screen_buffer->cursor_x = 0;
         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
         if (++screen_buffer->cursor_y >= screen_buffer->height)
@@ -1292,7 +1411,7 @@ static void update_read_output( struct console *console, BOOL newline )
     }
     else
     {
-        offset = edit_line_string_width( ctx->buf, ctx->cursor );
+        offset = edit_line_string_width( console, ctx->buf, ctx->cursor );
         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
         if (screen_buffer->cursor_y < screen_buffer->height)
         {
@@ -1498,7 +1617,7 @@ static NTSTATUS read_console( struct console *console, unsigned int ioctl, size_
     ctx->status = STATUS_PENDING;
     if (initial_len && edit_line_grow( console, initial_len + 1 ))
     {
-        unsigned offset = edit_line_string_width( initial, initial_len );
+        unsigned offset = edit_line_string_width( console, initial, initial_len );
         if (offset > ctx->home_x)
         {
             int deltay;
@@ -1592,6 +1711,18 @@ NTSTATUS write_console_input( struct console *console, const INPUT_RECORD *recor
     }
 
     return flush ? process_console_input( console ) : STATUS_SUCCESS;
+}
+
+void write_key_char( struct console *console, WCHAR ch )
+{
+    INPUT_RECORD record;
+
+    memset( &record, 0, sizeof(record) );
+    record.EventType = KEY_EVENT;
+    record.Event.KeyEvent.bKeyDown = TRUE;
+    record.Event.KeyEvent.wRepeatCount = 1;
+    record.Event.KeyEvent.uChar.UnicodeChar = ch;
+    write_console_input( console, &record, 1, TRUE );
 }
 
 static void set_key_input_record( INPUT_RECORD *record, WCHAR ch, unsigned int vk, BOOL is_down, unsigned int ctrl_state )
@@ -1954,9 +2085,13 @@ void notify_screen_buffer_size( struct screen_buffer *screen_buffer )
 NTSTATUS change_screen_buffer_size( struct screen_buffer *screen_buffer, int new_width, int new_height )
 {
     int i, old_width, old_height, copy_width, copy_height;
-    char_info_t *new_data;
+    const struct cell blank = blank_cell( screen_buffer );
+    struct cell *new_data;
 
-    if (!(new_data = malloc( new_width * new_height * sizeof(*new_data) ))) return STATUS_NO_MEMORY;
+    vt_leave_alternate( screen_buffer );
+    if (new_width <= 0 || new_height <= 0 || new_width > 32767 || new_height > 32767) return STATUS_INVALID_PARAMETER;
+    if ((ULONGLONG)new_width * new_height > 8000000) return STATUS_NO_MEMORY;
+    if (!(new_data = malloc( (size_t)new_width * new_height * sizeof(*new_data) ))) return STATUS_NO_MEMORY;
 
     old_width = screen_buffer->width;
     old_height = screen_buffer->height;
@@ -1967,29 +2102,29 @@ NTSTATUS change_screen_buffer_size( struct screen_buffer *screen_buffer, int new
     for (i = 0; i < copy_height; i++)
     {
         memcpy( &new_data[i * new_width], &screen_buffer->data[i * old_width],
-                copy_width * sizeof(char_info_t) );
+                copy_width * sizeof(*new_data) );
     }
 
     /* clear the end of each row */
     if (new_width > old_width)
     {
         /* fill first row */
-        for (i = old_width; i < new_width; i++) new_data[i] = empty_char_info;
+        for (i = old_width; i < new_width; i++) new_data[i] = blank;
         /* and blast it to the other rows */
         for (i = 1; i < copy_height; i++)
             memcpy( &new_data[i * new_width + old_width], &new_data[old_width],
-                    (new_width - old_width) * sizeof(char_info_t) );
+                    (new_width - old_width) * sizeof(*new_data) );
     }
 
     /* clear remaining rows */
     if (new_height > old_height)
     {
         /* fill first row */
-        for (i = 0; i < new_width; i++) new_data[old_height * new_width + i] = empty_char_info;
+        for (i = 0; i < new_width; i++) new_data[old_height * new_width + i] = blank;
         /* and blast it to the other rows */
         for (i = old_height+1; i < new_height; i++)
             memcpy( &new_data[i * new_width], &new_data[old_height * new_width],
-                    new_width * sizeof(char_info_t) );
+                    new_width * sizeof(*new_data) );
     }
     free( screen_buffer->data );
     screen_buffer->data   = new_data;
@@ -2061,7 +2196,7 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
     }
     if (params->mask & SET_CONSOLE_OUTPUT_INFO_ATTR)
     {
-        screen_buffer->attr = info->attr;
+        vt_set_attr( screen_buffer, info->attr );
     }
     if (params->mask & SET_CONSOLE_OUTPUT_INFO_POPUP_ATTR)
     {
@@ -2096,7 +2231,7 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
     {
         WCHAR *face_name = (WCHAR *)(params + 1);
         size_t face_name_size = in_size - sizeof(*params);
-        unsigned int height = info->font_height;
+        unsigned int width = info->font_width, height = info->font_height;
         unsigned int weight = FW_NORMAL;
 
         if (!face_name_size)
@@ -2105,10 +2240,10 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
             face_name_size = screen_buffer->font.face_len * sizeof(WCHAR);
         }
 
-        if (!height) height = 12;
+        if (!height) height = 16;
         if (info->font_weight >= FW_SEMIBOLD) weight = FW_BOLD;
 
-        update_console_font( screen_buffer->console, face_name, face_name_size, height, weight );
+        update_console_font( screen_buffer->console, face_name, face_name_size, width, height, weight );
     }
 
     if (is_active( screen_buffer ))
@@ -2119,7 +2254,7 @@ static NTSTATUS set_output_info( struct screen_buffer *screen_buffer,
     return STATUS_SUCCESS;
 }
 
-static void play_console_beep( struct console *console )
+void play_console_beep( struct console *console )
 {
     if (console->is_unix)
     {
@@ -2141,6 +2276,13 @@ static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR 
     TRACE( "%s\n", debugstr_wn(buffer, len) );
 
     empty_update_rect( screen_buffer, &update_rect );
+
+    if (screen_buffer->console->window && (screen_buffer->mode & ENABLE_PROCESSED_OUTPUT) &&
+        (screen_buffer->mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    {
+        vt_write( screen_buffer, buffer, len, &update_rect );
+        len = 0;
+    }
 
     for (i = 0; i < len; i++)
     {
@@ -2180,7 +2322,7 @@ static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR 
         write_char( screen_buffer, buffer[i], &update_rect, NULL );
     }
 
-    if (screen_buffer->cursor_x == screen_buffer->width)
+    if (len && screen_buffer->cursor_x == screen_buffer->width)
     {
         if (screen_buffer->mode & ENABLE_WRAP_AT_EOL_OUTPUT)
         {
@@ -2204,8 +2346,8 @@ static NTSTATUS write_console( struct screen_buffer *screen_buffer, const WCHAR 
 static NTSTATUS write_output( struct screen_buffer *screen_buffer, const struct condrv_output_params *params,
                               size_t in_size, size_t *out_size )
 {
-    unsigned int i, entry_size, entry_cnt, x, y;
-    char_info_t *dest;
+    unsigned int i, entry_size, entry_cnt, x, y, cells = 0;
+    struct cell *dest;
     char *src;
 
     enter_absolute_mode( screen_buffer->console );
@@ -2232,22 +2374,28 @@ static NTSTATUS write_output( struct screen_buffer *screen_buffer, const struct 
         }
         else
         {
-            x = (params->x + i) % screen_buffer->width;
-            y = params->y + (params->x + i) / screen_buffer->width;
+            x = (params->x + cells) % screen_buffer->width;
+            y = params->y + (params->x + cells) / screen_buffer->width;
         }
         if (y >= screen_buffer->height) break;
+        cells++;
 
         dest = &screen_buffer->data[y * screen_buffer->width + x];
         switch(params->mode)
         {
         case CHAR_INFO_MODE_TEXT:
-            dest->ch = *(const WCHAR *)src;
+            cells += set_cell_char( screen_buffer, x, y, *(const WCHAR *)src, is_wide_char( screen_buffer->console, *(const WCHAR *)src )) - 1;
             break;
         case CHAR_INFO_MODE_ATTR:
-            dest->attr = *(const unsigned short *)src;
+            set_cell_attr( dest, *(const unsigned short *)src );
             break;
         case CHAR_INFO_MODE_TEXTATTR:
-            *dest = *(const char_info_t *)src;
+            {
+                const char_info_t *info = (const char_info_t *)src;
+                dest->ch   = visible_char( screen_buffer->console, info->ch );
+                dest->attr = info->attr;
+                dest->fg   = dest->bg = CLR_INVALID;
+            }
             break;
         default:
             return STATUS_INVALID_PARAMETER;
@@ -2267,7 +2415,7 @@ static NTSTATUS write_output( struct screen_buffer *screen_buffer, const struct 
         }
         else
         {
-            update_rect.bottom = params->y + (params->x + i - 1) / screen_buffer->width;
+            update_rect.bottom = min( params->y + (params->x + cells - 1) / screen_buffer->width, screen_buffer->height - 1 );
             if (update_rect.bottom != params->y)
             {
                 update_rect.left = 0;
@@ -2275,7 +2423,7 @@ static NTSTATUS write_output( struct screen_buffer *screen_buffer, const struct 
             }
             else
             {
-                update_rect.right = params->x + i - 1;
+                update_rect.right = params->x + cells - 1;
             }
         }
         update_output( screen_buffer, &update_rect );
@@ -2323,7 +2471,8 @@ static NTSTATUS read_output( struct screen_buffer *screen_buffer, const struct c
     case CHAR_INFO_MODE_TEXT:
         {
             WCHAR *data;
-            char_info_t *src;
+            struct cell *src;
+            unsigned int n = 0;
             if (x >= screen_buffer->width || y >= screen_buffer->height)
             {
                 *out_size = 0;
@@ -2334,13 +2483,14 @@ static NTSTATUS read_output( struct screen_buffer *screen_buffer, const struct c
                          *out_size / sizeof(*data) );
             *out_size = count * sizeof(*data);
             if (!(data = alloc_ioctl_buffer( *out_size ))) return STATUS_NO_MEMORY;
-            for (i = 0; i < count; i++) data[i] = src[i].ch;
+            for (i = 0; i < count; i++) if (!i || !(src[i].attr & COMMON_LVB_TRAILING_BYTE)) data[n++] = src[i].ch;
+            *out_size = n * sizeof(*data);
         }
         break;
     case CHAR_INFO_MODE_ATTR:
         {
             unsigned short *data;
-            char_info_t *src;
+            struct cell *src;
             if (x >= screen_buffer->width || y >= screen_buffer->height)
             {
                 *out_size = 0;
@@ -2371,8 +2521,13 @@ static NTSTATUS read_output( struct screen_buffer *screen_buffer, const struct c
             data = (char_info_t *)(region + 1);
             for (i = 0; i < count; i++)
             {
-                memcpy( &data[i * width], &screen_buffer->data[(y + i) * screen_buffer->width + x],
-                        width * sizeof(*data) );
+                const struct cell *src = &screen_buffer->data[(y + i) * screen_buffer->width + x];
+                unsigned int k;
+                for (k = 0; k < width; k++)
+                {
+                    data[i * width + k].ch   = src[k].ch;
+                    data[i * width + k].attr = src[k].attr;
+                }
             }
         }
         break;
@@ -2385,7 +2540,7 @@ static NTSTATUS read_output( struct screen_buffer *screen_buffer, const struct c
 
 static NTSTATUS fill_output( struct screen_buffer *screen_buffer, const struct condrv_fill_output_params *params )
 {
-    char_info_t *end, *dest;
+    struct cell *end, *dest;
     DWORD i, count, *result;
 
     TRACE( "(%u %u) mode %u\n", params->x, params->y, params->mode );
@@ -2403,17 +2558,17 @@ static NTSTATUS fill_output( struct screen_buffer *screen_buffer, const struct c
     switch(params->mode)
     {
     case CHAR_INFO_MODE_TEXT:
-        for (i = 0; i < count; i++) dest[i].ch = params->ch;
-        break;
-    case CHAR_INFO_MODE_ATTR:
-        for (i = 0; i < count; i++) dest[i].attr = params->attr;
-        break;
     case CHAR_INFO_MODE_TEXTATTR:
-        for (i = 0; i < count; i++)
+        for (i = 0; i < count;)
         {
-            dest[i].ch   = params->ch;
-            dest[i].attr = params->attr;
+            size_t pos = dest - screen_buffer->data + i;
+            i += set_cell_char( screen_buffer, pos % screen_buffer->width, pos / screen_buffer->width, params->ch,
+                                is_wide_char( screen_buffer->console, params->ch ) );
         }
+        count = i;
+        if (params->mode == CHAR_INFO_MODE_TEXT) break;
+    case CHAR_INFO_MODE_ATTR:
+        for (i = 0; i < count && dest + i < end; i++) set_cell_attr( &dest[i], params->attr );
         break;
     default:
         return STATUS_INVALID_PARAMETER;
@@ -2439,7 +2594,7 @@ static NTSTATUS fill_output( struct screen_buffer *screen_buffer, const struct c
 static NTSTATUS scroll_output( struct screen_buffer *screen_buffer, const struct condrv_scroll_params *params )
 {
     int x, y, xsrc, ysrc, w, h;
-    char_info_t *psrc, *pdst;
+    struct cell *psrc, *pdst;
     SMALL_RECT src, dst;
     RECT update_rect;
     SMALL_RECT clip;
@@ -2528,7 +2683,13 @@ static NTSTATUS scroll_output( struct screen_buffer *screen_buffer, const struct
             if (dst.Left <= src.Left) left  = max( left, dst.Right + 1 );
             if (dst.Left >= src.Left) right = min( right, dst.Left - 1 );
         }
-        for (x = left; x <= right; x++) screen_buffer->data[y * screen_buffer->width + x] = params->fill;
+        for (x = left; x <= right; x++)
+        {
+            struct cell *cell = &screen_buffer->data[y * screen_buffer->width + x];
+            cell->ch   = params->fill.ch;
+            cell->attr = params->fill.attr;
+            cell->fg   = cell->bg = CLR_INVALID;
+        }
     }
 
     SetRect( &update_rect, min( src.Left, dst.Left ), min( src.Top, dst.Top ),
@@ -2551,7 +2712,7 @@ static WCHAR *set_title( const WCHAR *in_title, size_t size )
     return title;
 }
 
-static NTSTATUS set_console_title( struct console *console, const WCHAR *in_title, size_t size )
+NTSTATUS set_console_title( struct console *console, const WCHAR *in_title, size_t size )
 {
     WCHAR *title = NULL;
 
@@ -2587,6 +2748,54 @@ static NTSTATUS set_console_title( struct console *console, const WCHAR *in_titl
     if (console->win)
         SetWindowTextW( console->win, console->title );
     return STATUS_SUCCESS;
+}
+
+static size_t incomplete_char( unsigned int cp, const char *data, size_t len )
+{
+    size_t i;
+
+    if (cp == CP_UTF8)
+    {
+        for (i = 1; i <= 3 && i <= len; i++)
+        {
+            unsigned char ch = data[len - i];
+            if (ch < 0x80) return 0;
+            if (ch < 0xc0) continue;
+            return i < (ch >= 0xf0 ? 4 : ch >= 0xe0 ? 3 : 2) ? i : 0;
+        }
+        return 0;
+    }
+    if (!is_dbcs( cp )) return 0;
+    for (i = 0; i < len; i++) if (IsDBCSLeadByteEx( cp, data[i] ) && ++i == len) return 1;
+    return 0;
+}
+
+static NTSTATUS write_bytes( struct screen_buffer *screen_buffer, const char *data, size_t size )
+{
+    const unsigned int cp = screen_buffer->console->output_cp;
+    size_t total = screen_buffer->partial_len + size;
+    unsigned int len;
+    NTSTATUS status;
+    char *bytes;
+    WCHAR *buf;
+
+    if (!total) return STATUS_SUCCESS;
+    if (!(bytes = malloc( total ))) return STATUS_NO_MEMORY;
+    memcpy( bytes, screen_buffer->partial, screen_buffer->partial_len );
+    memcpy( bytes + screen_buffer->partial_len, data, size );
+
+    screen_buffer->partial_len = incomplete_char( cp, bytes, total );
+    total -= screen_buffer->partial_len;
+    memcpy( screen_buffer->partial, bytes + total, screen_buffer->partial_len );
+
+    status = STATUS_SUCCESS;
+    if (total && (buf = malloc( total * sizeof(WCHAR) )))
+    {
+        if ((len = MultiByteToWideChar( cp, 0, bytes, total, buf, total ))) status = write_console( screen_buffer, buf, len );
+        free( buf );
+    }
+    free( bytes );
+    return status;
 }
 
 static NTSTATUS screen_buffer_ioctl( struct screen_buffer *screen_buffer, unsigned int code,
@@ -2627,20 +2836,7 @@ static NTSTATUS screen_buffer_ioctl( struct screen_buffer *screen_buffer, unsign
         return write_console( screen_buffer, in_data, in_size / sizeof(WCHAR) );
 
     case IOCTL_CONDRV_WRITE_FILE:
-        {
-            unsigned int len;
-            WCHAR *buf;
-            NTSTATUS status;
-
-            len = MultiByteToWideChar( screen_buffer->console->output_cp, 0, in_data, in_size,
-                                       NULL, 0 );
-            if (!len) return STATUS_SUCCESS;
-            if (!(buf = malloc( len * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
-            MultiByteToWideChar( screen_buffer->console->output_cp, 0, in_data, in_size, buf, len );
-            status = write_console( screen_buffer, buf, len );
-            free( buf );
-            return status;
-        }
+        return write_bytes( screen_buffer, in_data, in_size );
 
     case IOCTL_CONDRV_WRITE_OUTPUT:
         if ((*out_size != sizeof(DWORD) && *out_size != sizeof(SMALL_RECT)) ||
@@ -3035,7 +3231,7 @@ static void teardown( struct console *console )
 {
     if (console->is_unix)
     {
-        set_tty_attr( console, empty_char_info.attr );
+        set_tty_attr( console, empty_cell.attr );
         tty_flush( console );
     }
     if (console->win)
@@ -3134,7 +3330,7 @@ int __cdecl wmain(int argc, WCHAR *argv[])
         if (!init_window( &console )) return 1;
         GetStartupInfoW( &si );
         set_console_title( &console, si.lpTitle, wcslen( si.lpTitle ) * sizeof(WCHAR) );
-        ShowWindow( console.win, (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOW );
+        show_window( &console, (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOW );
     }
 
     ret = main_loop( &console, signal );

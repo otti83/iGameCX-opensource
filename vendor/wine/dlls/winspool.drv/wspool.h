@@ -30,6 +30,12 @@ extern BOOL load_backend(void);
 
 extern void WINSPOOL_LoadSystemPrinters(void);
 
+extern BOOL is_pdf_printer( const WCHAR *name );
+extern LONG pdf_document_properties( DEVMODEW *out, const DEVMODEW *in, DWORD mode );
+extern int pdf_device_capabilities( WORD cap, void *output, const DEVMODEW *devmode );
+extern void add_pdf_printer(void);
+extern BOOL pdf_get_driver( DWORD level, BYTE *buffer, DWORD size, DWORD *needed );
+
 #define IDS_CAPTION       10
 #define IDS_FILE_EXISTS   11
 #define IDS_CANNOT_OPEN   12

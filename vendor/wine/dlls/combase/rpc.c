@@ -182,6 +182,8 @@ static LONG WINAPI rpc_filter(EXCEPTION_POINTERS *eptr)
     return I_RpcExceptionFilter(eptr->ExceptionRecord->ExceptionCode);
 }
 
+static LONG igx_local_server_wanted;
+
 static BOOL start_rpcss(void)
 {
     SERVICE_STATUS_PROCESS status;
@@ -203,7 +205,8 @@ static BOOL start_rpcss(void)
         return FALSE;
     }
 
-    if (StartServiceW(service, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
+    if (StartServiceW(service, igx_local_server_wanted ? 1 : 0, igx_local_server_wanted ? (const WCHAR *[]){ L"igx-local-server" } : NULL) ||
+        GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
     {
         ULONGLONG start_time = GetTickCount64();
         do
@@ -622,6 +625,21 @@ static HRESULT create_surrogate_server(REFCLSID rclsid, HANDLE *process)
     return S_OK;
 }
 
+static BOOL has_local_server(REFCLSID rclsid)
+{
+    static const REGSAM views[] = { 0, KEY_WOW64_32KEY, KEY_WOW64_64KEY };
+    unsigned int i;
+    HKEY key;
+
+    for (i = 0; i < ARRAY_SIZE(views); i++)
+    {
+        if (FAILED(open_key_for_clsid(rclsid, L"LocalServer32", KEY_READ | views[i], &key))) continue;
+        RegCloseKey(key);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
 {
     PMInterfacePointer objref = NULL;
@@ -635,6 +653,8 @@ HRESULT rpc_get_local_class_object(REFCLSID rclsid, REFIID riid, void **obj)
     static const int MAXTRIES = 30; /* 30 seconds */
 
     TRACE("clsid %s, riid %s\n", debugstr_guid(rclsid), debugstr_guid(riid));
+
+    if (has_local_server(rclsid)) InterlockedExchange(&igx_local_server_wanted, 1);
 
     while (tries++ < MAXTRIES)
     {

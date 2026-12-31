@@ -163,6 +163,7 @@ static HANDLE DP_MSG_BuildAndLinkReplyStruct( IDirectPlayImpl *This,
   lpReplyStructList->replyExpected.expectedReplies    = replyCommandIds;
   lpReplyStructList->replyExpected.expectedReplyCount = replyCommandIdCount;
   lpReplyStructList->replyExpected.lpReplyMsg         = NULL;
+  lpReplyStructList->replyExpected.replyMsgHeader     = NULL;
   lpReplyStructList->replyExpected.dwMsgBodySize      = 0;
 
   /* Insert into the message queue while locked */
@@ -201,11 +202,19 @@ static DP_MSG_REPLY_STRUCT_LIST *DP_MSG_FindAndUnlinkReplyStruct( IDirectPlayImp
 }
 
 static
-void DP_MSG_UnlinkReplyStruct( IDirectPlayImpl *This, DP_MSG_REPLY_STRUCT_LIST *lpReplyStructList )
+BOOL DP_MSG_UnlinkReplyStruct( IDirectPlayImpl *This, DP_MSG_REPLY_STRUCT_LIST *lpReplyStructList )
 {
+  DP_MSG_REPLY_STRUCT_LIST *entry;
+
   EnterCriticalSection( &This->lock );
-    DPQ_REMOVE( This->dp2->repliesExpected, lpReplyStructList, repliesExpected );
+    for( entry = DPQ_FIRST( This->dp2->repliesExpected ); entry;
+         entry = DPQ_NEXT( entry->repliesExpected ) )
+      if( entry == lpReplyStructList )
+        break;
+    if( entry )
+      DPQ_REMOVE( This->dp2->repliesExpected, lpReplyStructList, repliesExpected );
   LeaveCriticalSection( &This->lock );
+  return entry != NULL;
 }
 
 static
@@ -268,6 +277,8 @@ HRESULT DP_MSG_SendRequestPlayerId( IDirectPlayImpl *This, DWORD dwFlags, DPID *
 
     hr = DP_MSG_ExpectReply( This, &data, DPMSG_DEFAULT_WAIT_TIME, &replyCommand, 1,
                              &lpMsg, &dwMsgSize, &msgHeader );
+    if( SUCCEEDED(hr) && !lpMsg )
+      hr = DPERR_OUTOFMEMORY;
   }
 
   /* Need to examine the data and extract the new player id */
@@ -308,7 +319,7 @@ static HRESULT DP_MSG_ReadString( char *data, DWORD *inoutOffset, DWORD maxSize,
     DWORD maxLength;
     DWORD length;
 
-    if( maxSize - offset < sizeof( WCHAR ) )
+    if( offset > maxSize || maxSize - offset < sizeof( WCHAR ) )
       return DPERR_GENERIC;
 
     maxLength = (maxSize - offset) / sizeof( WCHAR );
@@ -328,7 +339,7 @@ static HRESULT DP_MSG_ReadSizedString( char *data, DWORD *inoutOffset, DWORD max
   DWORD length = size / sizeof( WCHAR ) - 1;
   DWORD offset = *inoutOffset;
 
-  if( maxSize - offset < size )
+  if( size < sizeof( WCHAR ) || size % sizeof( WCHAR ) || offset > maxSize || maxSize - offset < size )
     return DPERR_GENERIC;
 
   if ( ((WCHAR *) &data[ offset ])[ length ] != L'\0' )
@@ -382,7 +393,7 @@ HRESULT DP_MSG_ReadPackedPlayer( char *data, DWORD *inoutOffset, DWORD maxSize,
 
   memset( playerInfo, 0, sizeof( DPPLAYERINFO ) );
 
-  if( maxSize - offset < sizeof( DPLAYI_PACKEDPLAYER ) )
+  if( offset > maxSize || maxSize - offset < sizeof( DPLAYI_PACKEDPLAYER ) )
     return DPERR_GENERIC;
   packedPlayer = (DPLAYI_PACKEDPLAYER *) &data[ offset ];
   offset += sizeof( DPLAYI_PACKEDPLAYER );
@@ -451,7 +462,7 @@ static HRESULT DP_MSG_ReadSuperPackedPlayer( char *data, DWORD *inoutOffset, DWO
 
   memset( playerInfo, 0, sizeof( DPPLAYERINFO ) );
 
-  if( maxSize - offset < sizeof( DPLAYI_SUPERPACKEDPLAYER ) )
+  if( offset > maxSize || maxSize - offset < sizeof( DPLAYI_SUPERPACKEDPLAYER ) )
     return DPERR_GENERIC;
   packedPlayer = (DPLAYI_SUPERPACKEDPLAYER *) &data[ offset ];
   offset += sizeof( DPLAYI_SUPERPACKEDPLAYER );
@@ -669,6 +680,8 @@ HRESULT DP_MSG_ForwardPlayerCreation( IDirectPlayImpl *This, DPID dpidServer, WC
             playerInfo.playerData, playerInfo.playerDataLength, playerInfo.spData,
             playerInfo.spDataLength, playerInfo.flags & ~DPLAYI_PLAYER_PLAYERLOCAL, NULL,
             NULL, FALSE );
+        if( hr == DPERR_CANTADDPLAYER )
+          continue;
         if( FAILED( hr ) )
         {
           free( msgHeader );
@@ -980,7 +993,8 @@ static HRESULT DP_MSG_ExpectReply( IDirectPlayImpl *This, DPSP_SENDEXDATA *lpDat
   if( FAILED(hr) )
   {
     ERR( "Send failed: %s\n", DPLAYX_HresultToString( hr ) );
-    DP_MSG_UnlinkReplyStruct( This, &replyStructList );
+    if( !DP_MSG_UnlinkReplyStruct( This, &replyStructList ) )
+      WaitForSingleObject( hMsgReceipt, INFINITE );
     DP_MSG_CleanReplyStruct( &replyStructList, lplpReplyMsg, lpdwMsgBodySize, replyMsgHeader );
     return hr;
   }
@@ -989,13 +1003,14 @@ static HRESULT DP_MSG_ExpectReply( IDirectPlayImpl *This, DPSP_SENDEXDATA *lpDat
    * control back to this thread. See DP_MSG_ReplyReceived.
    */
   dwWaitReturn = WaitForSingleObject( hMsgReceipt, dwWaitTime );
-  if( dwWaitReturn != WAIT_OBJECT_0 )
+  if( dwWaitReturn != WAIT_OBJECT_0 && DP_MSG_UnlinkReplyStruct( This, &replyStructList ) )
   {
     ERR( "Wait failed 0x%08lx\n", dwWaitReturn );
-    DP_MSG_UnlinkReplyStruct( This, &replyStructList );
     DP_MSG_CleanReplyStruct( &replyStructList, lplpReplyMsg, lpdwMsgBodySize, replyMsgHeader );
     return DPERR_TIMEOUT;
   }
+  if( dwWaitReturn != WAIT_OBJECT_0 )
+    WaitForSingleObject( hMsgReceipt, INFINITE );
 
   /* Clean Up */
   DP_MSG_CleanReplyStruct( &replyStructList, lplpReplyMsg, lpdwMsgBodySize, replyMsgHeader );
@@ -1011,13 +1026,6 @@ void DP_MSG_ReplyReceived( IDirectPlayImpl *This, WORD wCommandId, const void *l
 {
   LPDP_MSG_REPLY_STRUCT_LIST lpReplyList;
 
-#if 0
-  if( wCommandId == DPMSGCMD_FORWARDADDPLAYER )
-  {
-    DebugBreak();
-  }
-#endif
-
   /* Find, and immediately remove (to avoid double triggering), the appropriate entry. Call locked to
    * avoid problems.
    */
@@ -1025,58 +1033,29 @@ void DP_MSG_ReplyReceived( IDirectPlayImpl *This, WORD wCommandId, const void *l
 
   if( lpReplyList != NULL )
   {
-    lpReplyList->replyExpected.dwMsgBodySize = dwMsgBodySize;
     lpReplyList->replyExpected.lpReplyMsg = malloc( dwMsgBodySize );
     lpReplyList->replyExpected.replyMsgHeader = malloc( This->dp2->spData.dwSPHeaderSize );
-    CopyMemory( lpReplyList->replyExpected.lpReplyMsg,
-                lpcMsgBody, dwMsgBodySize );
-    CopyMemory( lpReplyList->replyExpected.replyMsgHeader,
-                msgHeader, This->dp2->spData.dwSPHeaderSize );
+    if( lpReplyList->replyExpected.lpReplyMsg && lpReplyList->replyExpected.replyMsgHeader )
+    {
+      lpReplyList->replyExpected.dwMsgBodySize = dwMsgBodySize;
+      CopyMemory( lpReplyList->replyExpected.lpReplyMsg,
+                  lpcMsgBody, dwMsgBodySize );
+      CopyMemory( lpReplyList->replyExpected.replyMsgHeader,
+                  msgHeader, This->dp2->spData.dwSPHeaderSize );
+    }
+    else
+    {
+      free( lpReplyList->replyExpected.lpReplyMsg );
+      free( lpReplyList->replyExpected.replyMsgHeader );
+      lpReplyList->replyExpected.lpReplyMsg = NULL;
+      lpReplyList->replyExpected.replyMsgHeader = NULL;
+    }
 
     /* Signal the thread which sent the message that it has a reply */
     SetEvent( lpReplyList->replyExpected.hReceipt );
   }
   else
   {
-    ERR( "No receipt event set - only expecting in reply mode\n" );
-    DebugBreak();
-  }
-}
-
-void DP_MSG_ToSelf( IDirectPlayImpl *This, DPID dpidSelf )
-{
-  LPVOID                   lpMsg;
-  void                    *msgHeader;
-  DPMSG_SENDENVELOPE       msgBody;
-  DWORD                    dwMsgSize;
-
-  /* Compose dplay message envelope */
-  msgBody.dwMagic    = DPMSGMAGIC_DPLAYMSG;
-  msgBody.wCommandId = DPMSGCMD_JUSTENVELOPE;
-  msgBody.wVersion   = DPMSGVER_DP6;
-
-  /* Send the message to ourselves */
-  {
-    WORD replyCommand = DPMSGCMD_JUSTENVELOPE;
-    SGBUFFER buffers[ 2 ] = { 0 };
-    DPSP_SENDEXDATA data = { 0 };
-
-    buffers[ 0 ].len = This->dp2->spData.dwSPHeaderSize;
-    buffers[ 1 ].len = sizeof( msgBody );
-    buffers[ 1 ].pData = (UCHAR *) &msgBody;
-
-    data.lpISP          = This->dp2->spData.lpISP;
-    data.dwFlags        = 0;
-    data.idPlayerTo     = dpidSelf; /* Sending to session server */
-    data.idPlayerFrom   = 0; /* Sending from session server */
-    data.lpSendBuffers  = buffers;
-    data.cBuffers       = ARRAYSIZE( buffers );
-    data.dwMessageSize  = DP_MSG_ComputeMessageSize( data.lpSendBuffers, data.cBuffers );
-    data.bSystemMessage = TRUE; /* Allow reply to be sent */
-
-    DP_MSG_ExpectReply( This, &data,
-                        DPMSG_WAIT_5_SECS,
-                        &replyCommand, 1,
-                        &lpMsg, &dwMsgSize, &msgHeader );
+    WARN( "reply %u that nobody waits for\n", wCommandId );
   }
 }

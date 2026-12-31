@@ -810,6 +810,14 @@ DWORD WINAPI timeGetTime(void)
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
 
+#ifdef __i386__
+    if (freq.QuadPart == 10000000)
+    {
+        DWORD ms = now.u.LowPart, rest = (DWORD)now.u.HighPart % 10000;
+        __asm__( "divl %2" : "+a" (ms), "+d" (rest) : "r" (10000) );
+        return ms;
+    }
+#endif
     return (now.QuadPart * 1000) / freq.QuadPart;
 }
 

@@ -468,8 +468,8 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
         {
             if (!strcmp(buffer, "vulkan"))
             {
-                ERR_(winediag)("Using the Vulkan renderer.\n");
-                wined3d_settings.renderer = WINED3D_RENDERER_VULKAN;
+                ERR_(winediag)("The Vulkan renderer is not offered, using the OpenGL renderer.\n");
+                wined3d_settings.renderer = WINED3D_RENDERER_OPENGL;
             }
             else if (!strcmp(buffer, "gl"))
             {

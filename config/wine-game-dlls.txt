@@ -194,7 +194,7 @@ avifil32
 avicap32
 msvidc32
 msrle32
-iccvid i386
+iccvid
 iyuv_32
 mciavi32
 mciwave
@@ -208,6 +208,10 @@ mfmp4srcsnk
 mfasfsrcsnk
 mfmediaengine
 winedmo
+winegstreamer
+igxscm
+wmadmod
+ir50_32
 mfh264enc
 msmpeg2vdec
 msvproc
@@ -382,6 +386,12 @@ wbemdisp
 wmi
 msi
 msimsg
+tbs
+mapi32
+security
+magnification
+t2embed
+msisip
 taskschd
 xolehlp
 mtxdm
@@ -436,3 +446,6 @@ windows.ui
 windows.ui.core.textinput
 windows.ui.xaml
 windows.web
+
+vulkan-1
+winevulkan

@@ -79,6 +79,8 @@ typedef struct _ICCVID_Info
     DWORD         dwMagic;
     int           bits_per_pixel;
     cinepak_info *cvinfo;
+    unsigned char *frame;
+    size_t         frame_size;
 } ICCVID_Info;
 
 
@@ -876,6 +878,9 @@ static LRESULT decompress_begin( ICCVID_Info *info, ICDECOMPRESSEX *params )
     if( info->cvinfo )
         free_cvinfo( info->cvinfo );
     info->cvinfo = decode_cinepak_init();
+    free( info->frame );
+    info->frame = NULL;
+    info->frame_size = 0;
 
     return ICERR_OK;
 }
@@ -884,6 +889,8 @@ static LRESULT decompress( ICCVID_Info *info, ICDECOMPRESSEX *params )
 {
     unsigned int stride = get_stride( params->lpbiDst->biWidth, params->lpbiDst->biBitCount );
     unsigned char *dst = params->lpDst;
+    size_t size, row;
+    int i;
 
     TRACE( "info %p, params %p.\n", info, params );
 
@@ -898,8 +905,21 @@ static LRESULT decompress( ICCVID_Info *info, ICDECOMPRESSEX *params )
     dst += params->yDst * stride;
     dst += params->xDst * params->lpbiDst->biBitCount / 8;
 
-    decode_cinepak( info->cvinfo, params->lpSrc, params->lpbiSrc->biSizeImage, dst,
+    size = (size_t)stride * params->dyDst;
+    if (size != info->frame_size)
+    {
+        free( info->frame );
+        info->frame_size = 0;
+        if (!(info->frame = calloc( 1, size ))) return ICERR_MEMORY;
+        info->frame_size = size;
+    }
+
+    decode_cinepak( info->cvinfo, params->lpSrc, params->lpbiSrc->biSizeImage, info->frame,
             params->dxDst, params->dyDst, stride, info->bits_per_pixel, params->lpbiDst->biHeight < 0 );
+
+    row = params->dxDst * params->lpbiDst->biBitCount / 8;
+    for (i = 0; i < params->dyDst; ++i)
+        memcpy( dst + (size_t)i * stride, info->frame + (size_t)i * stride, row );
 
     return ICERR_OK;
 }
@@ -910,6 +930,7 @@ static LRESULT ICCVID_Close( ICCVID_Info *info )
         return 0;
     if( info->cvinfo )
         free_cvinfo( info->cvinfo );
+    free( info->frame );
     free( info );
     return 1;
 }
@@ -990,6 +1011,8 @@ LRESULT WINAPI ICCVID_DriverProc( DWORD_PTR dwDriverId, HDRVR hdrvr, UINT msg,
         {
             info->dwMagic = ICCVID_MAGIC;
             info->cvinfo = NULL;
+            info->frame = NULL;
+            info->frame_size = 0;
         }
         return (LRESULT) info;
     }

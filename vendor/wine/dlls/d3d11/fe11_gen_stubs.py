@@ -72,7 +72,8 @@ EXTENDS = [
          "CreateDeferredContext1", "CreateDeferredContext2", "CreateDeferredContext3",
          "CreateBlendState1", "CreateRasterizerState1", "CreateRasterizerState2", "CreateDeviceContextState",
          "CheckMultisampleQualityLevels1", "CreateTexture2D1", "CreateTexture3D1", "CreateShaderResourceView1",
-         "CreateUnorderedAccessView1", "CreateRenderTargetView1", "CreateQuery1", "CreateFence", "GetResourceTiling"},
+         "CreateUnorderedAccessView1", "CreateRenderTargetView1", "CreateQuery1", "CreateFence", "OpenSharedFence", "GetResourceTiling",
+         "OpenSharedResource1", "OpenSharedResourceByName"},
         "ID3D11Device", "device"),
     ("ID3D11DeviceContext4", "context4", "ID3D11DeviceContext4",
         {stage + method for stage in STAGES for method in ("SetConstantBuffers1", "GetConstantBuffers1")} |

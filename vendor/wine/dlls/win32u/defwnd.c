@@ -2426,6 +2426,51 @@ static LRESULT handle_nc_mouse_leave( HWND hwnd )
 }
 
 
+static __thread struct { UINT id; TOUCHINPUT input; } touch_inputs[64];
+static __thread UINT touch_input_id;
+
+static void send_wm_touch( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    UINT id = GET_POINTERID_WPARAM( wparam ), flags = HIWORD( wparam ), slot;
+    POINTER_INPUT_TYPE type;
+    TOUCHINPUT input = {0};
+
+    if (!NtUserGetProp( hwnd, u"__wine_touch_window" )) return;
+    if (!NtUserGetPointerType( id, &type ) || type != PT_TOUCH) return;
+
+    input.x = (short)LOWORD( lparam ) * 100;
+    input.y = (short)HIWORD( lparam ) * 100;
+    input.dwID = id;
+    input.dwTime = NtGetTickCount();
+    input.dwFlags = msg == WM_POINTERDOWN ? TOUCHEVENTF_DOWN : msg == WM_POINTERUP ? TOUCHEVENTF_UP : TOUCHEVENTF_MOVE;
+    if (msg != WM_POINTERUP) input.dwFlags |= TOUCHEVENTF_INRANGE;
+    if (flags & POINTER_MESSAGE_FLAG_PRIMARY) input.dwFlags |= TOUCHEVENTF_PRIMARY;
+
+    if (!++touch_input_id) ++touch_input_id;
+    slot = touch_input_id % ARRAY_SIZE(touch_inputs);
+    touch_inputs[slot].id = touch_input_id;
+    touch_inputs[slot].input = input;
+    send_message( hwnd, WM_TOUCH, 1, touch_input_id );
+}
+
+BOOL WINAPI NtUserGetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *inputs, int size )
+{
+    UINT id = HandleToUlong( handle ), slot = id % ARRAY_SIZE(touch_inputs);
+
+    if (!id || touch_inputs[slot].id != id)
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
+        return FALSE;
+    }
+    if (!count || !inputs || size != sizeof(*inputs))
+    {
+        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    inputs[0] = touch_inputs[slot].input;
+    return TRUE;
+}
+
 LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi )
 {
     LRESULT result = 0;
@@ -2919,6 +2964,12 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
                 }
             }
         }
+        break;
+
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+        send_wm_touch( hwnd, msg, wparam, lparam );
         break;
 
     case WM_APPCOMMAND:

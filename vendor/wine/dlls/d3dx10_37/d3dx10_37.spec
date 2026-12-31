@@ -66,9 +66,9 @@
 @ stdcall D3DX10PreprocessShaderFromResourceW(long wstr wstr ptr ptr ptr ptr ptr) d3dx10_43.D3DX10PreprocessShaderFromResourceW
 @ stdcall D3DX10ReflectShader(ptr long ptr) d3dx10_39.D3DX10ReflectShader
 @ stdcall D3DX10SHProjectCubeMap(long ptr ptr ptr ptr) d3dx10_43.D3DX10SHProjectCubeMap
-@ stdcall D3DX10SaveTextureToFileA(ptr ptr str) d3dx10_43.D3DX10SaveTextureToFileA
-@ stdcall D3DX10SaveTextureToFileW(ptr ptr wstr) d3dx10_43.D3DX10SaveTextureToFileW
-@ stdcall D3DX10SaveTextureToMemory(ptr ptr ptr long) d3dx10_43.D3DX10SaveTextureToMemory
+@ stdcall D3DX10SaveTextureToFileA(ptr long str) d3dx10_43.D3DX10SaveTextureToFileA
+@ stdcall D3DX10SaveTextureToFileW(ptr long wstr) d3dx10_43.D3DX10SaveTextureToFileW
+@ stdcall D3DX10SaveTextureToMemory(ptr long ptr long) d3dx10_43.D3DX10SaveTextureToMemory
 @ stdcall D3DX10UnsetAllDeviceObjects(ptr) d3dx10_43.D3DX10UnsetAllDeviceObjects
 @ stdcall D3DXBoxBoundProbe(ptr ptr ptr ptr) d3dx10_43.D3DXBoxBoundProbe
 @ stdcall D3DXColorAdjustContrast(ptr ptr float) d3dx10_43.D3DXColorAdjustContrast

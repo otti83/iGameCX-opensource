@@ -120,6 +120,9 @@ struct device_remove_params
 struct gamepad_poll_params
 {
     UINT64 device;
+    UINT32 slot;
+    UINT32 connected;
+    UINT32 dinput;
     UINT32 changed;
     UINT32 report_len;
     BYTE   report[64];

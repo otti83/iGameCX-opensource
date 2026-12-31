@@ -655,7 +655,7 @@ const igx_host_presentation_v1 *igx_present_service( void )
     {
         igx_host_presentation_get_v1_fn get = (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
         const igx_host_presentation_v1 *t = get ? get() : NULL;
-        if (t && t->version >= 1 && t->struct_size >= sizeof(*t)) svc = t;
+        if (t && t->version >= 1 && t->struct_size >= IGX_PRESENTATION_BASE_SIZE) svc = t;
         resolved = 1;
     }
     return svc;
@@ -2635,6 +2635,7 @@ static struct pointer *find_pointer_from_id( struct desktop *desktop, unsigned i
     pointer->timeout = NULL;
     pointer->desktop = desktop;
     pointer->primary = list_empty( &desktop->pointers );
+    pointer->win = 0;
     list_add_tail( &desktop->pointers, &pointer->entry );
 
     return pointer;
@@ -2677,7 +2678,14 @@ static void queue_custom_hardware_message( struct desktop *desktop, user_handle_
         pointer = find_pointer_from_id( desktop, LOWORD(input->hw.wparam) );
         if (pointer->timeout) remove_timeout_user( pointer->timeout );
         pointer->input = *input;
-        pointer->win = win;
+        if (win) pointer->win = win;
+        else if (input->hw.msg == WM_POINTERDOWN || !pointer->win)
+        {
+            struct rectangle top_rect;
+            get_virtual_screen_rect( desktop, &top_rect, 0 );
+            pointer->win = deep_window_from_point( desktop, LOWORD(input->hw.lparam) * (top_rect.right - top_rect.left) / 65535,
+                                                   HIWORD(input->hw.lparam) * (top_rect.bottom - top_rect.top) / 65535 );
+        }
 
         queue_pointer_message( pointer, 0 );
         return;

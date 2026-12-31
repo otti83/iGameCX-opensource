@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#ifndef HAVE_FFMPEG
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -339,3 +341,5 @@ void set_max_threads(GstElement *element)
         g_object_set(element, "max-threads", max_threads, NULL);
     }
 }
+
+#endif

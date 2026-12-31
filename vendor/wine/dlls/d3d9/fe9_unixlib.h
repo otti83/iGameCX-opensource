@@ -8,7 +8,7 @@
 #endif
 
 #define FE9_ABI_MAGIC   0x66653900
-#define FE9_ABI_VERSION 5
+#define FE9_ABI_VERSION 7
 
 struct fe9_init_params
 {
@@ -164,6 +164,7 @@ enum fe9_res_kind
 #define FE9_HAS_SRC_RECT   0x1
 #define FE9_HAS_DST_RECT   0x2
 #define FE9_HAS_DST_POINT  0x4
+#define FE9_HAS_FRAME      0x8
 
 struct fe9_present_desc
 {
@@ -181,6 +182,16 @@ struct fe9_present_desc
     uint32_t client_height;
     uint32_t multisample_type;
     uint32_t multisample_quality;
+};
+
+struct fe9_swapchain_desc
+{
+    struct fe9_present_desc pp;
+    uint64_t hwnd;
+    uint64_t root_hwnd;
+    uint32_t pid;
+    uint32_t reserved;
+    uint64_t frame[3];
 };
 
 struct fe9_surface_desc
@@ -308,6 +319,11 @@ enum fe9_op
     FE9_OP_VOL_GET_LEVEL_DESC,
     FE9_OP_DEV_CREATE_VOLUME_TEXTURE,
     FE9_OP_DEV_GET_FRONT_BUFFER_DATA,
+    FE9_OP_DEV_CREATE_SWAPCHAIN,
+    FE9_OP_SC_PRESENT,
+    FE9_OP_SC_GET_BACK_BUFFER,
+    FE9_OP_SC_GET_FRONT_BUFFER_DATA,
+    FE9_OP_DEV_PROCESS_VERTICES,
 
     FE9_OP_D3D9_GET_DEVICE_CAPS = 0x100,
     FE9_OP_D3D9_GET_ADAPTER_IDENTIFIER,
@@ -319,6 +335,10 @@ enum fe9_op
     FE9_OP_D3D9_CHECK_DEPTH_STENCIL_MATCH,
     FE9_OP_D3D9_CHECK_DEVICE_FORMAT_CONVERSION,
     FE9_OP_D3D9_GET_ADAPTER_LUID,
+    FE9_OP_DEV_SET_PALETTE,
+    FE9_OP_DEV_SET_CURRENT_PALETTE,
+    FE9_OP_DEV_SET_CLIENT_SIZE,
+    FE9_OP_DEV_OPEN_SHARED,
 };
 
 enum fe9_unix_funcs

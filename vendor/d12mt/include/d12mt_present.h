@@ -42,6 +42,18 @@ typedef struct d12mt_present_desc {
     uint64_t minimum_display_duration_ns;
 } d12mt_present_desc;
 
+HRESULT d12mt_swapchain_set_gamma(d12mt_swapchain *sc, const uint16_t *ramp);
+
+HRESULT d12mt_swapchain_set_source_size(d12mt_swapchain *sc, uint32_t width, uint32_t height);
+
+HRESULT d12mt_swapchain_set_color_space(d12mt_swapchain *sc, uint32_t color_space);
+
+HRESULT d12mt_swapchain_set_hdr_metadata(d12mt_swapchain *sc, float min_nits, float max_nits);
+
+float d12mt_display_headroom(void);
+
+HRESULT d12mt_swapchain_get_shown(d12mt_swapchain *sc, uint32_t *behind, uint64_t *age_ns);
+
 HRESULT d12mt_swapchain_present(d12mt_swapchain *sc, const d12mt_present_desc *desc);
 
 HRESULT d12mt_swapchain_resize(d12mt_swapchain *sc, const d12mt_swapchain_desc *desc);

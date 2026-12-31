@@ -29,6 +29,7 @@ extern void objc_autoreleasePoolPop(void *pool);
 static pthread_once_t provider_once = PTHREAD_ONCE_INIT;
 static int (*provider_get_snapshot)(struct dxgi_d12mt_snapshot *);
 static char provider_error[128];
+static float (*provider_headroom)(void);
 
 static void provider_init(void)
 {
@@ -37,7 +38,9 @@ static void provider_init(void)
     void *library;
 
     if (!path || !*path) path = "libd12mt.dylib";
-    if (!(library = igx_dlopen(path, RTLD_NOW | RTLD_LOCAL)) ||
+    if ((library = igx_dlopen(path, RTLD_NOW | RTLD_LOCAL)))
+        provider_headroom = dlsym(library, "d12mt_display_headroom");
+    if (!library ||
         !(provider_get_snapshot = dlsym(library, "d12mt_get_default_adapter_snapshot")))
     {
         error = dlerror();
@@ -65,6 +68,7 @@ static NTSTATUS d12mt_get_snapshot(void *args)
     params->snapshot.version = DXGI_D12MT_SNAPSHOT_VERSION;
     pool = objc_autoreleasePoolPush();
     params->result = provider_get_snapshot(&params->snapshot);
+    params->snapshot.reserved = provider_headroom ? (uint32_t)(provider_headroom() * 1000.0f) : 1000;
     objc_autoreleasePoolPop(pool);
     params->snapshot.name_utf8[ARRAY_SIZE(params->snapshot.name_utf8) - 1] = 0;
     if (params->result)

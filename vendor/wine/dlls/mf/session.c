@@ -3013,6 +3013,19 @@ static HRESULT WINAPI session_sa_ready_callback_GetParameters(IMFAsyncCallback *
     return E_NOTIMPL;
 }
 
+static BOOL session_find_sink_node(const struct media_session *session, IMFVideoSampleAllocatorNotify *notify)
+{
+    struct topo_node *node;
+
+    LIST_FOR_EACH_ENTRY(node, &session->presentation.nodes, struct topo_node, entry)
+    {
+        if (node->type == MF_TOPOLOGY_OUTPUT_NODE && &node->u.sink.notify_cb == notify)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 static HRESULT WINAPI session_sa_ready_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
 {
     IMFVideoSampleAllocatorNotify *notify = (IMFVideoSampleAllocatorNotify *)IMFAsyncResult_GetStateNoAddRef(result);
@@ -3022,7 +3035,7 @@ static HRESULT WINAPI session_sa_ready_callback_Invoke(IMFAsyncCallback *iface, 
 
     EnterCriticalSection(&session->cs);
 
-    if (topo_node->u.sink.requests)
+    if (session_find_sink_node(session, notify) && topo_node->u.sink.requests)
     {
         if (!(up_node = session_get_topo_node_input(session, topo_node, 0, &output)))
             WARN("Failed to node %p/%u input\n", topo_node, 0);

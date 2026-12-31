@@ -95,7 +95,7 @@ struct DirectSoundDevice
     IAudioStreamVolume *volume;
     IAudioRenderClient *render;
 
-    HANDLE sleepev, thread;
+    HANDLE sleepev, thread, thread_done;
 };
 
 /* reference counted buffer memory for duplicated buffer memory */

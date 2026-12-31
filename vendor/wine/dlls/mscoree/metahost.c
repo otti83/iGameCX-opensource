@@ -861,10 +861,24 @@ static BOOL get_mono_path_datadir(LPWSTR path)
     return ret;
 }
 
+static BOOL get_mono_path_app(LPWSTR path)
+{
+    static const WCHAR tail[] = L"/../mono";
+    const WCHAR *nls_dir = _wgetenv( L"WINE_NLS_DIR" );
+    WCHAR dir[MAX_PATH];
+
+    if (!nls_dir || nls_dir[0] != '/' || wcslen( nls_dir ) + wcslen( tail ) + 9 > MAX_PATH) return FALSE;
+    wcscpy( dir, L"\\\\?\\unix" );
+    wcscat( dir, nls_dir );
+    wcscat( dir, tail );
+    return get_mono_path_unix( dir, path );
+}
+
 BOOL get_mono_path(LPWSTR path, BOOL skip_local)
 {
     return (!skip_local && get_mono_path_local(path)) ||
         get_mono_path_registry(path) ||
+        get_mono_path_app(path) ||
         get_mono_path_datadir(path) ||
         get_mono_path_unix(L"\\\\?\\unix" INSTALL_DATADIR "/wine/mono", path) ||
         (strcmp(INSTALL_DATADIR, "/usr/share") &&

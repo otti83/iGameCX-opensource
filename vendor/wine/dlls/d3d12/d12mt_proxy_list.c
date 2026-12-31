@@ -31,9 +31,10 @@ struct d12mt_list
     ID12MTFEMetaDispatchV1 meta_dispatch_iface;
     ID12MTFEMetaCopyV1 meta_copy_iface;
     ID12MTFEMetaTextureCopyV1 meta_texture_iface;
+    struct d12mt_private_store private_store;
 };
 
-static const ID3D12GraphicsCommandList6Vtbl d12mt_list_vtbl;
+static const ID3D12GraphicsCommandList7Vtbl d12mt_list_vtbl;
 
 static inline struct d12mt_list *list_from_iface( ID3D12GraphicsCommandList *iface )
 {
@@ -95,6 +96,7 @@ static HRESULT STDMETHODCALLTYPE d12mt_list_QueryInterface( ID3D12GraphicsComman
             || IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList4 )
             || IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList5 )
             || IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList6 )
+            || IsEqualGUID( riid, &IID_ID3D12GraphicsCommandList7 )
             || IsEqualGUID( riid, &IID_ID3D12CommandList )
             || IsEqualGUID( riid, &IID_ID3D12DeviceChild )
             || IsEqualGUID( riid, &IID_ID3D12Object )
@@ -122,6 +124,7 @@ static ULONG STDMETHODCALLTYPE d12mt_list_Release( ID3D12GraphicsCommandList *if
     if (!refcount)
     {
         d12mt_release_handle( list->handle );
+        d12mt_private_store_cleanup( &list->private_store );
         free( list );
     }
     return refcount;
@@ -130,22 +133,19 @@ static ULONG STDMETHODCALLTYPE d12mt_list_Release( ID3D12GraphicsCommandList *if
 static HRESULT STDMETHODCALLTYPE d12mt_list_GetPrivateData( ID3D12GraphicsCommandList *iface,
         REFGUID guid, UINT *data_size, void *data )
 {
-    D12MT_LIST_STUB( GetPrivateData );
-    return E_NOTIMPL;
+    return d12mt_private_store_get( &list_from_iface( iface )->private_store, guid, data_size, data );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_list_SetPrivateData( ID3D12GraphicsCommandList *iface,
         REFGUID guid, UINT data_size, const void *data )
 {
-    D12MT_LIST_STUB( SetPrivateData );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &list_from_iface( iface )->private_store, guid, data_size, data, FALSE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_list_SetPrivateDataInterface( ID3D12GraphicsCommandList *iface,
         REFGUID guid, const IUnknown *data )
 {
-    D12MT_LIST_STUB( SetPrivateDataInterface );
-    return E_NOTIMPL;
+    return d12mt_private_store_set( &list_from_iface( iface )->private_store, guid, 0, data, TRUE );
 }
 
 static HRESULT STDMETHODCALLTYPE d12mt_list_SetName( ID3D12GraphicsCommandList *iface, const WCHAR *name )
@@ -571,7 +571,23 @@ static void STDMETHODCALLTYPE d12mt_list_CopyTiles( ID3D12GraphicsCommandList *i
         const D3D12_TILE_REGION_SIZE *region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
         D3D12_TILE_COPY_FLAGS flags )
 {
-    D12MT_LIST_STUB( CopyTiles );
+    struct d12mt_list *list = list_from_iface( iface );
+    struct d12mt_list_copy_tiles_params params;
+
+    memset( &params, 0, sizeof(params) );
+    params.list = list->handle;
+    params.resource = d12mt_resource_unbox_tagged( tiled_resource );
+    params.buffer = d12mt_resource_unbox_tagged( buffer );
+    if (!params.resource || !params.buffer)
+    {
+        if (SUCCEEDED( list->record_error )) list->record_error = E_INVALIDARG;
+        return;
+    }
+    params.coord_ptr = (UINT64)(UINT_PTR)region_coord;
+    params.size_ptr = (UINT64)(UINT_PTR)region_size;
+    params.buffer_offset = buffer_offset;
+    params.flags = flags;
+    if (D12MT_CALL( list_copy_tiles, &params ) && SUCCEEDED( list->record_error )) list->record_error = E_FAIL;
 }
 
 static void STDMETHODCALLTYPE d12mt_list_ResolveSubresource( ID3D12GraphicsCommandList *iface,
@@ -1643,10 +1659,33 @@ static void STDMETHODCALLTYPE d12mt_list_DispatchMesh( ID3D12GraphicsCommandList
     LIST_CALL( list_dispatch_mesh, &params );
 }
 
+static void STDMETHODCALLTYPE d12mt_list_Barrier( ID3D12GraphicsCommandList7 *iface, UINT32 group_count,
+        const D3D12_BARRIER_GROUP *groups )
+{
+    struct d12mt_list *list = list_from_iface( (ID3D12GraphicsCommandList *)iface );
+    struct d12mt_list_barrier_params params;
+    UINT i, j;
+
+    TRACE( "iface %p, group_count %u, groups %p.\n", iface, group_count, groups );
+    if (!group_count) return;
+    if (!groups) { ERR( "Barrier: %u groups and no array.\n", group_count ); return; }
+    for (i = 0; i < group_count; ++i)
+    {
+        if (groups[i].Type == D3D12_BARRIER_TYPE_BUFFER)
+            for (j = 0; j < groups[i].NumBarriers; ++j)
+                if (!groups[i].pBufferBarriers[j].pResource) ERR( "Barrier: null buffer resource.\n" );
+        if (groups[i].Type == D3D12_BARRIER_TYPE_TEXTURE)
+            for (j = 0; j < groups[i].NumBarriers; ++j)
+                if (!groups[i].pTextureBarriers[j].pResource) ERR( "Barrier: null texture resource.\n" );
+    }
+    params.list = list->handle;
+    LIST_CALL( list_barrier, &params );
+}
+
 #define LIST6_(fn) (void *)d12mt_list_##fn
 #define LIST0_(fn) (void *)d12mt_list_##fn
 
-static const ID3D12GraphicsCommandList6Vtbl d12mt_list_vtbl =
+static const ID3D12GraphicsCommandList7Vtbl d12mt_list_vtbl =
 {
     LIST0_(QueryInterface),
     LIST0_(AddRef),
@@ -1728,6 +1767,7 @@ static const ID3D12GraphicsCommandList6Vtbl d12mt_list_vtbl =
     LIST6_(RSSetShadingRate),
     LIST6_(RSSetShadingRateImage),
     LIST6_(DispatchMesh),
+    (void *)d12mt_list_Barrier,
 };
 
 ID3D12GraphicsCommandList *d12mt_list_create( UINT64 handle, D3D12_COMMAND_LIST_TYPE type )

@@ -5733,6 +5733,94 @@ static bool normalize_switch_cases(struct hlsl_ctx *ctx, struct hlsl_ir_node *in
     return true;
 }
 
+static bool switch_case_has_continue(const struct hlsl_block *block)
+{
+    struct hlsl_ir_node *node;
+
+    LIST_FOR_EACH_ENTRY(node, &block->instrs, struct hlsl_ir_node, entry)
+    {
+        if (node->type == HLSL_IR_JUMP && hlsl_ir_jump(node)->type == HLSL_IR_JUMP_UNRESOLVED_CONTINUE)
+            return true;
+        if (node->type == HLSL_IR_IF && (switch_case_has_continue(&hlsl_ir_if(node)->then_block)
+                || switch_case_has_continue(&hlsl_ir_if(node)->else_block)))
+            return true;
+    }
+    return false;
+}
+
+static struct hlsl_ir_node *switch_case_add_bool(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        enum hlsl_ir_expr_op op, struct hlsl_ir_node *a, struct hlsl_ir_node *b)
+{
+    struct hlsl_ir_node *node = hlsl_block_add_binary_expr(ctx, block, op, a, b);
+
+    node->data_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_BOOL);
+    return node;
+}
+
+static bool lower_switch(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct hlsl_block iter, body, before;
+    struct hlsl_ir_node *selector, *value, *equal, *limit;
+    struct hlsl_ir_switch_case *c;
+    struct hlsl_ir_switch *s;
+
+    if (instr->type != HLSL_IR_SWITCH)
+        return false;
+    s = hlsl_ir_switch(instr);
+    selector = s->selector.node;
+
+    LIST_FOR_EACH_ENTRY(c, &s->cases, struct hlsl_ir_switch_case, entry)
+    {
+        if (switch_case_has_continue(&c->body))
+            return false;
+    }
+
+    hlsl_block_init(&iter);
+    hlsl_block_init(&body);
+    hlsl_block_init(&before);
+
+    LIST_FOR_EACH_ENTRY(c, &s->cases, struct hlsl_ir_switch_case, entry)
+    {
+        struct hlsl_ir_switch_case *next = c;
+        struct hlsl_block then_block;
+
+        if (c->is_default || list_empty(&c->body.instrs))
+            continue;
+
+        value = hlsl_block_add_uint_constant(ctx, &body, c->value, &c->loc);
+        value = hlsl_block_add_cast(ctx, &body, value, selector->data_type, &c->loc);
+        equal = switch_case_add_bool(ctx, &body, HLSL_OP2_EQUAL, selector, value);
+        while (list_prev(&s->cases, &next->entry))
+        {
+            next = LIST_ENTRY(list_prev(&s->cases, &next->entry), struct hlsl_ir_switch_case, entry);
+            if (!list_empty(&next->body.instrs) || next->is_default)
+                break;
+            value = hlsl_block_add_uint_constant(ctx, &body, next->value, &next->loc);
+            value = hlsl_block_add_cast(ctx, &body, value, selector->data_type, &next->loc);
+            value = switch_case_add_bool(ctx, &body, HLSL_OP2_EQUAL, selector, value);
+            equal = switch_case_add_bool(ctx, &body, HLSL_OP2_LOGIC_OR, equal, value);
+        }
+
+        hlsl_block_init(&then_block);
+        list_move_tail(&then_block.instrs, &c->body.instrs);
+        hlsl_block_add_if(ctx, &body, equal, &then_block, NULL, HLSL_IF_FLATTEN_DEFAULT, false, &c->loc);
+    }
+
+    LIST_FOR_EACH_ENTRY(c, &s->cases, struct hlsl_ir_switch_case, entry)
+    {
+        if (c->is_default)
+            list_move_tail(&body.instrs, &c->body.instrs);
+    }
+
+    limit = hlsl_block_add_uint_constant(ctx, &before, 1, &instr->loc);
+    hlsl_block_add_loop(ctx, &before, &iter, &body, HLSL_LOOP_FORCE_UNROLL, limit, &instr->loc);
+
+    list_move_before(&instr->entry, &before.instrs);
+    list_remove(&instr->entry);
+    hlsl_free_instr(instr);
+    return true;
+}
+
 static struct hlsl_ir_node *lower_vector_derefs(struct hlsl_ctx *ctx,
         struct hlsl_ir_node *instr, struct hlsl_block *block)
 {
@@ -8161,6 +8249,28 @@ static void sort_uniforms_by_bind_count(struct hlsl_ctx *ctx, enum hlsl_regset r
             sort_uniform_by_bind_count(&sorted, var, regset);
     }
     list_move_tail(&ctx->extern_vars, &sorted);
+}
+
+static bool allocate_int_limiter(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *context)
+{
+    unsigned int *count = context;
+    struct hlsl_ir_loop *loop;
+    struct hlsl_ir_var *var;
+
+    if (node->type != HLSL_IR_LOOP)
+        return false;
+    loop = hlsl_ir_loop(node);
+    if (!(var = loop->limiter) || var->sm1_int)
+        return false;
+    if (var->last_read)
+    {
+        hlsl_fixme(ctx, &node->loc, "An int uniform that bounds a shader model 2.0 loop and is also read elsewhere.");
+        return false;
+    }
+    var->sm1_int = true;
+    var->sm1_int_register = (*count)++;
+    TRACE("Allocated %s to i%u.\n", var->name, var->sm1_int_register);
+    return false;
 }
 
 static void allocate_const_registers(struct hlsl_ctx *ctx, struct hlsl_block *body)
@@ -11707,7 +11817,7 @@ static void sm1_generate_vsir_instr_loop(struct hlsl_ctx *ctx,
     struct vsir_instruction *ins;
     struct vsir_src_operand *src;
 
-    if (loop->limiter)
+    if (loop->limiter && !hlsl_version_ge(ctx, 2, 1) && !loop->limiter->sm1_int)
     {
         hlsl_fixme(ctx, &instr->loc, "Loops with user-defined limiter int uniform.");
         return;
@@ -11716,13 +11826,24 @@ static void sm1_generate_vsir_instr_loop(struct hlsl_ctx *ctx,
     if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_REP, 0, 1)))
         return;
     src = &ins->src[0];
-    vsir_src_operand_init(src, VSIR_REGISTER_IMMCONST, VSIR_DATA_I32, 0);
-    src->reg.dimension = VSIR_DIMENSION_VEC4;
-    src->swizzle = VKD3D_SHADER_NO_SWIZZLE;
-    src->reg.u.immconst_u32[0] = 255;
-    src->reg.u.immconst_u32[1] = 0;
-    src->reg.u.immconst_u32[2] = 0;
-    src->reg.u.immconst_u32[3] = 0;
+    if (loop->limiter && loop->limiter->sm1_int)
+    {
+        vsir_src_operand_init(src, VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_I32, 3);
+        src->reg.dimension = VSIR_DIMENSION_VEC4;
+        src->swizzle = VKD3D_SHADER_NO_SWIZZLE;
+        src->reg.idx[1].offset = VKD3D_SHADER_D3DBC_INT_CONSTANT_REGISTER;
+        src->reg.idx[2].offset = loop->limiter->sm1_int_register;
+    }
+    else
+    {
+        vsir_src_operand_init(src, VSIR_REGISTER_IMMCONST, VSIR_DATA_I32, 0);
+        src->reg.dimension = VSIR_DIMENSION_VEC4;
+        src->swizzle = VKD3D_SHADER_NO_SWIZZLE;
+        src->reg.u.immconst_u32[0] = 255;
+        src->reg.u.immconst_u32[1] = 0;
+        src->reg.u.immconst_u32[2] = 0;
+        src->reg.u.immconst_u32[3] = 0;
+    }
 
     sm1_generate_vsir_block(ctx, &loop->body, program);
 
@@ -12093,6 +12214,13 @@ static void sm1_sort_externs(struct hlsl_ctx *ctx)
     list_move_tail(&ctx->extern_vars, &sorted);
 }
 
+static bool ctab_var_in_regset(const struct hlsl_ir_var *var, unsigned int r)
+{
+    if (r == HLSL_REGSET_NUMERIC && var->sm1_int)
+        return true;
+    return var->regs[r].allocated && var->last_read;
+}
+
 static void ctab_write_uniforms(struct ctab_ctx *ctab)
 {
     size_t ctab_start, vars_offset, vars_start, creator_offset, offset;
@@ -12105,7 +12233,7 @@ static void ctab_write_uniforms(struct ctab_ctx *ctab)
     {
         for (r = 0; r <= HLSL_REGSET_LAST; ++r)
         {
-            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+            if (!var->is_uniform || !ctab_var_in_regset(var, r))
                 continue;
 
             ++uniform_count;
@@ -12144,11 +12272,16 @@ static void ctab_write_uniforms(struct ctab_ctx *ctab)
     {
         for (r = 0; r <= HLSL_REGSET_LAST; ++r)
         {
-            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+            if (!var->is_uniform || !ctab_var_in_regset(var, r))
                 continue;
 
             put_u32(buffer, 0); /* name */
-            if (r == HLSL_REGSET_NUMERIC)
+            if (r == HLSL_REGSET_NUMERIC && var->sm1_int)
+            {
+                put_u32(buffer, vkd3d_make_u32(D3DXRS_INT4, var->sm1_int_register));
+                put_u32(buffer, 1);
+            }
+            else if (r == HLSL_REGSET_NUMERIC)
             {
                 put_u32(buffer, vkd3d_make_u32(D3DXRS_FLOAT4, var->regs[r].id));
                 put_u32(buffer, var->bind_count[r]);
@@ -12174,7 +12307,7 @@ static void ctab_write_uniforms(struct ctab_ctx *ctab)
             enum hlsl_sampler_dim sampler_dim = HLSL_SAMPLER_DIM_GENERIC;
             size_t var_offset, name_offset;
 
-            if (!var->is_uniform || !var->regs[r].allocated || !var->last_read)
+            if (!var->is_uniform || !ctab_var_in_regset(var, r))
                 continue;
 
             /* Arrays can be used with multiple different dimensions.
@@ -16130,6 +16263,13 @@ static bool unroll_loops(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *
     return true;
 }
 
+static bool sm1_int_limiter_usable(const struct hlsl_ir_loop *loop)
+{
+    const struct hlsl_type *type = loop->limiter->data_type;
+
+    return type->class == HLSL_CLASS_SCALAR && type->e.numeric.type == HLSL_TYPE_INT && !loop->limiter_component;
+}
+
 static bool identify_loop_limiters(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *context)
 {
     struct hlsl_block *program = context;
@@ -16144,6 +16284,21 @@ static bool identify_loop_limiters(struct hlsl_ctx *ctx, struct hlsl_ir_node *no
         return false;
     if (loop->unroll_type == HLSL_LOOP_FORCE_LOOP)
         loop_unrolling_unroll_loop(ctx, program, loop, 255, true);
+
+    if (loop->limiter && !hlsl_version_ge(ctx, 2, 1) && sm1_int_limiter_usable(loop))
+    {
+        struct hlsl_ir_if *test = find_loop_conditional(&loop->body);
+
+        if (test)
+        {
+            list_remove(&test->node.entry);
+            hlsl_free_instr(&test->node);
+        }
+        else
+        {
+            loop->limiter = NULL;
+        }
+    }
 
     return false;
 }
@@ -16927,6 +17082,12 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
         replace_ir(ctx, lower_resource_load_bias, body);
     }
 
+    if (hlsl_version_lt(ctx, 4, 0))
+    {
+        hlsl_transform_ir(ctx, normalize_switch_cases, body, NULL);
+        hlsl_transform_ir(ctx, lower_switch, body, NULL);
+    }
+
     compute_liveness(ctx, body);
     transform_derefs(ctx, divert_written_uniform_derefs_to_temp, body);
 
@@ -17112,6 +17273,12 @@ int hlsl_emit_vsir(struct hlsl_ctx *ctx, const struct vkd3d_shader_compile_info 
     {
         mark_indexable_vars(ctx, &body);
         allocate_const_registers(ctx, &body);
+        if (profile->type == VKD3D_SHADER_TYPE_VERTEX && !hlsl_version_ge(ctx, 2, 1))
+        {
+            unsigned int int_count = 0;
+
+            hlsl_transform_ir(ctx, allocate_int_limiter, &body, &int_count);
+        }
         sort_uniforms_by_bind_count(ctx, HLSL_REGSET_SAMPLERS);
         allocate_objects(ctx, &semantic_vars, HLSL_REGSET_SAMPLERS);
     }

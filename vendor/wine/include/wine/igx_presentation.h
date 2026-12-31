@@ -20,7 +20,11 @@ typedef struct igx_host_presentation_v1
     void (*set_foreground)( uint32_t wine_pid, uint64_t hwnd, uint64_t seq );
     int (*presenter_visible)( void );
     void (*presented)( uint64_t token );
+    void (*set_frame)( uint64_t token, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t root_width,
+                       uint32_t root_height );
 } igx_host_presentation_v1;
+
+#define IGX_PRESENTATION_BASE_SIZE offsetof( igx_host_presentation_v1, presented )
 
 #define IGX_PRESENTATION_HAS( table, field ) \
     ((table)->struct_size >= offsetof( igx_host_presentation_v1, field ) + sizeof((table)->field) && (table)->field)

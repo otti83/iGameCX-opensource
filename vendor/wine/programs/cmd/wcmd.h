@@ -185,6 +185,7 @@ RETURN_CODE WCMD_call(WCHAR *command);
 RETURN_CODE WCMD_choice(struct word_iterator *);
 RETURN_CODE WCMD_clear_screen(struct word_iterator *);
 RETURN_CODE WCMD_color(void);
+RETURN_CODE WCMD_mode(WCHAR *);
 RETURN_CODE WCMD_copy(struct word_iterator *);
 RETURN_CODE WCMD_create_dir(struct word_iterator *);
 RETURN_CODE WCMD_delete(struct word_iterator *);
@@ -219,6 +220,8 @@ RETURN_CODE WCMD_setshow_env(WCHAR *command);
 RETURN_CODE WCMD_setshow_path(const WCHAR *args);
 RETURN_CODE WCMD_setshow_prompt(void);
 RETURN_CODE WCMD_setshow_time(void);
+DWORD WCMD_date_string(WCHAR *buffer, DWORD size);
+DWORD WCMD_time_string(WCHAR *buffer, DWORD size);
 RETURN_CODE WCMD_shift(const WCHAR *args);
 RETURN_CODE WCMD_start(WCHAR *args);
 RETURN_CODE WCMD_title(const WCHAR *);
@@ -480,9 +483,10 @@ static inline BOOL WCMD_is_in_context(const WCHAR *ext)
 #define WCMD_CHOICE   44
 #define WCMD_MKLINK   45
 #define WCMD_CHGDRIVE 46
+#define WCMD_MODE     47
 
 /* Must be last in list */
-#define WCMD_EXIT     47
+#define WCMD_EXIT     48
 
 /* Some standard messages */
 extern WCHAR anykey[];

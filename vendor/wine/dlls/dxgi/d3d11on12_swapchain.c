@@ -32,6 +32,8 @@ struct d3d11on12_swapchain
     ID3D11DeviceContext *fe_ctx;
     ID3D11FEWrapDevice *wrapdev;
     ID3D11Resource *wrap;
+    UINT samples, quality;
+    ID3D11Texture2D *msaa;
 
     BOOL acquired;
     BOOL bitblt;
@@ -75,6 +77,52 @@ static HRESULT swapchain_retarget_current( struct d3d11on12_swapchain *sc )
              (long)hr, (long)g_d3d11on12_present_count );
     }
     return hr;
+}
+
+static HRESULT swapchain_setup_msaa( struct d3d11on12_swapchain *sc )
+{
+    D3D11_TEXTURE2D_DESC td = { 0 };
+    DXGI_SWAP_CHAIN_DESC scd;
+    ID3D11Device *dev11 = NULL;
+    UINT levels = 0;
+    HRESULT hr;
+
+    if (sc->samples <= 1) return S_OK;
+    if (FAILED(hr = IDXGISwapChain3_GetDesc( sc->inner, &scd ))) return hr;
+    if (FAILED(hr = IUnknown_QueryInterface( sc->fe_device, &IID_ID3D11Device, (void **)&dev11 ))) return hr;
+    hr = ID3D11Device_CheckMultisampleQualityLevels( dev11, scd.BufferDesc.Format, sc->samples, &levels );
+    if (FAILED(hr) || sc->quality >= levels)
+    {
+        WARN( "%u samples of quality %u are not available for format %u.\n", sc->samples, sc->quality,
+              scd.BufferDesc.Format );
+        ID3D11Device_Release( dev11 );
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    td.Width = scd.BufferDesc.Width;
+    td.Height = scd.BufferDesc.Height;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = scd.BufferDesc.Format;
+    td.SampleDesc.Count = sc->samples;
+    td.SampleDesc.Quality = sc->quality;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) td.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    hr = ID3D11Device_CreateTexture2D( dev11, &td, NULL, &sc->msaa );
+    ID3D11Device_Release( dev11 );
+    return hr;
+}
+
+static void swapchain_resolve_msaa( struct d3d11on12_swapchain *sc )
+{
+    D3D11_TEXTURE2D_DESC td;
+
+    if (!sc->msaa || !sc->acquired) return;
+    ID3D11Texture2D_GetDesc( sc->msaa, &td );
+    ID3D11DeviceContext_ResolveSubresource( sc->fe_ctx, sc->wrap, 0, (ID3D11Resource *)sc->msaa, 0, td.Format );
+}
+
+static ID3D11Resource *swapchain_app_buffer( struct d3d11on12_swapchain *sc )
+{
+    return sc->msaa ? (ID3D11Resource *)sc->msaa : sc->wrap;
 }
 
 static HRESULT swapchain_acquire( struct d3d11on12_swapchain *sc )
@@ -164,7 +212,7 @@ static void swapchain_unbind_wrap_rtvs( struct d3d11on12_swapchain *sc )
     BOOL hit = FALSE;
 
     if (!sc->fe_ctx || !sc->wrap) return;
-    if (FAILED(ID3D11Resource_QueryInterface( sc->wrap, &IID_IUnknown, (void **)&wrap_unk ))) return;
+    if (FAILED(ID3D11Resource_QueryInterface( swapchain_app_buffer( sc ), &IID_IUnknown, (void **)&wrap_unk ))) return;
     ID3D11DeviceContext_OMGetRenderTargets( sc->fe_ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv );
     for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
     {
@@ -206,13 +254,15 @@ static HRESULT swapchain_do_resize( struct d3d11on12_swapchain *sc,
     swapchain_unbind_wrap_rtvs( sc );
     if (sc->acquired) swapchain_release_wrap( sc );
     if (sc->wrap) { ID3D11Resource_Release( sc->wrap ); sc->wrap = NULL; }
+    if (sc->msaa) { ID3D11Texture2D_Release( sc->msaa ); sc->msaa = NULL; }
     swapchain_drain_fe( sc );
 
     hr = IDXGISwapChain3_ResizeBuffers( sc->inner, buffer_count, width, height, format, flags );
     if (FAILED(hr))
     {
         if (hr != DXGI_ERROR_INVALID_CALL) sc->terminal = TRUE;
-        if (!sc->terminal && FAILED(swapchain_setup_wrap( sc ))) sc->terminal = TRUE;
+        if (!sc->terminal && (FAILED(swapchain_setup_wrap( sc )) || FAILED(swapchain_setup_msaa( sc ))))
+            sc->terminal = TRUE;
         if (sc->terminal && !sc->diag_resize_reported)
         {
             sc->diag_resize_reported = TRUE;
@@ -223,6 +273,7 @@ static HRESULT swapchain_do_resize( struct d3d11on12_swapchain *sc,
         return hr;
     }
     hr = swapchain_setup_wrap( sc );
+    if (SUCCEEDED(hr)) hr = swapchain_setup_msaa( sc );
     if (FAILED(hr))
     {
         sc->terminal = TRUE;
@@ -287,6 +338,7 @@ static ULONG STDMETHODCALLTYPE d3d11on12_swapchain_Release( IDXGISwapChain4 *ifa
         if (sc->acquired && !sc->terminal)
             swapchain_release_wrap( sc );
         if (sc->wrap) ID3D11Resource_Release( sc->wrap );
+        if (sc->msaa) ID3D11Texture2D_Release( sc->msaa );
         if (sc->wrapdev) ID3D11FEWrapDevice_Release( sc->wrapdev );
         if (sc->fe_ctx) ID3D11DeviceContext_Release( sc->fe_ctx );
         if (sc->fe_device) IUnknown_Release( sc->fe_device );
@@ -422,6 +474,8 @@ static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_Present( IDXGISwapChain4 *i
         return hr;
     }
 
+    swapchain_resolve_msaa( sc );
+
     swapchain_note_wrap_binding( sc, &om );
     swapchain_release_wrap( sc );
 
@@ -478,7 +532,7 @@ static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_GetBuffer( IDXGISwapChain4 
         WARN( "buffer_idx %u unsupported (D3D11 flip: only buffer 0).\n", buffer_idx );
         return DXGI_ERROR_UNSUPPORTED;
     }
-    return ID3D11Resource_QueryInterface( sc->wrap, riid, surface );
+    return ID3D11Resource_QueryInterface( swapchain_app_buffer( sc ), riid, surface );
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_SetFullscreenState( IDXGISwapChain4 *iface,
@@ -499,7 +553,13 @@ static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_GetDesc( IDXGISwapChain4 *i
         DXGI_SWAP_CHAIN_DESC *desc )
 {
     struct d3d11on12_swapchain *sc = impl_from_IDXGISwapChain4( iface );
-    return IDXGISwapChain3_GetDesc( sc->inner, desc );
+    HRESULT hr = IDXGISwapChain3_GetDesc( sc->inner, desc );
+    if (SUCCEEDED(hr))
+    {
+        desc->SampleDesc.Count = sc->samples;
+        desc->SampleDesc.Quality = sc->quality;
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_ResizeBuffers( IDXGISwapChain4 *iface,
@@ -543,7 +603,13 @@ static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_GetDesc1( IDXGISwapChain4 *
         DXGI_SWAP_CHAIN_DESC1 *desc )
 {
     struct d3d11on12_swapchain *sc = impl_from_IDXGISwapChain4( iface );
-    return IDXGISwapChain3_GetDesc1( sc->inner, desc );
+    HRESULT hr = IDXGISwapChain3_GetDesc1( sc->inner, desc );
+    if (SUCCEEDED(hr))
+    {
+        desc->SampleDesc.Count = sc->samples;
+        desc->SampleDesc.Quality = sc->quality;
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_GetFullscreenDesc( IDXGISwapChain4 *iface,
@@ -694,8 +760,14 @@ static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_ResizeBuffers1( IDXGISwapCh
 static HRESULT STDMETHODCALLTYPE d3d11on12_swapchain_SetHDRMetaData( IDXGISwapChain4 *iface,
         DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata )
 {
-    FIXME( "iface %p: SetHDRMetaData not implemented.\n", iface );
-    return E_NOTIMPL;
+    struct d3d11on12_swapchain *sc = impl_from_IDXGISwapChain4( iface );
+    IDXGISwapChain4 *inner;
+    HRESULT hr;
+
+    if (FAILED(hr = IDXGISwapChain3_QueryInterface( sc->inner, &IID_IDXGISwapChain4, (void **)&inner ))) return hr;
+    hr = IDXGISwapChain4_SetHDRMetaData( inner, type, size, metadata );
+    IDXGISwapChain4_Release( inner );
+    return hr;
 }
 
 static const IDXGISwapChain4Vtbl d3d11on12_swapchain_vtbl =
@@ -744,7 +816,7 @@ static const IDXGISwapChain4Vtbl d3d11on12_swapchain_vtbl =
 };
 
 HRESULT d3d11on12_swapchain_create( IUnknown *fe_device, IDXGISwapChain1 *inner1,
-        DXGI_SWAP_EFFECT swap_effect, IDXGISwapChain1 **swapchain )
+        const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **swapchain )
 {
     struct d3d11on12_swapchain *sc;
     ID3D11Device *fe_dev11 = NULL;
@@ -756,7 +828,9 @@ HRESULT d3d11on12_swapchain_create( IUnknown *fe_device, IDXGISwapChain1 *inner1
         return E_OUTOFMEMORY;
     sc->IDXGISwapChain4_iface.lpVtbl = &d3d11on12_swapchain_vtbl;
     sc->refcount = 1;
-    sc->bitblt = swap_effect == DXGI_SWAP_EFFECT_DISCARD || swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL;
+    sc->bitblt = desc->SwapEffect == DXGI_SWAP_EFFECT_DISCARD || desc->SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL;
+    sc->samples = max( desc->SampleDesc.Count, 1 );
+    sc->quality = sc->samples > 1 ? desc->SampleDesc.Quality : 0;
 
     if (FAILED(hr = IDXGISwapChain1_QueryInterface( inner1, &IID_IDXGISwapChain3, (void **)&sc->inner )))
     {
@@ -783,6 +857,11 @@ HRESULT d3d11on12_swapchain_create( IUnknown *fe_device, IDXGISwapChain1 *inner1
     if (FAILED(hr = swapchain_setup_wrap( sc )))
     {
         ERR( "initial wrap setup failed (hr %#lx).\n", (long)hr );
+        goto fail;
+    }
+    if (FAILED(hr = swapchain_setup_msaa( sc )))
+    {
+        ERR( "%u-sample back buffer failed (hr %#lx).\n", sc->samples, (long)hr );
         goto fail;
     }
 

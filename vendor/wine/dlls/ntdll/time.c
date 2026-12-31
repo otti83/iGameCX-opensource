@@ -376,6 +376,74 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
     return ret;
 }
 
+#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+
+static ULONGLONG counter_base;
+static LONG counter_shift = -1;
+
+static FORCEINLINE ULONGLONG read_tsc(void)
+{
+    unsigned int low, high;
+    __asm__ __volatile__( "lfence\n\trdtsc" : "=a" (low), "=d" (high) );
+    return ((ULONGLONG)high << 32) | low;
+}
+
+static FORCEINLINE ULONGLONG tsc_to_counter( ULONGLONG tsc, LONG shift )
+{
+    ULONGLONG ticks = ((tsc >> shift) + counter_base) * 5;
+#ifdef __i386__
+    unsigned int high = ticks >> 32, low = ticks, rest = high % 12, quot = high / 12;
+    __asm__( "divl %2" : "+a" (low), "+d" (rest) : "r" (12) );
+    return ((ULONGLONG)quot << 32) | low;
+#else
+    return ticks / 12;
+#endif
+}
+
+static LONG init_counter(void)
+{
+    struct counter_params params;
+    LONG shift, found = -2;
+
+    if (!WINE_UNIX_CALL( unix_counter_params, &params ) && params.freq == 24000000)
+    {
+        counter_base = params.base;
+        for (shift = 0; shift <= 12 && found < 0; shift++)
+        {
+            LARGE_INTEGER before, after;
+            ULONGLONG now;
+            int i;
+
+            for (i = 0; i < 8; i++)
+            {
+                NtQueryPerformanceCounter( &before, NULL );
+                now = tsc_to_counter( read_tsc(), shift );
+                NtQueryPerformanceCounter( &after, NULL );
+                if (now < before.QuadPart || now > after.QuadPart) break;
+            }
+            if (i == 8) found = shift;
+        }
+    }
+    InterlockedExchange( &counter_shift, found );
+    return found;
+}
+
+/******************************************************************************
+ *  RtlQueryPerformanceCounter   [NTDLL.@]
+ */
+BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+{
+    static LONG started;
+    LONG shift = ReadAcquire( &counter_shift );
+
+    if (shift == -1 && !InterlockedExchange( &started, 1 )) shift = init_counter();
+    if (shift < 0) NtQueryPerformanceCounter( counter, NULL );
+    else counter->QuadPart = tsc_to_counter( read_tsc(), shift );
+    return TRUE;
+}
+
+#else
+
 /******************************************************************************
  *  RtlQueryPerformanceCounter   [NTDLL.@]
  */
@@ -384,6 +452,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
     NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }
+
+#endif
 
 /******************************************************************************
  *  RtlQueryPerformanceFrequency   [NTDLL.@]

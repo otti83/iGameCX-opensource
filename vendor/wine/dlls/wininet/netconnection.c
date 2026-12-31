@@ -685,7 +685,7 @@ static BOOL read_ssl_chunk(netconn_t *conn, void *buf, SIZE_T buf_size, BOOL blo
                 return WSAEWOULDBLOCK;
             }
             WARN("recv failed\n");
-            return ERROR_INTERNET_CONNECTION_ABORTED;
+            return WSAGetLastError() == WSAETIMEDOUT ? ERROR_INTERNET_TIMEOUT : ERROR_INTERNET_CONNECTION_ABORTED;
         }
     }else {
         buf_len += size;
@@ -790,7 +790,8 @@ DWORD NETCON_recv(netconn_t *connection, void *buf, size_t len, BOOL blocking, i
     {
         set_socket_blocking(connection, blocking);
         *recvd = sock_recv(connection->socket, buf, len, 0);
-        return *recvd == -1 ? WSAGetLastError() :  ERROR_SUCCESS;
+        if (*recvd != -1) return ERROR_SUCCESS;
+        return WSAGetLastError() == WSAETIMEDOUT ? ERROR_INTERNET_TIMEOUT : WSAGetLastError();
     }
     else
     {

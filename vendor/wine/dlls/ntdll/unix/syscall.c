@@ -124,6 +124,19 @@ WRAP_FUNC( NtQueryEaFile, ARG5 )
 
 #endif
 
+#ifdef __x86_64__
+#define ARG1W "movzwl %di,%edi\n\t"
+#else
+#define ARG1W "and w0, w0, #0xffff\n\t"
+#endif
+WRAP_FUNC( NtDeleteAtom, ARG1W )
+WRAP_FUNC( NtQueryInformationAtom, ARG1W )
+WRAP_FUNC( NtSetDefaultUILanguage, ARG1W )
+#undef ARG1W
+#define NtDeleteAtom wrap_NtDeleteAtom
+#define NtQueryInformationAtom wrap_NtQueryInformationAtom
+#define NtSetDefaultUILanguage wrap_NtSetDefaultUILanguage
+
 WRAP_FUNC( NtAcceptConnectPort, ARG4 )
 WRAP_FUNC( NtAccessCheckAndAuditAlarm, ARG8 )
 WRAP_FUNC( NtAdjustGroupsToken, ARG2 )
@@ -267,6 +280,13 @@ BOOL ntdll_syscall_is( const void *func, enum ntdll_syscall_semantic semantic )
     case NTDLL_SYSCALL_NT_CREATE_NAMED_PIPE_FILE: return func == (const void *)NtCreateNamedPipeFile;
     }
     return FALSE;
+}
+
+BOOL ntdll_syscall_is_special( const void *func )
+{
+    return func == (const void *)NtContinue || func == (const void *)NtContinueEx || func == (const void *)NtRaiseException ||
+           func == (const void *)NtGetContextThread || func == (const void *)NtSetContextThread ||
+           func == (const void *)NtCreateNamedPipeFile;
 }
 
 static const char **syscall_names[4] = { ntsyscall_names };

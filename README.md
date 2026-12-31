@@ -1,14 +1,16 @@
 # iGameCX: source of the LGPL components
 
 iGameCX is an iOS app that runs Windows programs. It contains a modified version of [Wine](https://www.winehq.org) and
-unmodified builds of GnuTLS, Nettle and GMP. This repository holds the source code of those components as used in the app,
+unmodified builds of FFmpeg, GnuTLS, Nettle and GMP. This repository holds the source code of those components as used in the app,
 with the scripts that build them.
 
-**This version: iGameCX 0.1.0 (build 1).** Each release of the app has a tag here (`v0.1.0`).
+**This version: iGameCX 0.1.2 (build 3).** Each release of the app has a tag here (`v0.1.2`).
 
 | Component | Version | Where | Licence |
 |---|---|---|---|
 | Wine | wine-12.0-rc3 with our changes | `vendor/wine` | LGPL 2.1 or later |
+| FFmpeg | 8.1.1, unmodified; decoders and demuxers only, no GPL parts | `vendor/ffmpeg-deps`, options in `scripts/build-ffmpeg.sh` | LGPL 2.1 or later |
+| dav1d | 1.5.4, unmodified; linked into FFmpeg's libavcodec | `vendor/ffmpeg-deps` | BSD 2-Clause |
 | GnuTLS | 3.8.13, unmodified | `vendor/gnutls-deps/distfiles` | LGPL 2.1 or later |
 | Nettle | 3.10.2, unmodified | `vendor/gnutls-deps/distfiles` | LGPL 3 or later, or GPL 2 or later |
 | GMP | 6.3.0, unmodified | `vendor/gnutls-deps/distfiles` | LGPL 3 or later, or GPL 2 or later |
@@ -18,22 +20,27 @@ See [LICENSING.md](LICENSING.md) for the details.
 
 ## What we changed in Wine
 
-The first commit is Wine as released (`wine-12.0-rc3`, commit `c8cb72863a24` of https://gitlab.winehq.org/wine/wine), the second
-one has our changes, so `git diff HEAD~1 -- vendor/wine` on the tag shows all of them.
+The first commit of this repository is Wine as released (`wine-12.0-rc3`, commit `c8cb72863a24` of
+https://gitlab.winehq.org/wine/wine), each release of the app is a later one. This shows all our changes:
+
+```sh
+git diff $(git rev-list --max-parents=0 v0.1.2) v0.1.2 -- vendor/wine
+```
+
 [`vendor/wine/CHANGES.iGameCX`](vendor/wine/CHANGES.iGameCX) lists every changed file with the date of its last change.
 
 iGameCX is not affiliated with the Wine project. Please report problems with this version here, not to Wine.
 
 ## Build
 
-Needs a Mac with Apple silicon, Xcode (built with 27.3) and, from Homebrew, `bison cmake ninja pkg-config python3`.
+Needs a Mac with Apple silicon, Xcode (built with 27.3) and, from Homebrew, `bison cmake meson ninja pkg-config python3`.
 
 ```sh
 bash scripts/fetch.sh          # the Windows compiler (llvm-mingw) and FreeType, from their public sites
 bash scripts/build.sh          # for iPhone and iPad; "simulator" for the iOS Simulator
 ```
 
-The results are in `vendor/wine/build-ios-*` and `vendor/gnutls-deps/prefix-ios-*`. The app takes its libraries from:
+The results are in `vendor/wine/build-ios-*`, `vendor/gnutls-deps/prefix-ios-*` and `vendor/ffmpeg-deps/prefix-*`. The app takes its libraries from:
 
 | Build directory | Used for |
 |---|---|
@@ -57,13 +64,3 @@ In the App Store build each native library is a framework inside `iGameCX.app/Fr
 The app's other parts are separate libraries and are not in this repository: the app itself, the CPU emulation, and D12MT,
 which runs Direct3D on Metal (only its interface headers are here). Wine loads them at run time. What is here builds without
 them, but Wine cannot run x86 programs on an iPhone without a CPU emulation library.
-
-## Notes on 0.1.0
-
-- Our comments are left out; the code is the same.
-- `dlls/wow64cpu/Makefile.in` differs from the source the app was built from in one line: `ENABLE_ARCHS` was `x86_64`, with
-  which a clean build makes no ARM64 `wow64cpu`.
-- The ARM64 `wow64cpu` in the app was built before the update from Wine 11.22 to 12.0-rc3. The source it was built from is the one
-  here with [`patches/wow64cpu-0.1.0.patch`](patches/wow64cpu-0.1.0.patch) applied. The patch changes the load address and
-  three instructions of code that is compiled for x86-64 only.
-- The build scripts are newer than the app: they check more, but build the same modules with the same options.

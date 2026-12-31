@@ -47,6 +47,12 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#ifdef __APPLE__
+# include <dirent.h>
+# include <limits.h>
+# include <sys/param.h>
+# include <sys/mount.h>
+#endif
 #ifdef HAVE_SYS_SYSINFO_H
 # include <sys/sysinfo.h>
 #endif
@@ -1037,12 +1043,21 @@ static char *igamecx_find_band( unsigned long long *size, unsigned long long lea
     for (want = *size; want >= least;)
     {
         size_t leave = want > 0x100000000ull ? want / 2 : 0;
-        char *band, *raw = anon_mmap_alloc( want + align + leave, PROT_NONE );
+        char *band, *raw;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+        const char *low = getenv( "IGAMECX_WINE_LOW_VA" );
+        void *hint = low ? (void *)(UINT_PTR)strtoull( low, NULL, 0 ) : NULL;
+        raw = mmap( hint, want + align + leave, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+#else
+        raw = anon_mmap_alloc( want + align + leave, PROT_NONE );
+#endif
         if (raw != MAP_FAILED)
         {
             band = (char *)(((UINT_PTR)raw + align - 1) & ~(UINT_PTR)(align - 1));
+            if (want >= 0x1000000000ull)
+                band = (char *)((((UINT_PTR)raw + 0x3ffffffffull) & ~(UINT_PTR)0x7ffffffffull) + 0x400000000ull);
             if (band != raw) munmap( raw, band - raw );
-            munmap( band + want, (raw + want + align + leave) - (band + want) );
+            if (band + want != raw + want + align + leave) munmap( band + want, (raw + want + align + leave) - (band + want) );
             *size = want;
             return band;
         }
@@ -1246,6 +1261,14 @@ reserved:
         void (*set_query)( UINT32 (*)(UINT64) ) =
             igx_bridge_sym( "igx_code_fetch_set_wine_query" );
         if (set_query) set_query( igamecx_query_code_fetch_authority );
+    }
+    {
+        extern int igamecx_query_code_writable( UINT64 guest_ea );
+        extern int igamecx_take_code_guard( UINT64 guest_ea );
+        void (*set_writable)( int (*)(UINT64) ) = igx_bridge_sym( "igx_code_fetch_set_wine_writable_query" );
+        void (*set_guard)( int (*)(UINT64) ) = igx_bridge_sym( "igx_code_fetch_set_wine_guard" );
+        if (set_writable) set_writable( igamecx_query_code_writable );
+        if (set_guard) set_guard( igamecx_take_code_guard );
     }
 
     *(void **)&g_igx_fex_register_fn =
@@ -1669,28 +1692,49 @@ int igamecx_query_range_writable( UINT64 base, UINT64 size )
     return guard ? 2 : 1;
 }
 
+static int igamecx_code_managed_address( UINT64 guest_ea, UINT_PTR *managed )
+{
+    if (igamecx_guest_window_base)
+    {
+        UINT_PTR base = (UINT_PTR)igamecx_guest_window_base;
+        if (igamecx_guest_window_size != 0x100000000ull || guest_ea > UINT32_MAX) return 0;
+        *managed = base + (UINT32)guest_ea;
+        if (*managed < base || *managed - base >= igamecx_guest_window_size) return 0;
+    }
+    else
+    {
+        *managed = (UINT_PTR)guest_ea;
+        if ((UINT64)*managed != guest_ea) return 0;
+    }
+    return 1;
+}
+
+static BOOL igamecx_vprot_exec( BYTE vprot )
+{
+    return (vprot & VPROT_EXEC) || (force_exec_prot && (vprot & (VPROT_READ | VPROT_WRITECOPY | VPROT_WRITE)));
+}
+
+int igamecx_query_code_writable( UINT64 guest_ea )
+{
+    UINT_PTR managed;
+    BYTE vprot;
+
+    if (!igamecx_code_managed_address( guest_ea, &managed )) return 0;
+    vprot = get_page_vprot( (const void *)managed );
+    return (vprot & VPROT_COMMITTED) && igamecx_vprot_exec( vprot ) && (vprot & (VPROT_WRITE | VPROT_WRITECOPY));
+}
+
 UINT32 igamecx_query_code_fetch_authority( UINT64 guest_ea )
 {
     enum { QUERY_ERROR = 1, UNMAPPED = 2, NONEXEC = 3, EXECUTABLE = 4, GUARDED = 5 };
     UINT_PTR managed;
     BYTE vprot;
 
-    if (igamecx_guest_window_base)
-    {
-        UINT_PTR base = (UINT_PTR)igamecx_guest_window_base;
-        if (igamecx_guest_window_size != 0x100000000ull || guest_ea > UINT32_MAX) return QUERY_ERROR;
-        managed = base + (UINT32)guest_ea;
-        if (managed < base || managed - base >= igamecx_guest_window_size) return QUERY_ERROR;
-    }
-    else
-    {
-        managed = (UINT_PTR)guest_ea;
-        if ((UINT64)managed != guest_ea) return QUERY_ERROR;
-    }
+    if (!igamecx_code_managed_address( guest_ea, &managed )) return QUERY_ERROR;
     vprot = get_page_vprot( (const void *)managed );
     if (!(vprot & VPROT_COMMITTED)) return UNMAPPED;
     if (vprot & VPROT_GUARD) return GUARDED;
-    if (!(vprot & VPROT_EXEC)) return NONEXEC;
+    if (!igamecx_vprot_exec( vprot )) return NONEXEC;
     return EXECUTABLE;
 }
 
@@ -2703,7 +2747,7 @@ static int igamecx_guest_mprotect( void *base, size_t size, int prot )
 
 static const struct file_view *igamecx_host_nx_view( const void *base, size_t size )
 {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
     const struct file_view *view;
     if (!size || ((UINT_PTR)base & host_page_mask) || (size & host_page_mask)) return NULL;
     view = find_view_range( base, size );
@@ -2711,7 +2755,7 @@ static const struct file_view *igamecx_host_nx_view( const void *base, size_t si
     if ((UINT_PTR)base + size > (((UINT_PTR)view->base + view->size + host_page_mask) & ~host_page_mask)) return NULL;
     if (view->protect & SEC_IMAGE)
         return view->image_machine == IMAGE_FILE_MACHINE_I386 || view->image_machine == IMAGE_FILE_MACHINE_AMD64 ? view : NULL;
-#if !TARGET_OS_SIMULATOR
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
     return view;
 #endif
 #endif
@@ -2869,6 +2913,7 @@ static int mprotect_exec_or_skip( char *base, size_t size, int unix_prot,
 #endif
 
 
+#define IGX_SAVED_LR() (((void *volatile *)__builtin_frame_address(0))[1])
 static int igx_stack_canary_env(void)
 {
     static int v = -1;
@@ -2901,8 +2946,8 @@ static void igx_stack_canary_report( const char *site, void *ra0, void *ra1, voi
  */
 #define IGX_CANARY_RET( site, val, b, s, x ) \
     do { \
-        if (igx_ra0_ && igx_ra0_ != __builtin_return_address(0)) \
-            igx_stack_canary_report( (site), igx_ra0_, __builtin_return_address(0), \
+        if (igx_ra0_ && igx_ra0_ != IGX_SAVED_LR()) \
+            igx_stack_canary_report( (site), igx_ra0_, IGX_SAVED_LR(), \
                                      __builtin_frame_address(0), (b), (s), (x) ); \
         return (val); \
     } while (0)
@@ -2938,7 +2983,7 @@ static int mprotect_range_body( void *base, size_t size, BYTE set, BYTE clear )
     int prot, next;
     BYTE vprot;
     const struct file_view *nx_view, *next_nx_view;
-    void *igx_ra0_ = igx_stack_canary_env() ? __builtin_return_address(0) : NULL;
+    void *igx_ra0_ = igx_stack_canary_env() ? IGX_SAVED_LR() : NULL;
 
     size = ROUND_SIZE( base, size, host_page_mask );
 #if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
@@ -2981,9 +3026,9 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
     int ret;
     void *ra0, *ra1;
     if (!igx_stack_canary_env()) return mprotect_range_body( base, size, set, clear );
-    ra0 = __builtin_return_address(0);
+    ra0 = IGX_SAVED_LR();
     ret = mprotect_range_body( base, size, set, clear );
-    ra1 = __builtin_return_address(0);
+    ra1 = IGX_SAVED_LR();
     if (ra0 != ra1)
         igx_stack_canary_report( "mprotect_range", ra0, ra1, __builtin_frame_address(0),
                                  base, size, ((unsigned int)set << 8) | clear );
@@ -3022,9 +3067,11 @@ static int igx_probe_stack_overlap( const char *site, const void *base, size_t s
 
 static BOOL set_vprot_body( struct file_view *view, void *base, size_t size, BYTE vprot )
 {
-    void *igx_ra0_ = igx_stack_canary_env() ? __builtin_return_address(0) : NULL;
+    void *igx_ra0_ = igx_stack_canary_env() ? IGX_SAVED_LR() : NULL;
 #if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
-    if (getenv( "IGAMECX_STACK_PROBE" ))
+    static int igx_stack_probe = -1;
+    if (igx_stack_probe < 0) igx_stack_probe = getenv( "IGAMECX_STACK_PROBE" ) != NULL;
+    if (igx_stack_probe)
         igx_probe_stack_overlap( "set_vprot", base, size );
 #endif
 #if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
@@ -3109,9 +3156,9 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
     BOOL ret;
     void *ra0, *ra1;
     if (!igx_stack_canary_env()) return set_vprot_body( view, base, size, vprot );
-    ra0 = __builtin_return_address(0);
+    ra0 = IGX_SAVED_LR();
     ret = set_vprot_body( view, base, size, vprot );
-    ra1 = __builtin_return_address(0);
+    ra1 = IGX_SAVED_LR();
     if (ra0 != ra1)
         igx_stack_canary_report( "set_vprot", ra0, ra1, __builtin_frame_address(0),
                                  base, size, vprot );
@@ -3817,7 +3864,24 @@ fallback:
     }
 
     mprotect( map_addr, map_size, PROT_READ | PROT_WRITE );
+#ifdef __APPLE__
+    while (size)
+    {
+        ssize_t ret = pread( fd, map_addr, min( size, 0x40000000 ), offset );
+        if (!ret) break;
+        if (ret < 0)
+        {
+            if (errno == EINTR) continue;
+            ERR( "read error %s, range %p-%p\n", strerror(errno), map_addr, map_addr + size );
+            return STATUS_IN_PAGE_ERROR;
+        }
+        map_addr += ret;
+        offset += ret;
+        size -= ret;
+    }
+#else
     pread( fd, map_addr, size, offset );
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -4698,6 +4762,314 @@ static int igamecx_txm_install_exec_section( char *va, size_t size )
 #endif
 
 
+
+#ifdef __APPLE__
+
+#define IGX_IMAGE_PAGES_MAGIC    0x3230736567617078ull
+#define IGX_IMAGE_PAGES_MIN      (512 * 1024)
+#define IGX_IMAGE_PAGES_MAX      ((off_t)1 << 30)
+#define IGX_IMAGE_PAGES_KEEP     ((off_t)2 << 30)
+#define IGX_IMAGE_PAGES_FREE     ((off_t)1 << 30)
+#define IGX_IMAGE_PAGES_AGE      (30 * 24 * 3600)
+#define IGX_IMAGE_PAGES_CHUNK    (1024 * 1024)
+
+struct igx_image_pages
+{
+    int  count;
+    int  fd;
+    struct { SIZE_T start, end; off_t offset; } run[32];
+};
+
+struct igx_image_pages_header
+{
+    UINT64 magic;
+    UINT64 hash;
+};
+
+static BOOL igx_image_pages_add( struct igx_image_pages *pages, SIZE_T start, SIZE_T end, off_t delta )
+{
+    start = ROUND_SIZE( 0, start, host_page_mask );
+    end &= ~host_page_mask;
+    if (end <= start) return TRUE;
+    if (!start || pages->count == ARRAY_SIZE(pages->run)) return FALSE;
+    pages->run[pages->count].start  = start;
+    pages->run[pages->count].end    = end;
+    pages->run[pages->count].offset = start + delta;
+    pages->count++;
+    return TRUE;
+}
+
+static BOOL igx_in_app( int fd )
+{
+    static char app[PATH_MAX];
+    char path[PATH_MAX], *p;
+
+    if (!app[0])
+    {
+        const char *dirs = getenv( "WINEDLLPATH" );
+        char first[PATH_MAX];
+
+        if (!dirs || strcspn( dirs, ":" ) >= sizeof(first)) return FALSE;
+        memcpy( first, dirs, strcspn( dirs, ":" ));
+        first[strcspn( dirs, ":" )] = 0;
+        if (!realpath( first, path ) || !(p = strrchr( path, '/' )) || p == path) return FALSE;
+        p[1] = 0;
+        strcpy( app, path );
+    }
+    return fcntl( fd, F_GETPATH, path ) != -1 && !strncmp( path, app, strlen( app ));
+}
+
+static UINT64 igx_image_pages_hash_block( UINT64 hash, const UINT64 *data, SIZE_T size )
+{
+    static const UINT64 mul = 0x9e3779b97f4a7c15ull;
+    UINT64 a = hash, b = hash + 1, c = hash + 2, d = hash + 3;
+
+    for (size /= 32; size; size--, data += 4)
+    {
+        a = (a ^ data[0]) * mul; a ^= a >> 32;
+        b = (b ^ data[1]) * mul; b ^= b >> 32;
+        c = (c ^ data[2]) * mul; c ^= c >> 32;
+        d = (d ^ data[3]) * mul; d ^= d >> 32;
+    }
+    return (((((a * mul) ^ b) * mul) ^ c) * mul) ^ d;
+}
+
+static BOOL igx_image_pages_hash( const struct igx_image_pages *pages, int fd, void *buffer, UINT64 *hash )
+{
+    int i;
+
+    *hash = IGX_IMAGE_PAGES_MAGIC;
+    for (i = 0; i < pages->count; i++)
+    {
+        SIZE_T pos = pages->run[i].start, size;
+
+        *hash = (*hash ^ pos) * 31 + pages->run[i].end;
+        for ( ; pos < pages->run[i].end; pos += size)
+        {
+            size = min( pages->run[i].end - pos, IGX_IMAGE_PAGES_CHUNK );
+            if (pread( fd, buffer, size, pos ) != size) return FALSE;
+            *hash = igx_image_pages_hash_block( *hash, buffer, size );
+        }
+    }
+    return TRUE;
+}
+
+static BOOL igx_image_pages_room( const char *name, off_t need )
+{
+    struct entry { char name[128]; off_t size; time_t used; } *entries = NULL;
+    size_t i, oldest, count = 0, capacity = 0, len = strrchr( name, '/' ) - name;
+    char path[PATH_MAX];
+    struct statfs fs;
+    struct dirent *de;
+    off_t total = 0;
+    BOOL ret = TRUE;
+    DIR *dir;
+
+    memcpy( path, name, len );
+    path[len] = 0;
+    if (!(dir = opendir( path )))
+    {
+        if (mkdir( path, 0700 ) || !(dir = opendir( path ))) return FALSE;
+    }
+    while ((de = readdir( dir )))
+    {
+        struct stat st;
+        if (de->d_name[0] == '.' || strlen( de->d_name ) >= sizeof(entries->name)) continue;
+        if (fstatat( dirfd( dir ), de->d_name, &st, AT_SYMLINK_NOFOLLOW ) || !S_ISREG( st.st_mode )) continue;
+        if (count == capacity)
+        {
+            struct entry *new_entries = realloc( entries, (capacity + 64) * sizeof(*entries) );
+            if (!new_entries) break;
+            entries = new_entries;
+            capacity += 64;
+        }
+        strcpy( entries[count].name, de->d_name );
+        entries[count].size = (off_t)st.st_blocks * 512;
+        entries[count].used = st.st_mtime;
+        total += entries[count++].size;
+    }
+    while (count && ret)
+    {
+        for (i = oldest = 0; i < count; i++) if (entries[i].used < entries[oldest].used) oldest = i;
+        if (total + need <= IGX_IMAGE_PAGES_KEEP && entries[oldest].used + IGX_IMAGE_PAGES_AGE > time( NULL )) break;
+        if (unlinkat( dirfd( dir ), entries[oldest].name, 0 ) && errno != ENOENT) ret = FALSE;
+        total -= entries[oldest].size;
+        entries[oldest] = entries[--count];
+    }
+    free( entries );
+    closedir( dir );
+    return ret && !statfs( path, &fs ) && (off_t)fs.f_bavail * fs.f_bsize > need + IGX_IMAGE_PAGES_FREE;
+}
+
+static int igx_image_pages_create( const struct igx_image_pages *pages, const char *name, int image_fd, const struct stat *st,
+                                   const IMAGE_SECTION_HEADER *sec, int sections, SIZE_T total_size, SIZE_T align_mask, void *buffer )
+{
+    static const SIZE_T sector_align = 0x1ff;
+    struct igx_image_pages_header header = { IGX_IMAGE_PAGES_MAGIC };
+    char temp[PATH_MAX];
+    struct stat now;
+    off_t bytes = 0;
+    int i, j, fd;
+
+    for (i = 0; i < pages->count; i++) bytes += pages->run[i].end - pages->run[i].start;
+    if (bytes > IGX_IMAGE_PAGES_MAX || !igx_image_pages_room( name, bytes )) return -1;
+    if (snprintf( temp, sizeof(temp), "%s.%x.%lx", name, getpid(), (ULONG_PTR)pages ) >= sizeof(temp)) return -1;
+    if ((fd = open( temp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 )) == -1) return -1;
+    if (ftruncate( fd, total_size )) goto failed;
+
+    for (i = 0; i < sections; i++)
+    {
+        SIZE_T size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData, align_mask );
+        SIZE_T file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
+        off_t offset = sec[i].PointerToRawData & ~sector_align;
+
+        if (!sec[i].PointerToRawData || !file_size || offset >= st->st_size) continue;
+        size = min( min( size, file_size ), st->st_size - offset );
+        for (j = 0; j < pages->count; j++)
+        {
+            SIZE_T pos = max( pages->run[j].start, sec[i].VirtualAddress ), end = min( pages->run[j].end, sec[i].VirtualAddress + size );
+            while (pos < end)
+            {
+                SIZE_T count = min( end - pos, IGX_IMAGE_PAGES_CHUNK );
+                if (pread( image_fd, buffer, count, offset + (pos - sec[i].VirtualAddress) ) != count) goto failed;
+                if (pwrite( fd, buffer, count, pos ) != count) goto failed;
+                pos += count;
+            }
+        }
+    }
+    if (!igx_image_pages_hash( pages, fd, buffer, &header.hash )) goto failed;
+    if (pwrite( fd, &header, sizeof(header), 0 ) != sizeof(header)) goto failed;
+    if (fstat( image_fd, &now ) || now.st_size != st->st_size || memcmp( &now.st_mtimespec, &st->st_mtimespec, sizeof(now.st_mtimespec) ) ||
+        memcmp( &now.st_ctimespec, &st->st_ctimespec, sizeof(now.st_ctimespec) )) goto failed;
+    if (rename( temp, name )) goto failed;
+    return fd;
+
+failed:
+    WARN_(module)( "cannot make %s: %s\n", debugstr_a(temp), strerror(errno) );
+    unlink( temp );
+    close( fd );
+    return -1;
+}
+
+static void igx_image_pages_init( struct igx_image_pages *pages, const struct pe_image_info *info, const IMAGE_NT_HEADERS *nt,
+                                  const IMAGE_SECTION_HEADER *sec, int image_fd, const struct stat *st, SIZE_T total_size, SIZE_T align_mask )
+{
+    static const SIZE_T sector_align = 0x1ff;
+    const char *dir = getenv( "IGAMECX_IMAGE_PAGES" );
+    SIZE_T start = 0, end = 0, last = 0, bytes = 0;
+    struct igx_image_pages_header header;
+    char name[PATH_MAX];
+    off_t delta = 0;
+    struct stat file;
+    void *buffer;
+    UINT64 hash;
+    BOOL in_app;
+    int i;
+
+    pages->count = 0;
+    pages->fd = -1;
+    if (!dir || dir[0] != '/' || !S_ISREG( st->st_mode )) return;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 && nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
+    in_app = info->wine_builtin && igx_in_app( image_fd );
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        SIZE_T size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData, align_mask );
+        SIZE_T file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
+        off_t offset = 0;
+
+        if (sec[i].VirtualAddress < last || sec[i].VirtualAddress > total_size || size > total_size - sec[i].VirtualAddress) goto failed;
+        last = sec[i].VirtualAddress + size;
+        if (!sec[i].PointerToRawData || !file_size) continue;
+        if (sec[i].Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_SHARED)) continue;
+        if (in_app)
+        {
+            offset = (off_t)(sec[i].PointerToRawData & ~sector_align) - (off_t)sec[i].VirtualAddress;
+            if (offset & host_page_mask) continue;
+            size = min( size, file_size ) & ~align_mask;
+        }
+        if (end != sec[i].VirtualAddress || delta != offset)
+        {
+            if (end && !igx_image_pages_add( pages, start, end, delta )) goto failed;
+            start = sec[i].VirtualAddress;
+            delta = offset;
+        }
+        end = sec[i].VirtualAddress + size;
+    }
+    if (end && !igx_image_pages_add( pages, start, end, delta )) goto failed;
+    if (in_app) return;
+
+    for (i = 0; i < pages->count; i++) bytes += pages->run[i].end - pages->run[i].start;
+    if (bytes < IGX_IMAGE_PAGES_MIN) goto failed;
+    if (time( NULL ) - st->st_ctimespec.tv_sec < 600 && fcntl( image_fd, F_GETPATH, name ) != -1 && strcasestr( name, "/temp/" )) goto failed;
+    if (snprintf( name, sizeof(name), "%s/%x-%llx-%llx-%llx.%lx-%llx.%lx", dir, st->st_dev, (long long)st->st_ino,
+                  (long long)st->st_size, (long long)st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec,
+                  (long long)st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec ) >= sizeof(name)) goto failed;
+    if (!(buffer = malloc( IGX_IMAGE_PAGES_CHUNK ))) goto failed;
+    if ((pages->fd = open( name, O_RDONLY | O_CLOEXEC )) != -1)
+    {
+        if (!fstat( pages->fd, &file ) && file.st_size == total_size &&
+            pread( pages->fd, &header, sizeof(header), 0 ) == sizeof(header) && header.magic == IGX_IMAGE_PAGES_MAGIC &&
+            igx_image_pages_hash( pages, pages->fd, buffer, &hash ) && hash == header.hash)
+            futimens( pages->fd, NULL );
+        else
+        {
+            WARN_(module)( "%s is damaged\n", debugstr_a(name) );
+            close( pages->fd );
+            pages->fd = -1;
+        }
+    }
+    if (pages->fd == -1)
+        pages->fd = igx_image_pages_create( pages, name, image_fd, st, sec, nt->FileHeader.NumberOfSections, total_size, align_mask, buffer );
+    free( buffer );
+    if (pages->fd != -1) return;
+
+failed:
+    pages->count = 0;
+}
+
+static NTSTATUS igx_image_pages_read( const struct igx_image_pages *pages, struct file_view *view, int fd, SIZE_T start,
+                                      SIZE_T size, off_t offset, BOOL removable )
+{
+    SIZE_T pos = start, end = start + size;
+    int i;
+
+    for (i = 0; i <= pages->count && pos < end; i++)
+    {
+        SIZE_T next = i < pages->count ? pages->run[i].start : end;
+        NTSTATUS status;
+
+        if (next > end) next = end;
+        if (next > pos && (status = map_file_into_view( view, fd, pos, next - pos, offset + (pos - start),
+                                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, removable )))
+            return status;
+        if (i < pages->count && pages->run[i].end > pos) pos = pages->run[i].end;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS igx_image_pages_map( struct igx_image_pages *pages, struct file_view *view, int image_fd )
+{
+    int i, fd = pages->fd != -1 ? pages->fd : image_fd;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    for (i = 0; i < pages->count && !status; i++)
+    {
+        char *addr = (char *)view->base + pages->run[i].start;
+        SIZE_T size = pages->run[i].end - pages->run[i].start;
+
+        if (mmap( addr, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, pages->run[i].offset ) == addr) continue;
+        WARN_(module)( "cannot map %lx bytes at %p: %s\n", size, addr, strerror(errno) );
+        if (anon_mmap_fixed( addr, size, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED) status = STATUS_NO_MEMORY;
+        else status = map_file_into_view( view, fd, pages->run[i].start, size, pages->run[i].offset,
+                                          VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, TRUE );
+    }
+    if (pages->fd != -1) close( pages->fd );
+    pages->fd = -1;
+    return status;
+}
+#endif  /* __APPLE__ */
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -4721,6 +5093,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
+#ifdef __APPLE__
+    struct igx_image_pages *pages = NULL;
+#endif
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
 
@@ -4781,6 +5156,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
 
     /* map all the sections */
+
+#ifdef __APPLE__
+    if ((pages = malloc( sizeof(*pages) ))) igx_image_pages_init( pages, image_info, nt, sec, fd, &st, total_size, align_mask );
+#endif
 
     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
@@ -4850,9 +5229,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
             end < file_start ||
+#ifdef __APPLE__
+            (pages && pages->count ?
+                igx_image_pages_read( pages, view, fd, sec[i].VirtualAddress, file_size, file_start, removable ) :
+#endif
             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS)
+                                removable )
+#ifdef __APPLE__
+            )
+#endif
+            != STATUS_SUCCESS)
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
@@ -4869,6 +5256,14 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             memset( ptr + sec[i].VirtualAddress + file_size, 0, end - file_size );
         }
     }
+#ifdef __APPLE__
+    if (pages && pages->count && (status = igx_image_pages_map( pages, view, fd )))
+    {
+        ERR_(module)( "Could not map the pages of %s, status %x\n", debugstr_us(nt_name), status );
+        goto done;
+    }
+    status = STATUS_INVALID_IMAGE_FORMAT;
+#endif
 
 #ifdef __aarch64__
     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
@@ -4974,6 +5369,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     status = STATUS_SUCCESS;
 
 done:
+#ifdef __APPLE__
+    if (pages && pages->fd != -1) close( pages->fd );
+    free( pages );
+#endif
     free( sections );
     return status;
 }
@@ -5043,6 +5442,7 @@ static BOOL igamecx_pe32_preferred_base( const struct pe_image_info *image_info 
 {
     static int on = -1;
     if (image_info->machine != IMAGE_FILE_MACHINE_I386) return FALSE;
+    if (image_info->wine_builtin && (image_info->image_charact & IMAGE_FILE_DLL)) return FALSE;
     if (on < 0)
     {
         const char *aslr = getenv( "IGAMECX_GUEST_ASLR" );
@@ -5070,8 +5470,23 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     if (igamecx_slot_band && !limit_high && image_info->machine == IMAGE_FILE_MACHINE_ARM64 && image_info->wine_builtin)
     {
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
-        void *ptr = map_anon_area( host_size, get_unix_prot( vprot ), granularity_mask );
+        void *ptr = MAP_FAILED;
 
+        if (getenv( "IGAMECX_TEST_RUNTIME_ABOVE" ))
+        {
+            char *above = (char *)user_space_limit + 0x40000000;
+            int i;
+            for (i = 0; i < 128 && ptr == MAP_FAILED; i++, above += 0x40000000)
+            {
+                ptr = mmap( above, host_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0 );
+                if (ptr == MAP_FAILED || ptr == above) continue;
+                munmap( ptr, host_size );
+                ptr = MAP_FAILED;
+            }
+            fprintf( stderr, "[iGameCX slot] test: the runtime's code at %p, above the limit %p\n", ptr, user_space_limit );
+        }
+        if (ptr == MAP_FAILED) ptr = map_anon_area( host_size, get_unix_prot( vprot ), granularity_mask );
         if (ptr != MAP_FAILED)
         {
             if ((status = create_view( view_ret, ptr, size, vprot ))) unmap_area( ptr, host_size );
@@ -5157,6 +5572,26 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 }
 
 
+static struct { client_ptr_t server, here; } igamecx_image_bases[512];
+static unsigned int igamecx_image_base_count;
+
+static BOOL igamecx_image_base_out_of_reach( const struct pe_image_info *image_info, SIZE_T size )
+{
+    client_ptr_t start = wine_server_client_ptr( address_space_start ), end = wine_server_client_ptr( user_space_limit );
+
+    return image_info->map_addr && (image_info->map_addr < start || image_info->map_addr >= end || size > end - image_info->map_addr);
+}
+
+static client_ptr_t *igamecx_find_image_base( client_ptr_t server )
+{
+    unsigned int i;
+
+    for (i = 0; i < igamecx_image_base_count; i++)
+        if (igamecx_image_bases[i].server == server) return &igamecx_image_bases[i].here;
+    return NULL;
+}
+
+
 /***********************************************************************
  *             virtual_map_image
  *
@@ -5172,6 +5607,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     SIZE_T size = pe_mapping->image.map_size;
     struct file_view *view;
     unsigned int status;
+    BOOL own_base = FALSE;
     sigset_t sigset;
 
     if (offset >= size)
@@ -5202,7 +5638,22 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
+    if (igamecx_image_base_out_of_reach( &pe_mapping->image, size ))
+    {
+        client_ptr_t server = pe_mapping->image.map_addr, *here = igamecx_find_image_base( server );
+
+        if (here) pe_mapping->image.map_addr = *here;
+        status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
+        if (status) goto done;
+        if (!here && igamecx_image_base_count < ARRAY_SIZE( igamecx_image_bases ))
+        {
+            pe_mapping->image.map_addr = wine_server_client_ptr( view->base );
+            igamecx_image_bases[igamecx_image_base_count].server = server;
+            igamecx_image_bases[igamecx_image_base_count++].here = pe_mapping->image.map_addr;
+        }
+        own_base = TRUE;
+    }
+    else status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
     {
         static int trace = -1;
@@ -5241,6 +5692,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        if (own_base && status == STATUS_IMAGE_NOT_AT_BASE && pe_mapping->image.base == pe_mapping->image.map_addr + offset)
+            status = STATUS_SUCCESS;
     }
     if (NT_SUCCESS(status))
     {
@@ -5280,10 +5733,15 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     struct file_view *view;
     LARGE_INTEGER offset;
     sigset_t sigset;
-    const char *igx_dib_trace_env = getenv( "IGAMECX_DIBSECTION_TRACE" );
-    const BOOL igx_dib_trace = igx_dib_trace_env && igx_dib_trace_env[0] == '1' &&
-                               !igx_dib_trace_env[1] && size_ptr && *size_ptr == 4 &&
-                               protect == PAGE_READWRITE;
+    static int igx_dib_trace_on = -1;
+    BOOL igx_dib_trace;
+
+    if (igx_dib_trace_on < 0)
+    {
+        const char *e = getenv( "IGAMECX_DIBSECTION_TRACE" );
+        igx_dib_trace_on = e && e[0] == '1' && !e[1];
+    }
+    igx_dib_trace = igx_dib_trace_on && size_ptr && *size_ptr == 4 && protect == PAGE_READWRITE;
 
     if (igx_dib_trace)
         fprintf( stderr, "[iGameCX P6-206 MAP] p%04x t%04x stage=entry handle=%p protect=%#x offset=%s size=%zu\n",
@@ -6553,7 +7011,7 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
             if (wow_teb)
             {
                 if (wow_teb->TlsExpansionSlots)
-                    ((ULONG *)ULongToPtr( wow_teb->TlsExpansionSlots ))[index] = 0;
+                    ((ULONG *)igamecx_guest_to_host32( wow_teb->TlsExpansionSlots ))[index] = 0;
             }
             else
 #endif
@@ -6562,6 +7020,16 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     }
     return STATUS_SUCCESS;
+}
+
+
+BOOL igx_virtual_release_after_fault(void)
+{
+    extern int igx_unix_mutex_held( pthread_mutex_t *mutex );
+
+    if (!igx_unix_mutex_held( &virtual_mutex )) return FALSE;
+    while (igx_unix_mutex_held( &virtual_mutex )) mutex_unlock( &virtual_mutex );
+    return TRUE;
 }
 
 
@@ -6717,6 +7185,48 @@ void virtual_map_user_shared_data(void)
 }
 
 
+static ULONG get_version_value( HANDLE key, const char *name, ULONG missing )
+{
+    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + 32 * sizeof(WCHAR)];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    const WCHAR *str = (const WCHAR *)info->Data;
+    UNICODE_STRING nameW;
+    WCHAR bufferW[32];
+    ULONG i, ret = 0, len;
+
+    ascii_to_unicode( bufferW, name, strlen(name) + 1 );
+    init_unicode_string( &nameW, bufferW );
+    if (!key || NtQueryValueKey( key, &nameW, KeyValuePartialInformation, buffer, sizeof(buffer), &len )) return missing;
+    if (info->Type == REG_DWORD && info->DataLength >= sizeof(ULONG)) return *(ULONG *)info->Data;
+    if (info->Type != REG_SZ) return missing;
+    for (i = 0; i < info->DataLength / sizeof(WCHAR) && str[i] >= '0' && str[i] <= '9'; i++) ret = ret * 10 + str[i] - '0';
+    return i ? ret : missing;
+}
+
+static void init_shared_data_version( KUSER_SHARED_DATA *data )
+{
+    static const char root[] = "C:\\windows";
+    static const char version[] = "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion";
+    WCHAR bufferW[80];
+    UNICODE_STRING nameW;
+    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &nameW, OBJ_CASE_INSENSITIVE };
+    HANDLE key;
+
+    ascii_to_unicode( bufferW, version, sizeof(version) );
+    init_unicode_string( &nameW, bufferW );
+    if (NtOpenKey( &key, KEY_READ, &attr )) key = 0;
+    data->NtMajorVersion     = get_version_value( key, "CurrentMajorVersionNumber", 10 );
+    data->NtMinorVersion     = get_version_value( key, "CurrentMinorVersionNumber", 0 );
+    data->NtBuildNumber      = get_version_value( key, "CurrentBuildNumber", 19045 );
+    data->NtProductType      = NtProductWinNt;
+    data->ProductTypeIsValid = TRUE;
+    data->SuiteMask          = VER_SUITE_SINGLEUSERTS;
+    data->QpcFrequency       = 10000000;
+    ascii_to_unicode( data->NtSystemRoot, root, sizeof(root) );
+    if (key) NtClose( key );
+}
+
+
 /******************************************************************
  *		virtual_init_user_shared_data
  *
@@ -6769,6 +7279,7 @@ void virtual_init_user_shared_data(void)
     }
 
     init_shared_data_cpuinfo( data );
+    init_shared_data_version( data );
     munmap( data, sizeof(*data) );
 }
 
@@ -6837,6 +7348,28 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
         wow_teb->Tib.StackLimit = igamecx_host_to_guest32( page, "grow_thread_stack StackLimit" );
     }
     else data->teb->Tib.StackLimit = page;
+    return ret;
+}
+
+
+int igamecx_take_code_guard( UINT64 guest_ea )
+{
+    UINT_PTR managed;
+    sigset_t sigset;
+    char *page;
+    int ret = 0;
+
+    if (!igamecx_code_managed_address( guest_ea, &managed )) return 0;
+    page = ROUND_ADDR( (char *)managed, host_page_mask );
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if ((get_page_vprot( (void *)managed ) & (VPROT_COMMITTED | VPROT_GUARD)) == (VPROT_COMMITTED | VPROT_GUARD))
+    {
+        set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
+        mprotect_range( page, host_page_size, 0, 0 );
+        ret = 1;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (ret) igamecx_invalidate_managed_code_range( (UINT_PTR)page, host_page_size );
     return ret;
 }
 
@@ -8305,6 +8838,77 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 }
 
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+static void igamecx_query_host_memory( char *base, char **region_start, char **region_end, BOOL *fake_reserved )
+{
+    static char *lowest;
+    char *cur = base, *end = *region_end;
+    BOOL held = FALSE;
+
+    if (!lowest)
+    {
+        task_vm_info_data_t vm;
+        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+
+        lowest = !task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n ) && vm.min_address
+                 ? (char *)ROUND_ADDR( (char *)(UINT_PTR)vm.min_address + granularity_mask, granularity_mask )
+                 : (char *)0x100000000ull;
+    }
+
+    if (base < (char *)0x10000)
+    {
+        *region_end = min( end, (char *)0x10000 );
+        return;
+    }
+    while (cur < end)
+    {
+        unsigned int area = find_mem_area( cur );
+        char *next = min( end, (char *)mem_area_end( area ));
+        BOOL host = FALSE;
+
+        if (mem_area_state( area ) == AREA_FREE &&
+            !(igamecx_in_image_band( cur, 1 ) && (!igamecx_image_band_claim || igamecx_image_band_wanted)))
+        {
+            if (cur < lowest)
+            {
+                host = TRUE;
+                next = min( next, lowest );
+            }
+            else
+            {
+                vm_address_t address = (vm_address_t)cur;
+                vm_size_t size = 0;
+                vm_region_basic_info_data_64_t info;
+                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t object = MACH_PORT_NULL;
+
+                if (!vm_region_64( mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                                   (vm_region_info_t)&info, &count, &object ))
+                {
+                    if ((char *)address <= cur)
+                    {
+                        host = TRUE;
+                        next = min( next, (char *)address + size );
+                    }
+                    else next = min( next, (char *)address );
+                    if (igamecx_image_band_base && !host && !igamecx_image_band_claim && cur < igamecx_image_band_base)
+                        next = min( next, igamecx_image_band_base );
+                }
+            }
+        }
+        if (cur == base) held = host;
+        else if (host != held) break;
+        cur = next;
+    }
+    *region_end = cur;
+    if (held)
+    {
+        *region_start = base;
+        *fake_reserved = TRUE;
+    }
+}
+#endif
+
 static struct file_view *get_memory_region_size( char *base, char **region_start, char **region_end,
                                                  BOOL *fake_reserved )
 {
@@ -8321,7 +8925,7 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
         view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
         if ((char *)view->base > base)
         {
-            *region_end = view->base;
+            *region_end = min( *region_end, (char *)view->base );
             ptr = ptr->left;
         }
         else if ((char *)view->base + view->size <= base)
@@ -8407,7 +9011,24 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
         *region_end = min( next, *region_end );
     }
 #endif
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    igamecx_query_host_memory( base, region_start, region_end, fake_reserved );
+#endif
     return NULL;
+}
+
+
+static BOOL is_beyond_query_limit( const void *base )
+{
+    if (!is_beyond_limit( base, 1, working_set_limit )) return FALSE;
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(IGAMECX_MACOS_NATIVE))
+    if (igamecx_slot_band)
+    {
+        struct file_view *view = find_view( base, 0 );
+        if (view && (view->protect & SEC_IMAGE) && view->image_machine == IMAGE_FILE_MACHINE_ARM64) return FALSE;
+    }
+#endif
+    return TRUE;
 }
 
 
@@ -8420,11 +9041,15 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
 
     base = ROUND_ADDR( addr, page_mask );
 
-    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (is_beyond_query_limit( base ))
+    {
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return STATUS_INVALID_PARAMETER;
+    }
 
     /* Find the view containing the address */
 
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     view = get_memory_region_size( base, &alloc_base, &alloc_end, &fake_reserved );
 
     /* Fill the info structure */
@@ -8537,9 +9162,12 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
 
     base = ROUND_ADDR( addr, page_mask );
 
-    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
-
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (is_beyond_query_limit( base ))
+    {
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return STATUS_INVALID_PARAMETER;
+    }
 
     if ((view = get_memory_region_size( base, &region_start, &region_end, &fake_reserved )))
     {
@@ -9730,6 +10358,64 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 }
 
 
+static BOOL write_own_memory( void *addr, const void *buffer, SIZE_T size )
+{
+    char *page = ROUND_ADDR( addr, page_mask ), *end = (char *)addr + size;
+    sigset_t sigset;
+    BOOL ret = end > (char *)addr;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (; ret && page < end; page += page_size)
+        ret = (get_unix_prot( get_page_vprot( page ) & ~VPROT_WRITEWATCH ) & PROT_WRITE) != 0;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!ret) return FALSE;
+
+    __TRY
+    {
+        memcpy( addr, buffer, size );
+    }
+    __EXCEPT
+    {
+        ret = FALSE;
+    }
+    __ENDTRY
+    return ret;
+}
+
+void igamecx_smc_open_range( void *base, SIZE_T size )
+{
+    char *addr = ROUND_ADDR( base, host_page_mask ), *end = (char *)base + size;
+
+    if (!g_igx_fex_smc_write_fault_fn) return;
+    for (; addr < end; addr += host_page_size) g_igx_fex_smc_write_fault_fn( (UINT_PTR)addr );
+}
+
+static BOOL is_own_process( HANDLE process )
+{
+    PROCESS_BASIC_INFORMATION info;
+
+    if (process == NtCurrentProcess()) return TRUE;
+    return !NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL ) &&
+           info.UniqueProcessId == HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+}
+
+static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *written )
+{
+    unsigned int status;
+
+    SERVER_START_REQ( write_process_memory )
+    {
+        req->handle     = wine_server_obj_handle( process );
+        req->addr       = wine_server_client_ptr( addr );
+        wine_server_add_data( req, buffer, size );
+        status = wine_server_call( req );
+        *written = reply->written;
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+
 /***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
  *             ZwWriteVirtualMemory   (NTDLL.@)
@@ -9741,15 +10427,40 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
-        SERVER_START_REQ( write_process_memory )
+        SIZE_T written = 0;
+
+        status = server_write_memory( process, addr, buffer, size, &written );
+        if (status && status != STATUS_INVALID_HANDLE && size && !written)
         {
-            req->handle     = wine_server_obj_handle( process );
-            req->addr       = wine_server_client_ptr( addr );
-            wine_server_add_data( req, buffer, size );
-            status = wine_server_call( req );
-            size = reply->written;
+            if (is_own_process( process ))
+            {
+                if (write_own_memory( addr, buffer, size ))
+                {
+                    written = size;
+                    status = STATUS_SUCCESS;
+                }
+            }
+            else
+            {
+                MEMORY_BASIC_INFORMATION info;
+                int tries;
+
+                for (tries = 0; status && tries < 8; tries++)
+                {
+                    void *base = addr;
+                    SIZE_T len = size;
+                    ULONG old;
+
+                    if (NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), NULL )) break;
+                    if (info.State != MEM_COMMIT || (char *)addr + size > (char *)info.BaseAddress + info.RegionSize) break;
+                    if (!(info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
+                        (info.Protect & PAGE_GUARD)) break;
+                    if (NtProtectVirtualMemory( process, &base, &len, info.Protect, &old )) break;
+                    status = server_write_memory( process, addr, buffer, size, &written );
+                }
+            }
         }
-        SERVER_END_REQ;
+        size = written;
     }
     else
     {

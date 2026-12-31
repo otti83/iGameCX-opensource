@@ -92,6 +92,7 @@ static BOOL WINAPI parseTime(const WCHAR *in, int *out)
 int __cdecl wmain(int argc, WCHAR *argv[])
 {
     DWORD dummy;
+    HANDLE console;
     int wait_time = 0;
     int wait_time_valid = 0;
     int i;
@@ -152,6 +153,14 @@ int __cdecl wmain(int argc, WCHAR *argv[])
         timeout_error_wprintf(STRING_BAD_COMMAND_LINE);
         return 1;
     }
+
+    console = CreateFileW(L"CONIN$", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (console == INVALID_HANDLE_VALUE)
+    {
+        if (wait_time > 0) Sleep(wait_time * 1000);
+        return 0;
+    }
+    CloseHandle(console);
 
     if (!GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &dummy))
     {

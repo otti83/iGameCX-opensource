@@ -246,6 +246,10 @@ void WINAPI DECLSPEC_HOTPATCH GetSystemInfo( SYSTEM_INFO *si )
         return;
 
     fill_system_info( si, &basic_info, &cpu_info );
+
+    if (is_win64 && (ULONG_PTR)si->lpMaximumApplicationAddress < (ULONG_PTR)0x7ffffffeffffull &&
+        current_is_chromium_host())
+        si->lpMaximumApplicationAddress = (void *)(ULONG_PTR)0x7ffffffeffffull;
 }
 
 
@@ -415,6 +419,50 @@ BOOL WINAPI DECLSPEC_HOTPATCH UnmapViewOfFileEx( void *addr, ULONG flags )
 }
 
 
+static BOOL place_chromium_pool( void *addr, SIZE_T size, DWORD type, DWORD protect, void **ret )
+{
+    static const SIZE_T min_size = (SIZE_T)1 << 30;
+    SYSTEM_BASIC_INFORMATION info;
+    ULONG_PTR step, offset, base, top;
+
+#ifndef _WIN64
+    return FALSE;
+#endif
+    if (!(type & MEM_RESERVE) || (type & MEM_COMMIT) || size < min_size) return FALSE;
+    if (NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )) return FALSE;
+    if (addr <= info.HighestUserAddress || !current_is_chromium_host()) return FALSE;
+
+    for (step = 0x10000; step < size; step <<= 1) ;
+    offset = (ULONG_PTR)addr & (step - 1) & ~(ULONG_PTR)0xffff;
+    top = (ULONG_PTR)info.HighestUserAddress;
+    for (base = (top & ~(step - 1)) + offset; base >= step; base -= step)
+    {
+        void *placed = (void *)base;
+        SIZE_T len = size;
+
+        if (base > top || top - base < size - 1) continue;
+        if (NtAllocateVirtualMemory( GetCurrentProcess(), &placed, 0, &len, type, protect )) continue;
+        MESSAGE( "iGameCX: Chromium pool of %lu MB placed at %p, not at %p (above the address space)\n",
+                 (ULONG)(size >> 20), placed, addr );
+        *ret = placed;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+
+static void report_chromium_reservation( void *addr, SIZE_T size, DWORD type )
+{
+    static BOOL reported;
+
+    if (reported || addr || size < (SIZE_T)1 << 30 || (size & 0x3fffffff) != 0x3fff0000) return;
+    if (!(type & MEM_RESERVE) || (type & MEM_COMMIT) || !current_is_chromium_host()) return;
+    reported = TRUE;
+    MESSAGE( "iGameCX: no room to reserve %lu MB of address space; this 64-bit Chromium program needs more than "
+             "there is here (its 32-bit build needs far less)\n", (ULONG)(size >> 20) );
+}
+
+
 /***********************************************************************
  *             VirtualAlloc   (kernelbase.@)
  */
@@ -432,7 +480,12 @@ LPVOID WINAPI DECLSPEC_HOTPATCH VirtualAllocEx( HANDLE process, void *addr, SIZE
 {
     LPVOID ret = addr;
 
-    if (!set_ntstatus( NtAllocateVirtualMemory( process, &ret, 0, &size, type, protect ))) return NULL;
+    if (process == GetCurrentProcess() && place_chromium_pool( addr, size, type, protect, &ret )) return ret;
+    if (!set_ntstatus( NtAllocateVirtualMemory( process, &ret, 0, &size, type, protect )))
+    {
+        if (process == GetCurrentProcess()) report_chromium_reservation( addr, size, type );
+        return NULL;
+    }
     return ret;
 }
 
@@ -447,8 +500,12 @@ LPVOID WINAPI DECLSPEC_HOTPATCH VirtualAlloc2( HANDLE process, void *addr, SIZE_
     LPVOID ret = addr;
 
     if (!process) process = GetCurrentProcess();
+    if (process == GetCurrentProcess() && !count && place_chromium_pool( addr, size, type, protect, &ret )) return ret;
     if (!set_ntstatus( NtAllocateVirtualMemoryEx( process, &ret, &size, type, protect, parameters, count )))
+    {
+        if (process == GetCurrentProcess() && !count) report_chromium_reservation( addr, size, type );
         return NULL;
+    }
     return ret;
 }
 
@@ -477,7 +534,10 @@ LPVOID WINAPI DECLSPEC_HOTPATCH VirtualAlloc2FromApp( HANDLE process, void *addr
 
     if (!process) process = GetCurrentProcess();
     if (!set_ntstatus( NtAllocateVirtualMemoryEx( process, &ret, &size, type, protect, parameters, count )))
+    {
+        if (process == GetCurrentProcess() && !count) report_chromium_reservation( addr, size, type );
         return NULL;
+    }
     return ret;
 }
 
@@ -567,7 +627,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH VirtualProtectEx( HANDLE process, void *addr, SIZE
 
     /* Win9x allows passing NULL as old_prot while this fails on NT */
     if (!old_prot && (GetVersion() & 0x80000000)) old_prot = &prot;
-    return set_ntstatus( NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot ));
+    if (!set_ntstatus( NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot ))) return FALSE;
+    if (is_win64 && new_prot == PAGE_READONLY && old_prot && *old_prot == PAGE_WRITECOPY &&
+        process == GetCurrentProcess() && current_is_chromium_host())
+        *old_prot = PAGE_READWRITE;
+    return TRUE;
 }
 
 /***********************************************************************

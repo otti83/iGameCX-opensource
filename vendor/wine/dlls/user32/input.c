@@ -646,9 +646,8 @@ LRESULT WINAPI DefRawInputProc( RAWINPUT **data, INT data_count, UINT header_siz
  */
 BOOL WINAPI CloseTouchInputHandle( HTOUCHINPUT handle )
 {
-    FIXME( "handle %p stub!\n", handle );
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    TOUCHINPUT input;
+    return NtUserGetTouchInputInfo( handle, 1, &input, sizeof(input) );
 }
 
 /*****************************************************************************
@@ -656,9 +655,7 @@ BOOL WINAPI CloseTouchInputHandle( HTOUCHINPUT handle )
  */
 BOOL WINAPI GetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, int size )
 {
-    FIXME( "handle %p, count %u, ptr %p, size %u stub!\n", handle, count, ptr, size );
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    return NtUserGetTouchInputInfo( handle, count, ptr, size );
 }
 
 /**********************************************************************
@@ -666,8 +663,10 @@ BOOL WINAPI GetTouchInputInfo( HTOUCHINPUT handle, UINT count, TOUCHINPUT *ptr, 
  */
 BOOL WINAPI IsTouchWindow( HWND hwnd, ULONG *flags )
 {
-    FIXME( "hwnd %p, flags %p stub!\n", hwnd, flags );
-    return FALSE;
+    ULONG_PTR prop = (ULONG_PTR)GetPropW( hwnd, L"__wine_touch_window" );
+
+    if (flags) *flags = prop & (TWF_FINETOUCH | TWF_WANTPALM);
+    return !!prop;
 }
 
 /*****************************************************************************
@@ -675,8 +674,25 @@ BOOL WINAPI IsTouchWindow( HWND hwnd, ULONG *flags )
  */
 BOOL WINAPI RegisterTouchWindow( HWND hwnd, ULONG flags )
 {
-    FIXME( "hwnd %p, flags %#lx stub!\n", hwnd, flags );
-    return TRUE;
+    DWORD process = 0;
+
+    TRACE( "hwnd %p, flags %#lx\n", hwnd, flags );
+    if (flags & ~(TWF_FINETOUCH | TWF_WANTPALM))
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!GetWindowThreadProcessId( hwnd, &process ))
+    {
+        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
+        return FALSE;
+    }
+    if (process != GetCurrentProcessId())
+    {
+        SetLastError( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+    return SetPropW( hwnd, L"__wine_touch_window", (HANDLE)(ULONG_PTR)(flags | 0x80000000) );
 }
 
 /*****************************************************************************
@@ -684,7 +700,12 @@ BOOL WINAPI RegisterTouchWindow( HWND hwnd, ULONG flags )
  */
 BOOL WINAPI UnregisterTouchWindow( HWND hwnd )
 {
-    FIXME( "hwnd %p stub!\n", hwnd );
+    if (!IsWindow( hwnd ))
+    {
+        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
+        return FALSE;
+    }
+    RemovePropW( hwnd, L"__wine_touch_window" );
     return TRUE;
 }
 

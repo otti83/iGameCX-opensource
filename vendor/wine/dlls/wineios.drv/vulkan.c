@@ -5,112 +5,152 @@
 #include "config.h"
 
 #include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winuser.h"
+#include "ntuser.h"
 #include "wine/gdi_driver.h"
 #include "wine/debug.h"
+#include "wine/igx_presentation.h"
 #include "igamecx_zone.h"
 #include "wine/vulkan.h"
 #include "wine/vulkan_driver.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
-typedef void *(*ios_get_metal_layer_fn)(void);
-typedef void  (*ios_set_vulkan_owns_layer_fn)(int);
-typedef unsigned long long (*ios_layer_acquire_fn)(int kind, const char *who);
-typedef void (*ios_layer_release_fn)(unsigned long long token);
-#define IOS_LAYER_OWNER_VULKAN 4
-
-static void ios_signal_vulkan_owns_layer(int owns)
-{
-    static ios_set_vulkan_owns_layer_fn fn = NULL;
-    static int tried = 0;
-    if (!tried) {
-        fn = (ios_set_vulkan_owns_layer_fn)dlsym(RTLD_DEFAULT,
-                                                 "igamecx_ios_set_vulkan_owns_layer");
-        tried = 1;
-        if (!fn) WARN("igamecx_ios_set_vulkan_owns_layer not exported by host (single-writer model degraded)\n");
-    }
-    if (fn) fn(owns);
-}
-
-static unsigned long long ios_layer_lease_acquire(const char *who)
-{
-    static ios_layer_acquire_fn fn = NULL;
-    static int tried = 0;
-    if (!tried) {
-        fn = (ios_layer_acquire_fn)dlsym(RTLD_DEFAULT, "igamecx_ios_layer_acquire");
-        tried = 1;
-        if (!fn) WARN("host has no igamecx_ios_layer_acquire (pre-P6-173 host): falling back to the Bool\n");
-    }
-    if (fn) return fn(IOS_LAYER_OWNER_VULKAN, who);
-    ios_signal_vulkan_owns_layer(1);
-    return 0;
-}
-
-static void ios_layer_lease_release(unsigned long long token)
-{
-    static ios_layer_release_fn fn = NULL;
-    static int tried = 0;
-    if (!tried) {
-        fn = (ios_layer_release_fn)dlsym(RTLD_DEFAULT, "igamecx_ios_layer_release");
-        tried = 1;
-    }
-    if (fn && token) fn(token);
-}
-
-static void *ios_resolve_metal_layer(void)
-{
-    static ios_get_metal_layer_fn fn = NULL;
-    static int tried = 0;
-    void *layer;
-    int i;
-
-    if (!tried) {
-        fn = (ios_get_metal_layer_fn)dlsym(RTLD_DEFAULT, "igamecx_ios_get_metal_layer");
-        tried = 1;
-        if (!fn) ERR("igamecx_ios_get_metal_layer not exported by host app\n");
-    }
-    if (!fn) return NULL;
-
-    for (i = 0; i < 200; ++i) {
-        layer = fn();
-        if (layer) return layer;
-        usleep(10000);
-    }
-    return NULL;
-}
+#define IGX_PRESENT_PIXEL_SIZED 2
+#define IGX_LAYER_OWNER_VULKAN 4
 
 struct ios_client_surface
 {
     struct client_surface client;
-    HWND hwnd;
-    unsigned long long layer_lease;
+    UINT64 token;
+    UINT64 lease;
+    UINT width, height;
+    RECT frame;
+    BOOL committed;
 };
 
-static void ios_client_surface_destroy(struct client_surface *client)
+static struct ios_client_surface *impl_from_client_surface( struct client_surface *client )
 {
-    struct ios_client_surface *surface = CONTAINING_RECORD(client, struct ios_client_surface, client);
-    {
-        const char *trace = getenv("IGAMECX_STEAM_PRESENT_OWNER_TRACE");
-        if (trace && trace[0] == '1' && !trace[1])
-            fprintf(stderr, "[iGameCX PRESENT-OWNER] pid=%u vk-surface-destroy surface=%p token=%llu hwnd=%p\n",
-                    (unsigned int)getpid(), surface, surface->layer_lease, surface->hwnd);
-    }
-    ios_layer_lease_release(surface->layer_lease);
-    surface->layer_lease = 0;
+    return CONTAINING_RECORD( client, struct ios_client_surface, client );
 }
-static void ios_client_surface_detach(struct client_surface *client) { }
-static void ios_client_surface_update(struct client_surface *client) { }
-static void ios_client_surface_present(struct client_surface *client, HDC hdc) { }
+
+static const igx_host_presentation_v1 *ios_present_svc(void)
+{
+    static const igx_host_presentation_v1 *svc;
+    static int tried;
+
+    if (!__atomic_load_n( &tried, __ATOMIC_ACQUIRE ))
+    {
+        igx_host_presentation_get_v1_fn get =
+            (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
+        const igx_host_presentation_v1 *t = get ? get() : NULL;
+        if (t && (t->version != IGX_PRESENTATION_VERSION || t->struct_size < IGX_PRESENTATION_BASE_SIZE)) t = NULL;
+        svc = t;
+        __atomic_store_n( &tried, 1, __ATOMIC_RELEASE );
+    }
+    return svc;
+}
+
+static void *ios_view_layer( UINT64 *lease )
+{
+    void *(*get)(void) = dlsym( RTLD_DEFAULT, "igamecx_ios_get_metal_layer" );
+    unsigned long long (*acquire)(int, const char *) = dlsym( RTLD_DEFAULT, "igamecx_ios_layer_acquire" );
+    void *layer = NULL;
+    int i;
+
+    for (i = 0; get && !(layer = get()) && i < 200; i++) usleep( 10000 );
+    if (layer && acquire) *lease = acquire( IGX_LAYER_OWNER_VULKAN, "vulkan-surface" );
+    return layer;
+}
+
+static void ios_client_size( HWND hwnd, UINT *width, UINT *height )
+{
+    RECT rect = {0};
+
+    *width = *height = 1;
+    if (!NtUserGetClientRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) )) return;
+    if (rect.right > rect.left) *width = rect.right - rect.left;
+    if (rect.bottom > rect.top) *height = rect.bottom - rect.top;
+}
+
+static void ios_update_frame( struct ios_client_surface *surface, HWND hwnd )
+{
+    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+    UINT root_width, root_height;
+    RECT frame = {0};
+
+    if (!IGX_PRESENTATION_HAS( ios_present_svc(), set_frame )) return;
+    if (root && root != hwnd)
+    {
+        NtUserGetClientRect( hwnd, &frame, NtUserGetDpiForWindow( hwnd ) );
+        NtUserMapWindowPoints( hwnd, root, (POINT *)&frame, 2, NtUserGetDpiForWindow( hwnd ) );
+        ios_client_size( root, &root_width, &root_height );
+        if (!frame.left && !frame.top && frame.right == root_width && frame.bottom == root_height) SetRectEmpty( &frame );
+    }
+    if (EqualRect( &frame, &surface->frame )) return;
+    surface->frame = frame;
+    ios_present_svc()->set_frame( surface->token, frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top,
+                                  IsRectEmpty( &frame ) ? 0 : root_width, IsRectEmpty( &frame ) ? 0 : root_height );
+}
+
+static void ios_release_layer( struct ios_client_surface *surface )
+{
+    void (*release)(unsigned long long);
+
+    if (surface->token) ios_present_svc()->release_surface( surface->token );
+    if (surface->lease && (release = dlsym( RTLD_DEFAULT, "igamecx_ios_layer_release" ))) release( surface->lease );
+    surface->token = surface->lease = 0;
+    surface->committed = FALSE;
+    SetRectEmpty( &surface->frame );
+}
+
+static void ios_client_surface_destroy( struct client_surface *client )
+{
+    ios_release_layer( impl_from_client_surface( client ) );
+}
+
+static void ios_client_surface_detach( struct client_surface *client )
+{
+    ios_release_layer( impl_from_client_surface( client ) );
+}
+
+static void ios_client_surface_update( struct client_surface *client )
+{
+    struct ios_client_surface *surface = impl_from_client_surface( client );
+    UINT width, height;
+
+    if (!surface->token || !client->hwnd) return;
+    ios_client_size( client->hwnd, &width, &height );
+    if (width != surface->width || height != surface->height)
+    {
+        if (ios_present_svc()->resize_surface( surface->token, width, height ))
+            ERR( "the host refused to resize the surface of hwnd %p to %ux%u\n", client->hwnd, width, height );
+        surface->width = width;
+        surface->height = height;
+    }
+    ios_update_frame( surface, client->hwnd );
+}
+
+static void ios_client_surface_present( struct client_surface *client, HDC hdc )
+{
+    struct ios_client_surface *surface = impl_from_client_surface( client );
+
+    if (!surface->token) return;
+    if (!surface->committed)
+    {
+        ios_present_svc()->commit_surface( surface->token, NULL );
+        surface->committed = TRUE;
+    }
+    if (IGX_PRESENTATION_HAS( ios_present_svc(), presented )) ios_present_svc()->presented( surface->token );
+}
 
 static const struct client_surface_funcs ios_client_surface_funcs =
 {
@@ -121,99 +161,91 @@ static const struct client_surface_funcs ios_client_surface_funcs =
     .present = ios_client_surface_present,
 };
 
-struct client_surface *IOS_CreateClientSurface(HWND hwnd, int format, BOOL raw)
+struct client_surface *IOS_CreateClientSurface( HWND hwnd, int format, BOOL raw )
 {
-    struct ios_client_surface *s = client_surface_create(&ios_client_surface_funcs,
-                                                         hwnd, format, raw);
-    if (!s) return NULL;
-    s->hwnd = hwnd;
-    return &s->client;
+    return client_surface_create( &ios_client_surface_funcs, hwnd, format, raw );
 }
 
-static VkResult ios_vulkan_surface_create(struct client_surface *client,
-                                          const struct vulkan_instance *instance, VkSurfaceKHR *handle)
+static VkResult ios_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance,
+                                           VkSurfaceKHR *handle )
 {
-    struct ios_client_surface *surface = CONTAINING_RECORD(client, struct ios_client_surface, client);
-    VkMetalSurfaceCreateInfoEXT create_info_host = {0};
-    void *layer;
+    struct ios_client_surface *surface = impl_from_client_surface( client );
+    VkMetalSurfaceCreateInfoEXT info = { .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
+    void *layer = NULL;
     VkResult res;
 
-    TRACE("%s %p %p\n", debugstr_client_surface(client), instance, handle);
+    TRACE( "%s %p %p\n", debugstr_client_surface( client ), instance, handle );
 
-    if (!(layer = ios_resolve_metal_layer()))
+    if (!instance->p_vkCreateMetalSurfaceEXT) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    ios_release_layer( surface );
+
+    if (ios_present_svc())
     {
-        ERR("No CAMetalLayer available from MetalView yet\n");
+        HWND root = NtUserGetAncestor( client->hwnd, GA_ROOT );
+
+        ios_client_size( client->hwnd, &surface->width, &surface->height );
+        surface->token = ios_present_svc()->prepare_surface( igx_self_slot(),
+                HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ), (UINT_PTR)client->hwnd,
+                (UINT_PTR)(root ? root : client->hwnd), IGX_PRESENT_PIXEL_SIZED, surface->width, surface->height, &layer );
+        if (!surface->token) ERR( "the host refused a surface for hwnd %p\n", client->hwnd );
+    }
+    else layer = ios_view_layer( &surface->lease );
+
+    if (!layer)
+    {
+        ERR( "no CAMetalLayer for hwnd %p\n", client->hwnd );
+        ios_release_layer( surface );
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (!instance->p_vkCreateMetalSurfaceEXT)
+    info.pLayer = layer;
+    if ((res = instance->p_vkCreateMetalSurfaceEXT( instance->host.instance, &info, NULL, handle )))
     {
-        ERR("MoltenVK lacks vkCreateMetalSurfaceEXT\n");
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+        ERR( "vkCreateMetalSurfaceEXT failed, res %d\n", res );
+        ios_release_layer( surface );
     }
-    create_info_host.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
-    create_info_host.pLayer = layer;
-    res = instance->p_vkCreateMetalSurfaceEXT(instance->host.instance, &create_info_host,
-                                              NULL , handle);
-    if (res != VK_SUCCESS)
-    {
-        ERR("vkCreateMetalSurfaceEXT failed res=%d\n", res);
-        return res;
-    }
-
-    surface->layer_lease = ios_layer_lease_acquire("vulkan-surface");
-    {
-        const char *trace = getenv("IGAMECX_STEAM_PRESENT_OWNER_TRACE");
-        if (trace && trace[0] == '1' && !trace[1])
-            fprintf(stderr, "[iGameCX PRESENT-OWNER] pid=%u vk-surface-acquire surface=%p token=%llu hwnd=%p\n",
-                    (unsigned int)getpid(), surface, surface->layer_lease, surface->hwnd);
-    }
-
-    return VK_SUCCESS;
+    else if (surface->token) ios_update_frame( surface, client->hwnd );
+    return res;
 }
 
-static VkBool32 ios_get_physical_device_presentation_support(struct vulkan_physical_device *physical_device,
-                                                             uint32_t index)
+static void ios_vulkan_surface_destroy( struct client_surface *client )
 {
-    TRACE("%p %u\n", physical_device, index);
+    ios_release_layer( impl_from_client_surface( client ) );
+}
+
+static VkBool32 ios_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device, uint32_t index )
+{
     return VK_TRUE;
 }
 
-static void ios_map_instance_extensions(struct vulkan_instance_extensions *extensions)
+static void ios_map_instance_extensions( struct vulkan_instance_extensions *extensions )
 {
     if (extensions->has_VK_KHR_win32_surface) extensions->has_VK_EXT_metal_surface = 1;
     if (extensions->has_VK_EXT_metal_surface) extensions->has_VK_KHR_win32_surface = 1;
 }
 
-static void ios_map_device_extensions(struct vulkan_device_extensions *extensions)
+static void ios_map_device_extensions( struct vulkan_device_extensions *extensions )
 {
 }
 
 static const struct vulkan_driver_funcs ios_vulkan_driver_funcs =
 {
     .p_vulkan_surface_create = ios_vulkan_surface_create,
+    .p_vulkan_surface_destroy = ios_vulkan_surface_destroy,
     .p_get_physical_device_presentation_support = ios_get_physical_device_presentation_support,
     .p_map_instance_extensions = ios_map_instance_extensions,
     .p_map_device_extensions = ios_map_device_extensions,
 };
 
-UINT IOS_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs)
+UINT IOS_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs )
 {
     if (version != WINE_VULKAN_DRIVER_VERSION)
     {
-        ERR("version mismatch, win32u wants %u but driver has %u\n", version, WINE_VULKAN_DRIVER_VERSION);
+        ERR( "version mismatch, win32u wants %u but driver has %u\n", version, WINE_VULKAN_DRIVER_VERSION );
         return STATUS_INVALID_PARAMETER;
     }
+    if (!dlsym( vulkan_handle, "vkCreateMetalSurfaceEXT" ))
     {
-        const char *e = getenv("IGAMECX_HEADLESS_SURFACE");
-        if (e && e[0] == '1' && e[1] == 0)
-        {
-            ERR("IGAMECX_HEADLESS_SURFACE=1: declining metal driver, win32u will use headless nulldrv\n");
-            return STATUS_NOT_IMPLEMENTED;
-        }
-    }
-    if (!dlsym(vulkan_handle, "vkCreateMetalSurfaceEXT"))
-    {
-        ERR("Loaded MoltenVK does not export vkCreateMetalSurfaceEXT\n");
+        ERR( "the Vulkan library has no vkCreateMetalSurfaceEXT\n" );
         return STATUS_NOT_SUPPORTED;
     }
     *driver_funcs = &ios_vulkan_driver_funcs;

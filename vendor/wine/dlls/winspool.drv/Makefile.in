@@ -12,6 +12,7 @@ VER_PRODUCTVERSION      = 5,1,2600,2180
 SOURCES = \
 	cups.c \
 	info.c \
+	pdfprinter.c \
 	winspool.drv.spec \
 	winspool.rc \
 	wspool.c

@@ -586,7 +586,7 @@ UINT WINAPI ImeToAsciiEx( UINT vkey, UINT vsc, BYTE *state, TRANSMSGLIST *msgs, 
     TRACE( "vkey %#x, vsc %#x, state %p, msgs %p, flags %#x, himc %p\n",
            vkey, vsc, state, msgs, flags, himc );
 
-    if (!is_ime_hkl( GetKeyboardLayout( 0 ) )) return 0;
+    if (vkey != VK_PROCESSKEY && !is_ime_hkl( GetKeyboardLayout( 0 ) )) return 0;
 
     if (!(ctx = ImmLockIMC( himc ))) return 0;
     if (!(compstr = ImmLockIMCC( ctx->hCompStr ))) goto done;

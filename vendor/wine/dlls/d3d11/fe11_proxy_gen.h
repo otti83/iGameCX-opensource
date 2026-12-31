@@ -515,27 +515,6 @@ static const ID3D11ClassLinkageVtbl d11thin_linkage_vtbl =
     d11thin_linkage_CreateClassInstance,
 };
 
-static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedResource1(
-        ID3D11Device5 *This,
-        HANDLE hResource,
-        REFIID returnedInterface,
-        void **ppResource)
-{
-    FIXME("%p ID3D11Device5::OpenSharedResource1: unimplemented.\n", This);
-    if (ppResource) *ppResource = NULL;
-    return E_NOTIMPL;
-}
-static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedResourceByName(
-        ID3D11Device5 *This,
-        LPCWSTR lpName,
-        DWORD dwDesiredAccess,
-        REFIID returnedInterface,
-        void **ppResource)
-{
-    FIXME("%p ID3D11Device5::OpenSharedResourceByName: unimplemented.\n", This);
-    if (ppResource) *ppResource = NULL;
-    return E_NOTIMPL;
-}
 static void STDMETHODCALLTYPE d11thin_device5_WriteToSubresource(
         ID3D11Device5 *This,
         ID3D11Resource *dst_resource,
@@ -571,16 +550,6 @@ static void STDMETHODCALLTYPE d11thin_device5_UnregisterDeviceRemoved(
         DWORD cookie)
 {
     FIXME("%p ID3D11Device5::UnregisterDeviceRemoved: unimplemented.\n", This);
-}
-static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedFence(
-        ID3D11Device5 *This,
-        HANDLE handle,
-        REFIID iid,
-        void **fence)
-{
-    FIXME("%p ID3D11Device5::OpenSharedFence: unimplemented.\n", This);
-    if (fence) *fence = NULL;
-    return E_NOTIMPL;
 }
 
 static const ID3D11Device5Vtbl d11thin_device5_vtbl =

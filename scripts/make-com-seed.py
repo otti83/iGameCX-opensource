@@ -16,7 +16,9 @@ SKIP_PROGIDS = {'msxml2.domdocument', 'msxml.domdocument'}
 SKIP_EXTENSIONS = {'.exe', '.sys'}
 DEFAULTS_END = ';; above: only where the prefix has no value'
 ROOT_KEYS = {'software': 'Software', 'system': 'System'}
-INF_SECTIONS = ('[DirectX]', '[MCI]', '[Fonts]', '[VCRuntime.ntamd64]', '[VCRuntime.ntx86]')
+INF_SECTIONS = ('[DirectX]', '[MCI]', '[Fonts]', '[VCRuntime.ntamd64]', '[VCRuntime.ntarm64]', '[VCRuntime.ntx86]')
+NO_PROGRAM = ('hh.exe', 'infdefaultinstall.exe')
+SHOWN_BY_APP = ('wordpad.exe',)
 
 
 def die(message):
@@ -260,6 +262,19 @@ def reg_text(keys):
 
 
 
+def class_line(line):
+    """a line of [Classes] (file types, web addresses) with its key under HKLM, None for a program that is not there"""
+    command = '\\command,' in line
+    if 'Windows Media Player' in line or command and (line.startswith('HKCR,wrifile') or any(program in line.lower() for program in NO_PROGRAM)):
+        return None
+    if command and any(program in line.lower() for program in SHOWN_BY_APP):
+        if '\\open\\' not in line:
+            return None
+        line = line.split(',,2,')[0] + ',,2,"""%11%\\winebrowser.exe"" ""%1"""'
+    return 'HKLM,Software\\Classes\\' + line[len('HKCR,'):]
+
+
+
 def wine_inf(registry, defaults, modules=None):
     inf = (ROOT / 'vendor/wine/loader/wine.inf.in').read_text(encoding='utf-8')
     nt = 'Software\\Microsoft\\Windows NT\\CurrentVersion'
@@ -268,16 +283,21 @@ def wine_inf(registry, defaults, modules=None):
     entries = []
     kept = set()                         # FLG_ADDREG_NOCLOBBER: a value that is there already stays
     section = None
+    dirs.update({'%10%': 'C:\\windows', '%11%': 'C:\\windows\\system32', '%16422%': 'C:\\Program Files'})
     for line in inf.split('\n'):
         line = line.strip()
+        if section == '[Classes]' and line.startswith('HKCR,'):
+            line = class_line(line)
+            if not line:
+                continue
         if line.startswith('['):
             section = line
-        elif section in INF_SECTIONS and line.startswith('HKLM,'):
+        elif (section in INF_SECTIONS or section == '[Classes]') and line.startswith('HKLM,'):
             fields = [f.strip() for f in re.findall(r'(?:"[^"]*"|[^,])*(?:,|$)', line)]
             fields = [f.rstrip(',').strip() for f in fields]
             while fields and not fields[-1]:
                 fields.pop()
-            fields = [f[1:-1] if len(f) > 1 and f[0] == f[-1] == '"' else f for f in fields]
+            fields = [f[1:-1].replace('""', '"') if len(f) > 1 and f[0] == f[-1] == '"' else f for f in fields]
             for i, f in enumerate(fields):
                 for key, value in {**{'%' + k + '%': v for k, v in strings.items()}, **dirs}.items():
                     f = f.replace(key, value)
@@ -303,6 +323,13 @@ def wine_inf(registry, defaults, modules=None):
             if match:
                 key = {'drivers32': 'Drivers32', 'mci': 'MCI'}[match.group(1)]
                 entries.append(((nt + '\\' + key).split('\\'), match.group(2), '"%s"' % match.group(3)))
+    show = '"%s"' % quote('"C:\\windows\\system32\\winebrowser.exe" "%1"')
+    for path, values in registry.keys.values():
+        if path[-1].lower() == 'command' and 'iexplore.exe' in values.get('', ('', ''))[1].lower():
+            values[''] = ('', show)
+    for key, value in (('.bmp', '"Paint.Picture"'), ('Paint.Picture\\shell\\open\\command', show)):
+        entries.append((('Software\\Classes\\' + key).split('\\'), '', value))
+        kept.add((('Software\\Classes\\' + key).lower(), ''))
     if modules is not None:
         entries = [e for e in entries if not (e[2] and re.search(r'\.(dll|acm|drv)"$', e[2])
                                               and e[0][-1] in ('Drivers32', 'MCI32', 'MCI') and e[2][1:-1].lower() not in modules)]
@@ -316,6 +343,37 @@ def wine_inf(registry, defaults, modules=None):
             else:
                 target.set(view_path(path, wow), name, text)
     return len(entries)
+
+
+
+def wine_mono(registry):
+    """What the support package of Wine Mono (support/winemono-support.msi) writes, so that programs and launchers that look
+    for the .NET Framework or XNA 4.0 before they start find what share the app ships (stage-runtime.sh, wine/mono).
+    Its placeholder files under C:\\windows\\Microsoft.NET are not made."""
+    ndp = 'Software\\Microsoft\\NET Framework Setup\\NDP\\'
+    one = 'dword:00000001'
+    def versions(wow):
+        net2 = '2.2.50727.4927' if wow else '2.2.50727.5420'
+        keys = [('v2.0.50727', {'Install': one, 'SP': 'dword:00000002', 'Version': net2}),
+                ('v3.0', {'Install': one, 'SP': 'dword:00000002', 'Version': '3.0.30729.4926'}),
+                ('v3.0\\Setup', {'InstallSuccess': one}),
+                ('v3.5', {'Install': one, 'SP': one, 'Version': '3.5.30729.4926'})]
+        for profile in ('v4\\Client', 'v4\\Full'):
+            keys.append((profile, {'Install': one, 'Release': 'dword:%08x' % 533320, 'Version': '4.7.03190',
+                                   'TargetVersion': '4.0.0', 'Servicing': 'dword:00000000'}))
+        return keys
+    for wow in (False, True):
+        entries = [(ndp + key, values) for key, values in versions(wow)]
+        root = 'C:\\windows\\Microsoft.NET\\Framework%s\\' % ('' if wow else '64')
+        framework = 'Software\\Microsoft\\.NETFramework'
+        entries += [(framework, {'InstallRoot': root}),
+                    (framework + '\\policy\\v2.0', {'50727': '50727-50727'}),
+                    (framework + '\\policy\\v4.0', {'30319': '30319-30319'}),
+                    ('Software\\Microsoft\\XNA\\Framework\\v4.0', {'Installed': one})]
+        for key, values in entries:
+            for name, value in values.items():
+                text = value if value.startswith('dword:') else '"%s"' % quote(value)
+                registry.set(view_path(key.split('\\'), wow), name, text)
 
 
 
@@ -411,6 +469,7 @@ def generate(wine):
         for name, text in values.values():
             registry.set(path, name, text)
     wine_inf(registry, defaults, {p.name.lower() for p in (wine / 'i386-windows').iterdir()})
+    wine_mono(registry)
     return registry, defaults, counts
 
 

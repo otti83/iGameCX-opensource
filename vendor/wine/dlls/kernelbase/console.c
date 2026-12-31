@@ -35,6 +35,7 @@
 #include "winnls.h"
 #include "winerror.h"
 #include "wincon.h"
+#include "mmsystem.h"
 #include "winternl.h"
 #include "wine/condrv.h"
 #include "wine/exception.h"
@@ -401,6 +402,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH AttachConsole( DWORD pid )
 }
 
 
+static BOOL is_graphics_program( HMODULE mod );
+
 static BOOL alloc_console( BOOL headless )
 {
     SECURITY_ATTRIBUTES inheritable_attr = { sizeof(inheritable_attr), NULL, TRUE };
@@ -410,7 +413,6 @@ static BOOL alloc_console( BOOL headless )
     WCHAR buffer[1024], cmd[256], conhost_path[MAX_PATH];
     PROCESS_INFORMATION pi;
     SIZE_T size;
-    void *redir;
     BOOL ret;
 
     TRACE("()\n");
@@ -471,10 +473,8 @@ static BOOL alloc_console( BOOL headless )
     swprintf( conhost_path, ARRAY_SIZE(conhost_path), L"%s\\conhost.exe", system_dir );
     swprintf( cmd, ARRAY_SIZE(cmd),  L"\"%s\" --server 0x%x", conhost_path, condrv_handle( server ));
     if (headless) wcscat( cmd, L" --headless" );
-    Wow64DisableWow64FsRedirection( &redir );
     ret = CreateProcessW( conhost_path, cmd, NULL, NULL, TRUE, DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
                           NULL, system_dir, &console_si.StartupInfo, &pi );
-    Wow64RevertWow64FsRedirection( redir );
 
     if (!ret || !create_console_connection( console)) goto error;
     if (!init_console_std_handles( !(app_si.dwFlags & STARTF_USESTDHANDLES) )) goto error;
@@ -504,6 +504,14 @@ error:
  */
 BOOL WINAPI AllocConsole(void)
 {
+    HMODULE mod = GetModuleHandleW( NULL );
+
+    if (!RtlGetCurrentPeb()->ProcessParameters->ConsoleHandle && is_graphics_program( mod ) &&
+        RtlImageNtHeader( mod )->OptionalHeader.Subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    {
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
     return alloc_console( FALSE );
 }
 
@@ -2189,14 +2197,84 @@ BOOL WINAPI FlushConsoleInputBuffer( HANDLE handle )
 }
 
 
+static BOOL play_tone( DWORD frequency, DWORD duration )
+{
+    static RTL_CRITICAL_SECTION tone_section = { NULL, -1, 0, 0, 0, 0 };
+    static MMRESULT (WINAPI *pwaveOutOpen)( HWAVEOUT *, UINT, const WAVEFORMATEX *, DWORD_PTR, DWORD_PTR, DWORD );
+    static MMRESULT (WINAPI *pwaveOutPrepareHeader)( HWAVEOUT, WAVEHDR *, UINT );
+    static MMRESULT (WINAPI *pwaveOutUnprepareHeader)( HWAVEOUT, WAVEHDR *, UINT );
+    static MMRESULT (WINAPI *pwaveOutWrite)( HWAVEOUT, WAVEHDR *, UINT );
+    static HWAVEOUT device;
+    static HANDLE event;
+    static BOOL tried;
+    enum { RATE = 22050, FADE = RATE / 200 };
+    DWORD i, count = MulDiv( min( duration, 60000 ), RATE, 1000 );
+    unsigned int phase = 0, step = MulDiv( 0x10000, min( frequency, RATE / 2 ), RATE );
+    WAVEHDR header;
+    short *data;
+    BOOL ret = FALSE;
+
+    if (!count) return TRUE;
+    RtlEnterCriticalSection( &tone_section );
+    if (!tried)
+    {
+        const WAVEFORMATEX format = { WAVE_FORMAT_PCM, 1, RATE, RATE * sizeof(*data), sizeof(*data), 16, 0 };
+        HMODULE winmm = LoadLibraryW( L"winmm.dll" );
+
+        tried = TRUE;
+        if (winmm)
+        {
+            pwaveOutOpen = (void *)GetProcAddress( winmm, "waveOutOpen" );
+            pwaveOutPrepareHeader = (void *)GetProcAddress( winmm, "waveOutPrepareHeader" );
+            pwaveOutUnprepareHeader = (void *)GetProcAddress( winmm, "waveOutUnprepareHeader" );
+            pwaveOutWrite = (void *)GetProcAddress( winmm, "waveOutWrite" );
+            event = CreateEventW( NULL, FALSE, FALSE, NULL );
+            if (!pwaveOutOpen || pwaveOutOpen( &device, WAVE_MAPPER, &format, (DWORD_PTR)event, 0, CALLBACK_EVENT )) device = NULL;
+        }
+    }
+    if (device && (data = HeapAlloc( GetProcessHeap(), 0, count * sizeof(*data) )))
+    {
+        int level = 0;
+        for (i = 0; i < count; i++, phase += step)
+        {
+            int target = (phase & 0x8000) ? -5000 : 5000;
+            if (i < FADE) target = target * (int)i / FADE;
+            if (count - i < FADE) target = target * (int)(count - i) / FADE;
+            level += (target - level) / 3;
+            data[i] = level;
+        }
+        memset( &header, 0, sizeof(header) );
+        header.lpData = (char *)data;
+        header.dwBufferLength = count * sizeof(*data);
+        if (!pwaveOutPrepareHeader( device, &header, sizeof(header) ))
+        {
+            if (!pwaveOutWrite( device, &header, sizeof(header) ))
+            {
+                ULONGLONG end = GetTickCount64() + duration + 2000;
+                while (!(header.dwFlags & WHDR_DONE) && GetTickCount64() < end) WaitForSingleObject( event, 50 );
+                ret = TRUE;
+            }
+            if (!(header.dwFlags & WHDR_DONE)) data = NULL;
+            else pwaveOutUnprepareHeader( device, &header, sizeof(header) );
+        }
+        if (data) HeapFree( GetProcessHeap(), 0, data );
+    }
+    RtlLeaveCriticalSection( &tone_section );
+    return ret;
+}
+
+
 /***********************************************************************
  *           Beep   (kernelbase.@)
  */
 BOOL WINAPI Beep( DWORD frequency, DWORD duration )
 {
-    /* FIXME: we should not require a console to be attached */
-    console_ioctl( RtlGetCurrentPeb()->ProcessParameters->ConsoleHandle,
-                   IOCTL_CONDRV_BEEP, NULL, 0, NULL, 0, NULL );
+    if (frequency < 37 || frequency > 32767)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!play_tone( frequency, duration )) Sleep( duration );
     return TRUE;
 }
 
@@ -2211,7 +2289,6 @@ static HANDLE create_pseudo_console( COORD size, HANDLE input, HANDLE output, HA
     HANDLE inherit[2];
     STARTUPINFOEXW si;
     SIZE_T attr_size;
-    void *redir;
     BOOL res;
 
     if (!(server = create_console_server())) return NULL;
@@ -2257,11 +2334,9 @@ static HANDLE create_pseudo_console( COORD size, HANDLE input, HANDLE output, HA
         swprintf( cmd, ARRAY_SIZE(cmd), L"\"%s\" --unix --width %u --height %u --server 0x%x",
                   conhost_path, size.X, size.Y, server );
     }
-    Wow64DisableWow64FsRedirection( &redir );
     res = CreateProcessW( conhost_path, cmd, NULL, NULL, TRUE, DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
                           NULL, system_dir, &si.StartupInfo, &pi );
     HeapFree( GetProcessHeap(), 0, si.lpAttributeList );
-    Wow64RevertWow64FsRedirection( redir );
     NtClose( server );
     if (!res)
     {
@@ -2349,6 +2424,39 @@ HRESULT WINAPI ResizePseudoConsole( HPCON handle, COORD size )
     return S_OK;
 }
 
+BOOL no_console_window;
+
+static BOOL is_graphics_program( HMODULE mod )
+{
+    static const char * const names[] =
+    {
+        "ddraw.", "d3d8.", "d3d9.", "d3d10", "d3d11.", "d3d12.", "dxgi.", "opengl32.", "vulkan-1.", "libegl.", "libglesv2.",
+        "sdl.", "sdl2", "libsdl", "sdl3", "glfw", "libglfw", "raylib", "libraylib", "sfml-window", "allegro", "liballegro", "love.",
+        "unityplayer.", "gameassembly."
+    };
+    const IMAGE_IMPORT_DESCRIPTOR *descr;
+    const IMAGE_DELAYLOAD_DESCRIPTOR *delay;
+    DWORD i, size;
+
+    if ((descr = RtlImageDirectoryEntryToData( mod, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size )))
+        for (; descr->Name && descr->FirstThunk; descr++)
+            for (i = 0; i < ARRAY_SIZE(names); i++)
+                if (!strnicmp( (char *)mod + descr->Name, names[i], strlen(names[i]) )) return TRUE;
+    if ((delay = RtlImageDirectoryEntryToData( mod, TRUE, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size )))
+        for (; delay->DllNameRVA && delay->Attributes.RvaBased; delay++)
+            for (i = 0; i < ARRAY_SIZE(names); i++)
+                if (!strnicmp( (char *)mod + delay->DllNameRVA, names[i], strlen(names[i]) )) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_unseen_console( const RTL_USER_PROCESS_PARAMETERS *params )
+{
+    if ((params->dwFlags & STARTF_USESHOWWINDOW) && !params->wShowWindow ) return TRUE;
+    if (!(params->dwFlags & STARTF_USESTDHANDLES)) return FALSE;
+    return GetFileType( params->hStdOutput ) != FILE_TYPE_CHAR && params->hStdOutput &&
+           GetFileType( params->hStdError ) != FILE_TYPE_CHAR && params->hStdError;
+}
+
 static BOOL is_tty_handle( HANDLE handle )
 {
     return ((UINT_PTR)handle & 3) == 1;
@@ -2397,11 +2505,14 @@ void init_console( void )
     else if (params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
              params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW)
     {
-        BOOL no_window = params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW;
         HMODULE mod = GetModuleHandleW( NULL );
+        BOOL no_window = params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW;
         params->ConsoleHandle = NULL;
         if (RtlImageNtHeader( mod )->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
-            alloc_console( no_window );
+        {
+            no_console_window = no_window || is_graphics_program( mod ) || is_unseen_console( params );
+            if (!no_console_window) alloc_console( FALSE );
+        }
     }
     else if (params->ConsoleHandle && params->ConsoleHandle != CONSOLE_HANDLE_SHELL_NO_WINDOW)
     {

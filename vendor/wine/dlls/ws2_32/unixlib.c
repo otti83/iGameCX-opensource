@@ -1261,17 +1261,17 @@ static NTSTATUS wow64_unix_gethostbyaddr( void *args )
     NTSTATUS status;
     struct gethostbyaddr_params params =
     {
-        ULongToPtr( params32->addr ),
+        igamecx_guest_to_host32( params32->addr ),
         params32->len,
         params32->family,
         NULL,
-        ULongToPtr(params32->size)
+        igamecx_guest_to_host32( params32->size )
     };
 
     if (!(params.host = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_gethostbyaddr( &params );
     if (!status)
-        status = put_hostent32( params.host, ULongToPtr(params32->host), ULongToPtr(params32->size) );
+        status = put_hostent32( params.host, igamecx_guest_to_host32( params32->host ), igamecx_guest_to_host32( params32->size ) );
     free( params.host );
     return status;
 }
@@ -1289,15 +1289,15 @@ static NTSTATUS wow64_unix_gethostbyname( void *args )
     NTSTATUS status;
     struct gethostbyname_params params =
     {
-        ULongToPtr( params32->name ),
+        igamecx_guest_to_host32( params32->name ),
         NULL,
-        ULongToPtr(params32->size)
+        igamecx_guest_to_host32( params32->size )
     };
 
     if (!(params.host = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_gethostbyname( &params );
     if (!status)
-        status = put_hostent32( params.host, ULongToPtr(params32->host), ULongToPtr(params32->size) );
+        status = put_hostent32( params.host, igamecx_guest_to_host32( params32->host ), igamecx_guest_to_host32( params32->size ) );
     free( params.host );
     return status;
 }
@@ -1311,7 +1311,7 @@ static NTSTATUS wow64_unix_gethostname( void *args )
         unsigned int size;
     } const *params32 = args;
 
-    struct gethostname_params params = { ULongToPtr(params32->name), params32->size };
+    struct gethostname_params params = { igamecx_guest_to_host32( params32->name ), params32->size };
 
     if (!unix_gethostname( &params )) return 0;
     return errno_from_unix( errno );
@@ -1333,11 +1333,11 @@ static NTSTATUS wow64_unix_getnameinfo( void *args )
 
     struct getnameinfo_params params =
     {
-        ULongToPtr( params32->addr ),
+        igamecx_guest_to_host32( params32->addr ),
         params32->addr_len,
-        ULongToPtr( params32->host ),
+        igamecx_guest_to_host32( params32->host ),
         params32->host_len,
-        ULongToPtr( params32->serv ),
+        igamecx_guest_to_host32( params32->serv ),
         params32->serv_len,
         params32->flags
     };

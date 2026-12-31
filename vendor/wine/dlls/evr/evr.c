@@ -66,6 +66,7 @@ static void evr_uninitialize(struct evr *filter)
 
     if (filter->presenter)
     {
+        IMFVideoPresenter_ProcessMessage(filter->presenter, MFVP_MESSAGE_ENDSTREAMING, 0);
         IMFVideoPresenter_Release(filter->presenter);
         filter->presenter = NULL;
     }

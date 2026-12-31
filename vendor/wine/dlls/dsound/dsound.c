@@ -196,9 +196,11 @@ static void DirectSoundDevice_destroy(DirectSoundDevice *device)
         InterlockedExchange(&device->terminated, TRUE);
         SetEvent(device->sleepev);
         if (device->thread) {
-            WaitForSingleObject(device->thread, INFINITE);
+            HANDLE handles[] = {device->thread_done, device->thread};
+            WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE);
             CloseHandle(device->thread);
         }
+        if (device->thread_done) CloseHandle(device->thread_done);
         if (device->mta_cookie)
             CoDecrementMTAUsage(device->mta_cookie);
 
@@ -314,6 +316,7 @@ static HRESULT DirectSoundDevice_Initialize(DirectSoundDevice ** ppDevice, LPCGU
 
     ZeroMemory(&device->volpan, sizeof(device->volpan));
 
+    device->thread_done = CreateEventW(0, 0, 0, 0);
     device->thread = CreateThread(0, 0, DSOUND_mixthread, device, 0, 0);
     SetThreadPriority(device->thread, THREAD_PRIORITY_TIME_CRITICAL);
 

@@ -833,7 +833,7 @@ static void WCMD_show_prompt(void)
 	  *q++ = '(';
 	  break;
 	case 'D':
-	  GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, NULL, NULL, q, MAX_PATH - (q - out_string));
+	  WCMD_date_string(q, MAX_PATH - (q - out_string));
 	  while (*q) q++;
 	  break;
 	case 'E':
@@ -873,7 +873,7 @@ static void WCMD_show_prompt(void)
 	  *q++ = ' ';
 	  break;
 	case 'T':
-	  GetTimeFormatW(LOCALE_USER_DEFAULT, 0, NULL, NULL, q, MAX_PATH);
+	  WCMD_time_string(q, MAX_PATH - (q - out_string));
 	  while (*q) q++;
 	  break;
         case 'V':
@@ -1034,11 +1034,9 @@ static WCHAR *WCMD_expand_envvar(WCHAR *start)
         if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, thisVar, -1, L"ERRORLEVEL", -1) == CSTR_EQUAL)
             len = wsprintfW(thisVarContents, L"%d", errorlevel);
         else if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, thisVar, -1, L"DATE", -1) == CSTR_EQUAL)
-            len = GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, NULL,
-                                 NULL, thisVarContents, ARRAY_SIZE(thisVarContents));
+            len = WCMD_date_string(thisVarContents, ARRAY_SIZE(thisVarContents));
         else if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, thisVar, -1, L"TIME", -1) == CSTR_EQUAL)
-            len = GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, NULL,
-                                 NULL, thisVarContents, ARRAY_SIZE(thisVarContents));
+            len = WCMD_time_string(thisVarContents, ARRAY_SIZE(thisVarContents));
         else if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, thisVar, -1, L"CD", -1) == CSTR_EQUAL)
             len = GetCurrentDirectoryW(ARRAY_SIZE(thisVarContents), thisVarContents);
         else if (CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE | SORT_STRINGSORT, thisVar, -1, L"RANDOM", -1) == CSTR_EQUAL)
@@ -2481,6 +2479,9 @@ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
         break;
     case WCMD_COLOR:
         return_code = WCMD_color();
+        break;
+    case WCMD_MODE:
+        return_code = WCMD_mode(parms_start);
         break;
     case WCMD_FTYPE:
         return_code = WCMD_assoc(parms_start, FALSE);
@@ -4406,6 +4407,76 @@ static RETURN_CODE for_control_execute_from_FILE(CMD_FOR_CONTROL *for_ctrl, FILE
     return return_code;
 }
 
+static BOOL is_showing_command(const CMD_NODE *node)
+{
+    static const WCHAR *const names[] = {L"ASSOC", L"DIR", L"ECHO", L"FTYPE", L"TYPE", L"VER", L"VOL"};
+    struct search_command sc;
+    unsigned i;
+
+    if (node->op != CMD_SINGLE) return FALSE;
+    search_command(node->command, &sc, TRUE);
+    if (sc.cmd_index > WCMD_EXIT) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcscmp(inbuilt[sc.cmd_index], names[i])) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_one_program(const CMD_NODE *node)
+{
+    struct search_command sc;
+
+    return node->op == CMD_SINGLE && search_command(node->command, &sc, TRUE) == NO_ERROR &&
+           sc.cmd_index > WCMD_EXIT && !sc.is_command_file;
+}
+
+static BOOL execute_into_file(CMD_NODE *node, WCHAR *name)
+{
+    static SECURITY_ATTRIBUTES sa = {.nLength = sizeof(sa), .bInheritHandle = TRUE};
+    HANDLE output, saved_output = GetStdHandle(STD_OUTPUT_HANDLE);
+    RETURN_CODE saved_errorlevel = errorlevel;
+    BOOL saved_echo = echo_mode;
+    WCHAR dir[MAX_PATH];
+
+    if (!GetTempPathW(ARRAY_SIZE(dir), dir) || !GetTempFileNameW(dir, L"cmd", 0, name)) return FALSE;
+    output = CreateFileW(name, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (output == INVALID_HANDLE_VALUE)
+    {
+        DeleteFileW(name);
+        return FALSE;
+    }
+    WCMD_output_flush();
+    SetStdHandle(STD_OUTPUT_HANDLE, output);
+    echo_mode = FALSE;
+    node_execute(node);
+    WCMD_output_flush();
+    echo_mode = saved_echo;
+    errorlevel = saved_errorlevel;
+    SetStdHandle(STD_OUTPUT_HANDLE, saved_output);
+    CloseHandle(output);
+    return TRUE;
+}
+
+static FILE *read_command_output(WCHAR *command)
+{
+    struct batch_context own = {{0}}, *saved_context = context;
+    WCHAR name[MAX_PATH];
+    CMD_NODE *node = NULL;
+    enum read_parse_line status;
+    FILE *file = NULL;
+
+    if (wcspbrk(command, L"%!")) return NULL;
+    own.split_command.command = command;
+    own.prev_context = context;
+    context = &own;
+    status = WCMD_ReadAndParseLine(&node);
+    context = saved_context;
+    if (status != RPL_SUCCESS || !node) return NULL;
+    if ((node->op == CMD_PIPE || is_one_program(node) || is_showing_command(node)) && execute_into_file(node, name) &&
+        !(file = _wfopen(name, L"rtD,ccs=unicode")))
+        DeleteFileW(name);
+    node_dispose_tree(node);
+    return file;
+}
+
 static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NODE *node)
 {
     RETURN_CODE return_code = NO_ERROR;
@@ -4431,12 +4502,15 @@ static RETURN_CODE for_control_execute_fileset(CMD_FOR_CONTROL *for_ctrl, CMD_NO
     }
     else if (args[0] == (for_ctrl->use_backq ? L'`' : L'\'') && match_ending_delim(args))
     {
-        WCHAR  temp_cmd[MAX_PATH];
-
         args++;
-        wsprintfW(temp_cmd, L"CMD.EXE /C %s", args);
-        TRACE("Reading output of '%s'\n", wine_dbgstr_w(temp_cmd));
-        input = _wpopen(temp_cmd, L"rt,ccs=unicode");
+        TRACE("Reading output of '%s'\n", wine_dbgstr_w(args));
+        if ((input = read_command_output(args)))
+        {
+            return_code = for_control_execute_from_FILE(for_ctrl, input, node);
+            fclose(input);
+            return return_code;
+        }
+        input = _wpopen(args, L"rt,ccs=unicode");
         if (!input)
         {
             WCMD_print_error();
@@ -4728,6 +4802,29 @@ static RETURN_CODE handle_pipe_command(CMD_NODE *node)
     HANDLE read_pipe, write_pipe;
     HANDLE saved_output;
     RETURN_CODE return_code;
+    WCHAR name[MAX_PATH];
+
+    if (is_showing_command(node->left) && execute_into_file(node->left, name))
+    {
+        HANDLE saved_input = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD exit_code = 255;
+
+        read_pipe = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, OPEN_EXISTING,
+                                FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        SetStdHandle(STD_INPUT_HANDLE, read_pipe);
+        return_code = spawn_pipe_sub_command(node->right, &rhs_child);
+        SetStdHandle(STD_INPUT_HANDLE, saved_input);
+        CloseHandle(read_pipe);
+        if (return_code == RETURN_CODE_CANT_LAUNCH && context) ExitProcess(255);
+        if (return_code == NO_ERROR)
+        {
+            WaitForSingleObject(rhs_child, INFINITE);
+            GetExitCodeProcess(rhs_child, &exit_code);
+            return_code = exit_code;
+            CloseHandle(rhs_child);
+        }
+        return errorlevel = return_code;
+    }
 
     if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0))
         return ERROR_INVALID_FUNCTION;

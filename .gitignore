@@ -1,4 +1,5 @@
 /.local/
+/vendor/sdl12-blit/build-*/
 /vendor/freetype/
 /vendor/wine/build-*/
 /vendor/gnutls-deps/src-*/

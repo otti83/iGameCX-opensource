@@ -612,9 +612,9 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock1(ID2D1Facto
 static HRESULT STDMETHODCALLTYPE d2d_factory_CreateGdiMetafile(ID2D1Factory7 *iface,
         IStream *stream, ID2D1GdiMetafile **metafile)
 {
-    FIXME("iface %p, stream %p, metafile %p stub!\n", iface, stream, metafile);
+    TRACE("iface %p, stream %p, metafile %p.\n", iface, stream, metafile);
 
-    return E_NOTIMPL;
+    return d2d_gdi_metafile_create((ID2D1Factory *)iface, stream, metafile);
 }
 
 static HRESULT parse_effect_get_next_xml_node(IXmlReader *reader, XmlNodeType expected_type,

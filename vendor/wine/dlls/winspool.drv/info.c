@@ -955,7 +955,7 @@ static HANDLE get_opened_printer_entry(LPWSTR name, LPPRINTER_DEFAULTSW pDefault
     LPCWSTR printername;
     UINT_PTR handle;
 
-    if ((backend == NULL)  && !load_backend()) return NULL;
+    if (!is_pdf_printer( name ) && (backend == NULL) && !load_backend()) return NULL;
 
     servername = get_servername_from_name(name);
     if (servername) {
@@ -1011,7 +1011,7 @@ static HANDLE get_opened_printer_entry(LPWSTR name, LPPRINTER_DEFAULTSW pDefault
     }
 
     /* get a printer handle from the backend */
-    if (! backend->fpOpenPrinter(name, &printer->backend_printer, pDefault)) {
+    if (!is_pdf_printer( name ) && !backend->fpOpenPrinter(name, &printer->backend_printer, pDefault)) {
         handle = 0;
         goto end;
     }
@@ -1125,6 +1125,7 @@ void WINSPOOL_LoadSystemPrinters(void)
     old_printer_check( FALSE );
     init_unix_printers();
     old_printer_check( TRUE );
+    add_pdf_printer();
 
     ReleaseMutex( init_mutex );
     return;
@@ -1746,6 +1747,8 @@ INT WINAPI DeviceCapabilitiesW(LPCWSTR pDevice, LPCWSTR pPort,
     TRACE("%s,%s,%u,%p,%p\n", debugstr_w(pDevice), debugstr_w(pPort), fwCapability,
           pOutput, pDevMode);
 
+    if (is_pdf_printer( pDevice )) return pdf_device_capabilities( fwCapability, pOutput, pDevMode );
+
     if (!(config = get_config_module(pDevice, TRUE))) {
         WARN("Could not load config module for %s\n", debugstr_w(pDevice));
         return 0;
@@ -1833,6 +1836,8 @@ LONG WINAPI DocumentPropertiesW(HWND hWnd, HANDLE hPrinter,
         ERR("no device name\n");
         return -1;
     }
+
+    if (is_pdf_printer( device )) return pdf_document_properties( pDevModeOutput, pDevModeInput, fMode );
 
     dp.dph.cbSize = sizeof(dp.dph);
     dp.dph.Reserved = 0;
@@ -4549,6 +4554,8 @@ BOOL WINAPI GetPrinterDriverW(HANDLE hPrinter, LPWSTR pEnvironment,
         SetLastError(ERROR_INVALID_LEVEL);
         return FALSE;
     }
+
+    if (is_pdf_printer( name )) return pdf_get_driver( Level, pDriverInfo, cbBuf, pcbNeeded );
 
     env = validate_envW(pEnvironment);
     if (!env) return FALSE;     /* SetLastError() is in validate_envW */

@@ -3157,8 +3157,9 @@ static BOOL init_vk_funcs(struct dxgi_vk_funcs *dxgi, VkInstance vk_instance, Vk
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
 
-    dxgi->vulkan_module = LoadLibraryA("vulkan-1.dll");
-    if (!(vkGetInstanceProcAddr = (void *)GetProcAddress(dxgi->vulkan_module, "vkGetInstanceProcAddr")))
+    dxgi->vulkan_module = NULL;
+    vkGetInstanceProcAddr = NULL;
+    if (!vkGetInstanceProcAddr)
     {
         ERR_(winediag)("Failed to load Vulkan.\n");
         return FALSE;

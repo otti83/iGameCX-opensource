@@ -204,12 +204,28 @@ struct media_engine
                 struct color backcolor;
             } cb;
         } d3d11;
+        struct
+        {
+            ID3D11VideoProcessorEnumerator *enumerator;
+            ID3D11VideoProcessor *processor;
+            SIZE in, out;
+        } converter;
     } video_frame;
     CRITICAL_SECTION cs;
 };
 
+static void media_engine_release_converter(struct media_engine *engine)
+{
+    if (engine->video_frame.converter.processor)
+        ID3D11VideoProcessor_Release(engine->video_frame.converter.processor);
+    if (engine->video_frame.converter.enumerator)
+        ID3D11VideoProcessorEnumerator_Release(engine->video_frame.converter.enumerator);
+    memset(&engine->video_frame.converter, 0, sizeof(engine->video_frame.converter));
+}
+
 static void media_engine_release_video_frame_resources(struct media_engine *engine)
 {
+    media_engine_release_converter(engine);
     if (engine->video_frame.d3d11.vb)
         ID3D11Buffer_Release(engine->video_frame.d3d11.vb);
     if (engine->video_frame.d3d11.ps_cb)
@@ -2623,6 +2639,11 @@ static HRESULT media_engine_transfer_d3d11(struct media_engine *engine, ID3D11Te
 
     ID3D11Texture2D_GetDesc(src_texture, &src_desc);
     ID3D11Texture2D_GetDesc(dst_texture, &dst_desc);
+    if (src_desc.Format != dst_desc.Format)
+    {
+        ID3D11Texture2D_Release(src_texture);
+        return MF_E_INVALIDMEDIATYPE;
+    }
 
     src_box.left = src_rect->left * src_desc.Width;
     src_box.top = src_rect->top * src_desc.Height;
@@ -2804,6 +2825,134 @@ done:
     return hr;
 }
 
+static BOOL is_video_texture_format(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016
+            || format == DXGI_FORMAT_YUY2;
+}
+
+static HRESULT media_engine_convert_d3d11(struct media_engine *engine, ID3D11Texture2D *dst_texture,
+        const MFVideoNormalizedRect *src_rect, const RECT *dst_rect, const MFARGB *color)
+{
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE};
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc = {0};
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_desc = {0};
+    ID3D11VideoProcessorOutputView *output = NULL;
+    ID3D11VideoProcessorInputView *input = NULL;
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE space = {0};
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {TRUE};
+    ID3D11VideoContext *video_context = NULL;
+    ID3D11VideoDevice *video_device = NULL;
+    D3D11_TEXTURE2D_DESC src_desc, dst_desc;
+    ID3D11Texture2D *src_texture = NULL;
+    D3D11_VIDEO_COLOR background = {0};
+    ID3D11DeviceContext *context = NULL;
+    ID3D11Device *device;
+    UINT subresource = 0;
+    IMFSample *sample;
+    RECT src, dst;
+    HRESULT hr;
+
+    if (FAILED(hr = media_engine_lock_d3d_device(engine, &device)))
+        return hr;
+    ID3D11Device_GetImmediateContext(device, &context);
+
+    if (engine->device_manager)
+    {
+        if (!video_frame_sink_get_sample(engine->presentation.frame_sink, &sample))
+        {
+            hr = MF_E_UNEXPECTED;
+            goto done;
+        }
+        hr = get_d3d11_resource_from_sample(sample, &src_texture, &subresource);
+        IMFSample_Release(sample);
+        if (FAILED(hr)) goto done;
+    }
+    else
+    {
+        if (FAILED(hr = media_engine_create_d3d11_video_frame_resources(engine, device))) goto done;
+        media_engine_update_d3d11_frame_surface(context, engine);
+        src_texture = engine->video_frame.d3d11.source;
+        ID3D11Texture2D_AddRef(src_texture);
+    }
+    ID3D11Texture2D_GetDesc(src_texture, &src_desc);
+    ID3D11Texture2D_GetDesc(dst_texture, &dst_desc);
+
+    if (FAILED(hr = ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice, (void **)&video_device))
+            || FAILED(hr = ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11VideoContext,
+                    (void **)&video_context)))
+        goto done;
+    if (engine->video_frame.converter.in.cx != src_desc.Width || engine->video_frame.converter.in.cy != src_desc.Height
+            || engine->video_frame.converter.out.cx != dst_desc.Width
+            || engine->video_frame.converter.out.cy != dst_desc.Height)
+        media_engine_release_converter(engine);
+    if (!engine->video_frame.converter.processor)
+    {
+        content.InputWidth = src_desc.Width;
+        content.InputHeight = src_desc.Height;
+        content.OutputWidth = dst_desc.Width;
+        content.OutputHeight = dst_desc.Height;
+        if (FAILED(hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(video_device, &content,
+                &engine->video_frame.converter.enumerator))
+                || FAILED(hr = ID3D11VideoDevice_CreateVideoProcessor(video_device,
+                        engine->video_frame.converter.enumerator, 0, &engine->video_frame.converter.processor)))
+        {
+            media_engine_release_converter(engine);
+            goto done;
+        }
+        engine->video_frame.converter.in.cx = src_desc.Width;
+        engine->video_frame.converter.in.cy = src_desc.Height;
+        engine->video_frame.converter.out.cx = dst_desc.Width;
+        engine->video_frame.converter.out.cy = dst_desc.Height;
+    }
+
+    input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    input_desc.Texture2D.ArraySlice = subresource;
+    output_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    if (FAILED(hr = ID3D11VideoDevice_CreateVideoProcessorInputView(video_device, (ID3D11Resource *)src_texture,
+            engine->video_frame.converter.enumerator, &input_desc, &input))
+            || FAILED(hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(video_device,
+                    (ID3D11Resource *)dst_texture, engine->video_frame.converter.enumerator, &output_desc, &output)))
+        goto done;
+
+    SetRect(&src, 0, 0, src_desc.Width, src_desc.Height);
+    if (src_rect)
+        SetRect(&src, src_rect->left * src_desc.Width, src_rect->top * src_desc.Height,
+                src_rect->right * src_desc.Width, src_rect->bottom * src_desc.Height);
+    SetRect(&dst, 0, 0, dst_desc.Width, dst_desc.Height);
+    if (dst_rect) dst = *dst_rect;
+    if (color)
+    {
+        background.RGBA.R = color->rgbRed / 255.0f;
+        background.RGBA.G = color->rgbGreen / 255.0f;
+        background.RGBA.B = color->rgbBlue / 255.0f;
+        background.RGBA.A = color->rgbAlpha / 255.0f;
+    }
+    space.YCbCr_Matrix = dst_desc.Height >= 720;
+    space.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(video_context, engine->video_frame.converter.processor,
+            &space);
+    ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(video_context,
+            engine->video_frame.converter.processor, FALSE, &background);
+    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(video_context, engine->video_frame.converter.processor,
+            0, TRUE, &src);
+    ID3D11VideoContext_VideoProcessorSetStreamDestRect(video_context, engine->video_frame.converter.processor,
+            0, TRUE, &dst);
+    stream.pInputSurface = input;
+    hr = ID3D11VideoContext_VideoProcessorBlt(video_context, engine->video_frame.converter.processor, output, 0,
+            1, &stream);
+
+done:
+    if (input) ID3D11VideoProcessorInputView_Release(input);
+    if (output) ID3D11VideoProcessorOutputView_Release(output);
+    if (src_texture) ID3D11Texture2D_Release(src_texture);
+    if (video_context) ID3D11VideoContext_Release(video_context);
+    if (video_device) ID3D11VideoDevice_Release(video_device);
+    ID3D11DeviceContext_Release(context);
+    media_engine_unlock_d3d_device(engine, device);
+    return hr;
+}
+
 static HRESULT media_engine_transfer_wic(struct media_engine *engine, IWICBitmap *bitmap,
         const MFVideoNormalizedRect *src_mf_rect, const RECT *dst_rect, const MFARGB *color)
 {
@@ -2934,7 +3083,12 @@ static HRESULT WINAPI media_engine_TransferVideoFrame(IMFMediaEngineEx *iface, I
 
     if (SUCCEEDED(IUnknown_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)&texture)))
     {
-        if (!engine->device_manager || FAILED(hr = media_engine_transfer_d3d11(engine, texture, src_rect, dst_rect, color)))
+        D3D11_TEXTURE2D_DESC desc;
+
+        ID3D11Texture2D_GetDesc(texture, &desc);
+        if (is_video_texture_format(desc.Format))
+            hr = media_engine_convert_d3d11(engine, texture, src_rect, dst_rect, color);
+        else if (!engine->device_manager || FAILED(hr = media_engine_transfer_d3d11(engine, texture, src_rect, dst_rect, color)))
             hr = media_engine_transfer_to_d3d11_texture(engine, texture, src_rect, dst_rect, color);
         ID3D11Texture2D_Release(texture);
     }

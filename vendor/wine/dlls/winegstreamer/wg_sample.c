@@ -93,6 +93,14 @@ static void mf_sample_destroy(struct wg_sample *wg_sample)
     IMFSample_Release(sample->u.mf.sample);
 }
 
+static HRESULT sample_get_buffer(IMFSample *sample, IMFMediaBuffer **buffer)
+{
+    DWORD count;
+    if (SUCCEEDED(IMFSample_GetBufferCount(sample, &count)) && count == 1)
+        return IMFSample_GetBufferByIndex(sample, 0, buffer);
+    return IMFSample_ConvertToContiguousBuffer(sample, buffer);
+}
+
 static const struct wg_sample_ops mf_sample_ops =
 {
     mf_sample_destroy,
@@ -109,7 +117,7 @@ HRESULT wg_sample_create_mf(IMFSample *mf_sample, struct wg_sample **out)
 
     if (!(sample = calloc(1, sizeof(*sample))))
         return E_OUTOFMEMORY;
-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(mf_sample, &sample->u.mf.buffer)))
+    if (FAILED(hr = sample_get_buffer(mf_sample, &sample->u.mf.buffer)))
         goto fail;
     if (SUCCEEDED(IMFMediaBuffer_QueryInterface(sample->u.mf.buffer, &IID_IMF2DBuffer2, (void **)&buffer2d)))
     {

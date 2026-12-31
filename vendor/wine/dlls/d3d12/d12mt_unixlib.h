@@ -138,12 +138,24 @@ enum d12mt_funcs
     unix_d12mt_list_fe_meta_dispatch,
     unix_d12mt_queue_get_clock_calibration,
     unix_d12mt_device_get_custom_heap_properties,
+    unix_d12mt_resource_write_subresource,
+    unix_d12mt_resource_read_subresource,
+    unix_d12mt_list_barrier,
+    unix_d12mt_device_create_reserved_resource,
+    unix_d12mt_device_get_resource_tiling,
+    unix_d12mt_queue_update_tile_mappings,
+    unix_d12mt_queue_copy_tile_mappings,
+    unix_d12mt_list_copy_tiles,
+    unix_d12mt_swapchain_display,
+    unix_d12mt_device_open_shared_surface,
     unix_d12mt_funcs_count
 };
 
 #define D12MT_STATIC_ASSERT(e) IGXMT_STATIC_ASSERT(e)
 
 #pragma pack(push,8)
+
+struct d12mt_list_barrier_params { uint64_t list; };
 
 struct d12mt_sparse_available_params { uint64_t device; uint32_t hr, reserved; };
 struct d12mt_sparse_create_params {
@@ -436,6 +448,18 @@ struct d12mt_resource_map_params
     uint64_t data;
 };
 D12MT_STATIC_ASSERT( sizeof(struct d12mt_resource_map_params) == 32 );
+
+struct d12mt_resource_subresource_params
+{
+    uint64_t resource;
+    uint64_t data;
+    uint64_t box_ptr;
+    uint32_t subresource;
+    uint32_t row_pitch;
+    uint32_t slice_pitch;
+    uint32_t hr;
+};
+D12MT_STATIC_ASSERT( sizeof(struct d12mt_resource_subresource_params) == 40 );
 
 struct d12mt_resource_unmap_params
 {
@@ -807,8 +831,28 @@ struct d12mt_swapchain_present_params
     uint64_t minimum_display_duration_ns;
     uint32_t flags;
     uint32_t hr;
+    uint32_t source_width, source_height;
 };
-D12MT_STATIC_ASSERT( sizeof(struct d12mt_swapchain_present_params) == 24 );
+D12MT_STATIC_ASSERT( sizeof(struct d12mt_swapchain_present_params) == 32 );
+
+enum d12mt_display_op
+{
+    D12MT_DISPLAY_COLOR_SPACE,
+    D12MT_DISPLAY_METADATA,
+    D12MT_DISPLAY_SHOWN,
+    D12MT_DISPLAY_HEADROOM,
+};
+
+struct d12mt_swapchain_display_params
+{
+    uint64_t swapchain;
+    uint32_t op, value, value2;
+    uint32_t hr;
+    uint32_t behind;
+    uint32_t pad;
+    uint64_t age_ns;
+};
+D12MT_STATIC_ASSERT( sizeof(struct d12mt_swapchain_display_params) == 40 );
 
 struct d12mt_swapchain_resize_params
 {
@@ -1253,6 +1297,42 @@ struct d12mt_list_begin_render_pass_params
 D12MT_STATIC_ASSERT( sizeof(struct d12mt_rp_resolve) == 64 );
 D12MT_STATIC_ASSERT( sizeof(struct d12mt_rp_attachment) == 104 );
 D12MT_STATIC_ASSERT( sizeof(struct d12mt_list_begin_render_pass_params) == 968 );
+
+struct d12mt_create_reserved_resource_params
+{
+    uint64_t device, desc_ptr, clear_value_ptr, resource;
+    uint32_t initial_state, hr;
+};
+
+struct d12mt_open_shared_surface_params
+{
+    uint64_t device, resource;
+    uint32_t port, width, height, format, hr, pad;
+};
+
+struct d12mt_get_resource_tiling_params
+{
+    uint64_t device, resource, total_ptr, packed_ptr, shape_ptr, count_ptr, tilings_ptr;
+    uint32_t first, pad;
+};
+
+struct d12mt_update_tile_mappings_params
+{
+    uint64_t queue, resource, coords_ptr, sizes_ptr, heap, range_flags_ptr, heap_offsets_ptr, tile_counts_ptr;
+    uint32_t region_count, range_count, flags, pad;
+};
+
+struct d12mt_copy_tile_mappings_params
+{
+    uint64_t queue, dst, dst_coord_ptr, src, src_coord_ptr, size_ptr;
+    uint32_t flags, pad;
+};
+
+struct d12mt_list_copy_tiles_params
+{
+    uint64_t list, resource, coord_ptr, size_ptr, buffer, buffer_offset;
+    uint32_t flags, pad;
+};
 
 #pragma pack(pop)
 

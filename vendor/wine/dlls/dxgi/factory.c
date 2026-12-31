@@ -326,10 +326,19 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForHwnd(IWineDXGIFa
             IDXGISwapChain1 *inner = NULL;
 
             hr = ID3D12CommandQueue_QueryInterface(fe_queue, &IID_IWineDXGISwapChainFactory, (void **)&fe_scf);
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr) && desc->SampleDesc.Count > 1 && (desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD
+                    || desc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL))
             {
+                IWineDXGISwapChainFactory_Release(fe_scf);
+                hr = DXGI_ERROR_INVALID_CALL;
+            }
+            else if (SUCCEEDED(hr))
+            {
+                DXGI_SWAP_CHAIN_DESC1 inner_desc = *desc;
+                inner_desc.SampleDesc.Count = 1;
+                inner_desc.SampleDesc.Quality = 0;
                 hr = IWineDXGISwapChainFactory_create_swapchain(fe_scf,
-                        (IDXGIFactory *)iface, window, desc, fullscreen_desc, output, &inner);
+                        (IDXGIFactory *)iface, window, &inner_desc, fullscreen_desc, output, &inner);
                 IWineDXGISwapChainFactory_Release(fe_scf);
             }
             else
@@ -337,7 +346,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForHwnd(IWineDXGIFa
             ID3D12CommandQueue_Release(fe_queue);
 
             if (SUCCEEDED(hr) && inner)
-                hr = d3d11on12_swapchain_create(device, inner, desc->SwapEffect, swapchain);
+                hr = d3d11on12_swapchain_create(device, inner, desc, swapchain);
             if (inner)
                 IDXGISwapChain1_Release(inner);
             return hr;
@@ -425,13 +434,114 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
     FIXME("iface %p, cookie %#lx stub!\n", iface, cookie);
 }
 
+static const GUID igx_composition_window =
+        {0x9c1d4a52, 0x6f1e, 0x4b6a, {0x9d, 0x0e, 0x1a, 0x5b, 0x2c, 0x7e, 0x4f, 0x10}};
+static const GUID igx_composition_owner =
+        {0x9c1d4a52, 0x6f1e, 0x4b6a, {0x9d, 0x0e, 0x1a, 0x5b, 0x2c, 0x7e, 0x4f, 0x11}};
+
+struct composition_window
+{
+    IUnknown IUnknown_iface;
+    LONG refcount;
+    HWND window;
+};
+
+static HRESULT STDMETHODCALLTYPE composition_window_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown))
+    {
+        IUnknown_AddRef(iface);
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE composition_window_AddRef(IUnknown *iface)
+{
+    struct composition_window *object = CONTAINING_RECORD(iface, struct composition_window, IUnknown_iface);
+
+    return InterlockedIncrement(&object->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE composition_window_Release(IUnknown *iface)
+{
+    struct composition_window *object = CONTAINING_RECORD(iface, struct composition_window, IUnknown_iface);
+    ULONG refcount = InterlockedDecrement(&object->refcount);
+
+    if (!refcount)
+    {
+        if (!DestroyWindow(object->window))
+            PostMessageW(object->window, WM_CLOSE, 0, 0);
+        free(object);
+    }
+    return refcount;
+}
+
+static const IUnknownVtbl composition_window_vtbl =
+{
+    composition_window_QueryInterface,
+    composition_window_AddRef,
+    composition_window_Release,
+};
+
+static BOOL CALLBACK find_process_window(HWND window, LPARAM param)
+{
+    DWORD process;
+
+    GetWindowThreadProcessId(window, &process);
+    if (process != GetCurrentProcessId() || !IsWindowVisible(window) || GetWindow(window, GW_OWNER))
+        return TRUE;
+    *(HWND *)param = window;
+    return FALSE;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
-    FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
+    DXGI_SWAP_CHAIN_DESC1 window_desc;
+    struct composition_window *owner;
+    HWND parent = NULL, window;
+    HRESULT hr;
+
+    TRACE("iface %p, device %p, desc %p, output %p, swapchain %p.\n",
             iface, device, desc, output, swapchain);
 
-    return E_NOTIMPL;
+    if (!swapchain)
+        return DXGI_ERROR_INVALID_CALL;
+    *swapchain = NULL;
+    if (!device || !desc || !desc->Width || !desc->Height)
+        return DXGI_ERROR_INVALID_CALL;
+
+    EnumWindows(find_process_window, (LPARAM)&parent);
+    if (!(window = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"static", L"composition",
+            (parent ? WS_CHILD : WS_POPUP) | WS_DISABLED | WS_CLIPSIBLINGS,
+            0, 0, desc->Width, desc->Height, parent, NULL, NULL, NULL)))
+        return E_FAIL;
+
+    window_desc = *desc;
+    window_desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    window_desc.Scaling = DXGI_SCALING_STRETCH;
+    if (FAILED(hr = dxgi_factory_CreateSwapChainForHwnd(iface, device, window, &window_desc, NULL, output, swapchain)))
+    {
+        DestroyWindow(window);
+        return hr;
+    }
+    if (!(owner = calloc(1, sizeof(*owner))))
+    {
+        DestroyWindow(window);
+        IDXGISwapChain1_Release(*swapchain);
+        *swapchain = NULL;
+        return E_OUTOFMEMORY;
+    }
+    owner->IUnknown_iface.lpVtbl = &composition_window_vtbl;
+    owner->refcount = 1;
+    owner->window = window;
+    IDXGISwapChain1_SetPrivateData(*swapchain, &igx_composition_window, sizeof(window), &window);
+    IDXGISwapChain1_SetPrivateDataInterface(*swapchain, &igx_composition_owner, &owner->IUnknown_iface);
+    IUnknown_Release(&owner->IUnknown_iface);
+    return S_OK;
 }
 
 static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
@@ -523,7 +633,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_CheckFeatureSupport(IWineDXGIFacto
         case DXGI_FEATURE_PRESENT_ALLOW_TEARING:
             if (data_size != sizeof(BOOL))
                 return DXGI_ERROR_INVALID_CALL;
-            *(BOOL *)feature_data = TRUE;
+            *(BOOL *)feature_data = !impl_from_IWineDXGIFactory(iface)->d12mt_native;
             return S_OK;
 
         default:

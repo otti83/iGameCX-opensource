@@ -95,7 +95,7 @@ static inline struct d3drm_animation *impl_from_IDirect3DRMAnimation2(IDirect3DR
     return CONTAINING_RECORD(iface, struct d3drm_animation, IDirect3DRMAnimation2_iface);
 }
 
-static void d3drm_matrix_multiply_affine(struct d3drm_matrix *dst,
+void d3drm_matrix_multiply_affine(struct d3drm_matrix *dst,
         const struct d3drm_matrix *src1, const struct d3drm_matrix *src2)
 {
     struct d3drm_matrix tmp;
@@ -162,6 +162,121 @@ static void d3drm_vector_transform_affine(D3DVECTOR *dst, const D3DVECTOR *v, co
     tmp.z = v->x * m->_13 + v->y * m->_23 + v->z * m->_33 + m->_43;
 
     *dst = tmp;
+}
+
+void d3drm_frame_world(const struct d3drm_frame *frame, struct d3drm_matrix *out)
+{
+    *out = frame->transform;
+    while ((frame = frame->parent))
+        d3drm_matrix_multiply_affine(out, out, &frame->transform);
+}
+
+static void d3drm_matrix_invert_affine(struct d3drm_matrix *dst, const struct d3drm_matrix *m)
+{
+    float det = m->_11 * (m->_22 * m->_33 - m->_23 * m->_32) - m->_12 * (m->_21 * m->_33 - m->_23 * m->_31)
+            + m->_13 * (m->_21 * m->_32 - m->_22 * m->_31);
+    struct d3drm_matrix r = identity;
+
+    if (det)
+    {
+        r._11 = (m->_22 * m->_33 - m->_23 * m->_32) / det;
+        r._12 = (m->_13 * m->_32 - m->_12 * m->_33) / det;
+        r._13 = (m->_12 * m->_23 - m->_13 * m->_22) / det;
+        r._21 = (m->_23 * m->_31 - m->_21 * m->_33) / det;
+        r._22 = (m->_11 * m->_33 - m->_13 * m->_31) / det;
+        r._23 = (m->_13 * m->_21 - m->_11 * m->_23) / det;
+        r._31 = (m->_21 * m->_32 - m->_22 * m->_31) / det;
+        r._32 = (m->_12 * m->_31 - m->_11 * m->_32) / det;
+        r._33 = (m->_11 * m->_22 - m->_12 * m->_21) / det;
+    }
+    r._41 = -(m->_41 * r._11 + m->_42 * r._21 + m->_43 * r._31);
+    r._42 = -(m->_41 * r._12 + m->_42 * r._22 + m->_43 * r._32);
+    r._43 = -(m->_41 * r._13 + m->_42 * r._23 + m->_43 * r._33);
+    *dst = r;
+}
+
+static void d3drm_frame_to_parent(const struct d3drm_frame *frame, const struct d3drm_frame *reference,
+        struct d3drm_matrix *m)
+{
+    struct d3drm_matrix parent = identity, inverse;
+
+    if (reference)
+        d3drm_frame_world(reference, m);
+    else
+        *m = identity;
+    if (frame->parent)
+        d3drm_frame_world(frame->parent, &parent);
+    d3drm_matrix_invert_affine(&inverse, &parent);
+    d3drm_matrix_multiply_affine(m, m, &inverse);
+}
+
+static D3DVECTOR d3drm_vector_transform(const D3DVECTOR *v, const struct d3drm_matrix *m, float w)
+{
+    D3DVECTOR r;
+
+    r.x = v->x * m->_11 + v->y * m->_21 + v->z * m->_31 + w * m->_41;
+    r.y = v->x * m->_12 + v->y * m->_22 + v->z * m->_32 + w * m->_42;
+    r.z = v->x * m->_13 + v->y * m->_23 + v->z * m->_33 + w * m->_43;
+    return r;
+}
+
+static void d3drm_frame_point(struct d3drm_frame *frame, const D3DVECTOR *dir, const D3DVECTOR *up)
+{
+    D3DVECTOR x, y, z = *dir, u = *up;
+    struct d3drm_matrix *t = &frame->transform;
+
+    D3DRMVectorNormalize(&z);
+    D3DRMVectorCrossProduct(&x, &u, &z);
+    if (D3DRMVectorModulus(&x) < 1e-6f)
+    {
+        u.x = 0.0f; u.y = 0.0f; u.z = 1.0f;
+        if (fabsf(z.z) > 0.9f) { u.y = 1.0f; u.z = 0.0f; }
+        D3DRMVectorCrossProduct(&x, &u, &z);
+    }
+    D3DRMVectorNormalize(&x);
+    D3DRMVectorCrossProduct(&y, &z, &x);
+    t->_11 = x.x; t->_12 = x.y; t->_13 = x.z;
+    t->_21 = y.x; t->_22 = y.y; t->_23 = y.z;
+    t->_31 = z.x; t->_32 = z.y; t->_33 = z.z;
+}
+
+void d3drm_frame_advance(struct d3drm_frame *frame, float delta)
+{
+    SIZE_T i;
+
+    if (frame->spin_angle)
+    {
+        D3DVECTOR axis = frame->spin_axis;
+        struct d3drm_matrix r = identity;
+        D3DVECTOR position;
+        float s, c, t;
+
+        D3DRMVectorNormalize(&axis);
+        s = sinf(frame->spin_angle * delta);
+        c = cosf(frame->spin_angle * delta);
+        t = 1.0f - c;
+        r._11 = t * axis.x * axis.x + c;
+        r._12 = t * axis.x * axis.y + s * axis.z;
+        r._13 = t * axis.x * axis.z - s * axis.y;
+        r._21 = t * axis.x * axis.y - s * axis.z;
+        r._22 = t * axis.y * axis.y + c;
+        r._23 = t * axis.y * axis.z + s * axis.x;
+        r._31 = t * axis.x * axis.z + s * axis.y;
+        r._32 = t * axis.y * axis.z - s * axis.x;
+        r._33 = t * axis.z * axis.z + c;
+        position.x = frame->transform._41;
+        position.y = frame->transform._42;
+        position.z = frame->transform._43;
+        d3drm_matrix_multiply_affine(&frame->transform, &frame->transform, &r);
+        frame->transform._41 = position.x;
+        frame->transform._42 = position.y;
+        frame->transform._43 = position.z;
+    }
+    frame->transform._41 += frame->velocity.x * delta;
+    frame->transform._42 += frame->velocity.y * delta;
+    frame->transform._43 += frame->velocity.z * delta;
+    for (i = 0; i < frame->nb_children; i++)
+        d3drm_frame_advance(unsafe_impl_from_IDirect3DRMFrame3(frame->children[i]), delta);
 }
 
 static HRESULT WINAPI d3drm_frame_array_QueryInterface(IDirect3DRMFrameArray *iface, REFIID riid, void **out)
@@ -1455,25 +1570,39 @@ static HRESULT WINAPI d3drm_frame1_GetParent(IDirect3DRMFrame *iface, IDirect3DR
 static HRESULT WINAPI d3drm_frame3_GetPosition(IDirect3DRMFrame3 *iface,
         IDirect3DRMFrame3 *reference, D3DVECTOR *position)
 {
-    FIXME("iface %p, reference %p, position %p stub!\n", iface, reference, position);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    struct d3drm_matrix m, inverse;
+    D3DVECTOR p;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p, position %p.\n", iface, reference, position);
+
+    if (!position)
+        return D3DRMERR_BADVALUE;
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    d3drm_matrix_invert_affine(&inverse, &m);
+    p.x = frame->transform._41; p.y = frame->transform._42; p.z = frame->transform._43;
+    *position = d3drm_vector_transform(&p, &inverse, 1.0f);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_GetPosition(IDirect3DRMFrame2 *iface,
         IDirect3DRMFrame *reference, D3DVECTOR *position)
 {
-    FIXME("iface %p, reference %p, position %p stub!\n", iface, reference, position);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_GetPosition(&frame->IDirect3DRMFrame3_iface, reference3, position);
 }
 
 static HRESULT WINAPI d3drm_frame1_GetPosition(IDirect3DRMFrame *iface,
         IDirect3DRMFrame *reference, D3DVECTOR *position)
 {
-    FIXME("iface %p, reference %p, position %p stub!\n", iface, reference, position);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_GetPosition(&frame->IDirect3DRMFrame3_iface, reference3, position);
 }
 
 
@@ -1661,25 +1790,43 @@ static HRESULT WINAPI d3drm_frame1_GetVelocity(IDirect3DRMFrame *iface,
 static HRESULT WINAPI d3drm_frame3_GetOrientation(IDirect3DRMFrame3 *iface,
         IDirect3DRMFrame3 *reference, D3DVECTOR *dir, D3DVECTOR *up)
 {
-    FIXME("iface %p, reference %p, dir %p, up %p stub!\n", iface, reference, dir, up);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    struct d3drm_matrix m, inverse;
+    D3DVECTOR v;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p, dir %p, up %p.\n", iface, reference, dir, up);
+
+    if (!dir || !up)
+        return D3DRMERR_BADVALUE;
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    d3drm_matrix_invert_affine(&inverse, &m);
+    v.x = frame->transform._31; v.y = frame->transform._32; v.z = frame->transform._33;
+    *dir = d3drm_vector_transform(&v, &inverse, 0.0f);
+    D3DRMVectorNormalize(dir);
+    v.x = frame->transform._21; v.y = frame->transform._22; v.z = frame->transform._23;
+    *up = d3drm_vector_transform(&v, &inverse, 0.0f);
+    D3DRMVectorNormalize(up);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_GetOrientation(IDirect3DRMFrame2 *iface,
         IDirect3DRMFrame *reference, D3DVECTOR *dir, D3DVECTOR *up)
 {
-    FIXME("iface %p, reference %p, dir %p, up %p stub!\n", iface, reference, dir, up);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_GetOrientation(&frame->IDirect3DRMFrame3_iface, reference3, dir, up);
 }
 
 static HRESULT WINAPI d3drm_frame1_GetOrientation(IDirect3DRMFrame *iface,
         IDirect3DRMFrame *reference, D3DVECTOR *dir, D3DVECTOR *up)
 {
-    FIXME("iface %p, reference %p, dir %p, up %p stub!\n", iface, reference, dir, up);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_GetOrientation(&frame->IDirect3DRMFrame3_iface, reference3, dir, up);
 }
 
 static HRESULT WINAPI d3drm_frame3_GetVisuals(IDirect3DRMFrame3 *iface, DWORD *count, IUnknown **visuals)
@@ -1781,46 +1928,74 @@ static HRESULT WINAPI d3drm_frame1_Load(IDirect3DRMFrame *iface, void *filename,
 static HRESULT WINAPI d3drm_frame3_LookAt(IDirect3DRMFrame3 *iface, IDirect3DRMFrame3 *target,
         IDirect3DRMFrame3 *reference, D3DRMFRAMECONSTRAINT constraint)
 {
-    FIXME("iface %p, target %p, reference %p, constraint %#x stub!\n", iface, target, reference, constraint);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    struct d3drm_frame *at = unsafe_impl_from_IDirect3DRMFrame3(target);
+    D3DVECTOR p, dir, up = {{0.0f}, {1.0f}, {0.0f}};
+    struct d3drm_matrix world, m;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, target %p, reference %p, constraint %#x.\n", iface, target, reference, constraint);
+
+    if (!at)
+        return D3DRMERR_BADOBJECT;
+    d3drm_frame_world(at, &world);
+    d3drm_frame_to_parent(frame, NULL, &m);
+    p.x = world._41; p.y = world._42; p.z = world._43;
+    p = d3drm_vector_transform(&p, &m, 1.0f);
+    dir.x = p.x - frame->transform._41;
+    dir.y = p.y - frame->transform._42;
+    dir.z = p.z - frame->transform._43;
+    if (D3DRMVectorModulus(&dir) < 1e-6f)
+        return D3DRM_OK;
+    if (constraint == D3DRMCONSTRAIN_Y)
+        dir.y = 0.0f;
+    else if (constraint == D3DRMCONSTRAIN_X)
+        dir.x = 0.0f;
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    up = d3drm_vector_transform(&up, &m, 0.0f);
+    d3drm_frame_point(frame, &dir, &up);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_LookAt(IDirect3DRMFrame2 *iface, IDirect3DRMFrame *target,
         IDirect3DRMFrame *reference, D3DRMFRAMECONSTRAINT constraint)
 {
-    FIXME("iface %p, target %p, reference %p, constraint %#x stub!\n", iface, target, reference, constraint);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *at = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)target);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
 
-    return E_NOTIMPL;
+    return d3drm_frame3_LookAt(&frame->IDirect3DRMFrame3_iface, at ? &at->IDirect3DRMFrame3_iface : NULL,
+            ref ? &ref->IDirect3DRMFrame3_iface : NULL, constraint);
 }
 
 static HRESULT WINAPI d3drm_frame1_LookAt(IDirect3DRMFrame *iface, IDirect3DRMFrame *target,
         IDirect3DRMFrame *reference, D3DRMFRAMECONSTRAINT constraint)
 {
-    FIXME("iface %p, target %p, reference %p, constraint %#x stub!\n", iface, target, reference, constraint);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *at = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)target);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
 
-    return E_NOTIMPL;
+    return d3drm_frame3_LookAt(&frame->IDirect3DRMFrame3_iface, at ? &at->IDirect3DRMFrame3_iface : NULL,
+            ref ? &ref->IDirect3DRMFrame3_iface : NULL, constraint);
 }
 
 static HRESULT WINAPI d3drm_frame3_Move(IDirect3DRMFrame3 *iface, D3DVALUE delta)
 {
-    FIXME("iface %p, delta %.8e stub!\n", iface, delta);
+    TRACE("iface %p, delta %.8e.\n", iface, delta);
 
-    return E_NOTIMPL;
+    d3drm_frame_advance(impl_from_IDirect3DRMFrame3(iface), delta);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_Move(IDirect3DRMFrame2 *iface, D3DVALUE delta)
 {
-    FIXME("iface %p, delta %.8e stub!\n", iface, delta);
-
-    return E_NOTIMPL;
+    d3drm_frame_advance(impl_from_IDirect3DRMFrame2(iface), delta);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame1_Move(IDirect3DRMFrame *iface, D3DVALUE delta)
 {
-    FIXME("iface %p, delta %.8e stub!\n", iface, delta);
-
-    return E_NOTIMPL;
+    d3drm_frame_advance(impl_from_IDirect3DRMFrame(iface), delta);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame3_DeleteChild(IDirect3DRMFrame3 *iface, IDirect3DRMFrame3 *child)
@@ -2420,79 +2595,107 @@ static HRESULT WINAPI d3drm_frame1_SetMaterialMode(IDirect3DRMFrame *iface, D3DR
 static HRESULT WINAPI d3drm_frame3_SetOrientation(IDirect3DRMFrame3 *iface, IDirect3DRMFrame3 *reference,
         D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz)
 {
-    FIXME("iface %p, reference %p, dx %.8e, dy %.8e, dz %.8e, ux %.8e, uy %.8e, uz %.8e stub!\n",
-            iface, reference, dx, dy, dz, ux, uy, uz);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    D3DVECTOR dir = {{dx}, {dy}, {dz}}, up = {{ux}, {uy}, {uz}};
+    struct d3drm_matrix m;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p.\n", iface, reference);
+
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    dir = d3drm_vector_transform(&dir, &m, 0.0f);
+    up = d3drm_vector_transform(&up, &m, 0.0f);
+    d3drm_frame_point(frame, &dir, &up);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_SetOrientation(IDirect3DRMFrame2 *iface, IDirect3DRMFrame *reference,
         D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz)
 {
-    FIXME("iface %p, reference %p, dx %.8e, dy %.8e, dz %.8e, ux %.8e, uy %.8e, uz %.8e stub!\n",
-            iface, reference, dx, dy, dz, ux, uy, uz);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetOrientation(&frame->IDirect3DRMFrame3_iface, reference3, dx, dy, dz, ux, uy, uz);
 }
 
 static HRESULT WINAPI d3drm_frame1_SetOrientation(IDirect3DRMFrame *iface, IDirect3DRMFrame *reference,
         D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz)
 {
-    FIXME("iface %p, reference %p, dx %.8e, dy %.8e, dz %.8e, ux %.8e, uy %.8e, uz %.8e stub!\n",
-            iface, reference, dx, dy, dz, ux, uy, uz);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetOrientation(&frame->IDirect3DRMFrame3_iface, reference3, dx, dy, dz, ux, uy, uz);
 }
 
 static HRESULT WINAPI d3drm_frame3_SetPosition(IDirect3DRMFrame3 *iface,
         IDirect3DRMFrame3 *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e stub!\n", iface, reference, x, y, z);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    struct d3drm_matrix m;
+    D3DVECTOR p = {{x}, {y}, {z}};
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p, x %.8e, y %.8e, z %.8e.\n", iface, reference, x, y, z);
+
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    p = d3drm_vector_transform(&p, &m, 1.0f);
+    frame->transform._41 = p.x; frame->transform._42 = p.y; frame->transform._43 = p.z;
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_SetPosition(IDirect3DRMFrame2 *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e stub!\n", iface, reference, x, y, z);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetPosition(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z);
 }
 
 static HRESULT WINAPI d3drm_frame1_SetPosition(IDirect3DRMFrame *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e stub!\n", iface, reference, x, y, z);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetPosition(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z);
 }
 
 static HRESULT WINAPI d3drm_frame3_SetRotation(IDirect3DRMFrame3 *iface,
         IDirect3DRMFrame3 *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, D3DVALUE theta)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, theta %.8e stub!\n",
-            iface, reference, x, y, z, theta);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    D3DVECTOR axis = {{x}, {y}, {z}};
+    struct d3drm_matrix m;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p.\n", iface, reference);
+
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    frame->spin_axis = d3drm_vector_transform(&axis, &m, 0.0f);
+    frame->spin_angle = theta;
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_SetRotation(IDirect3DRMFrame2 *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, D3DVALUE theta)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, theta %.8e stub!\n",
-            iface, reference, x, y, z, theta);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetRotation(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z, theta);
 }
 
 static HRESULT WINAPI d3drm_frame1_SetRotation(IDirect3DRMFrame *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, D3DVALUE theta)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, theta %.8e stub!\n",
-            iface, reference, x, y, z, theta);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetRotation(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z, theta);
 }
 
 static HRESULT WINAPI d3drm_frame3_SetSortMode(IDirect3DRMFrame3 *iface, D3DRMSORTMODE mode)
@@ -2554,28 +2757,35 @@ static HRESULT WINAPI d3drm_frame1_SetTextureTopology(IDirect3DRMFrame *iface, B
 static HRESULT WINAPI d3drm_frame3_SetVelocity(IDirect3DRMFrame3 *iface,
         IDirect3DRMFrame3 *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, BOOL with_rotation)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, with_rotation %#x.\n",
-            iface, reference, x, y, z, with_rotation);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame3(iface);
+    D3DVECTOR v = {{x}, {y}, {z}};
+    struct d3drm_matrix m;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, reference %p.\n", iface, reference);
+
+    d3drm_frame_to_parent(frame, unsafe_impl_from_IDirect3DRMFrame3(reference), &m);
+    frame->velocity = d3drm_vector_transform(&v, &m, 0.0f);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_frame2_SetVelocity(IDirect3DRMFrame2 *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, BOOL with_rotation)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, with_rotation %#x stub!\n",
-            iface, reference, x, y, z, with_rotation);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame2(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetVelocity(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z, with_rotation);
 }
 
 static HRESULT WINAPI d3drm_frame1_SetVelocity(IDirect3DRMFrame *iface,
         IDirect3DRMFrame *reference, D3DVALUE x, D3DVALUE y, D3DVALUE z, BOOL with_rotation)
 {
-    FIXME("iface %p, reference %p, x %.8e, y %.8e, z %.8e, with_rotation %#x stub!\n",
-            iface, reference, x, y, z, with_rotation);
+    struct d3drm_frame *frame = impl_from_IDirect3DRMFrame(iface);
+    struct d3drm_frame *ref = unsafe_impl_from_IDirect3DRMFrame((IDirect3DRMFrame *)reference);
+    IDirect3DRMFrame3 *reference3 = ref ? &ref->IDirect3DRMFrame3_iface : NULL;
 
-    return E_NOTIMPL;
+    return d3drm_frame3_SetVelocity(&frame->IDirect3DRMFrame3_iface, reference3, x, y, z, with_rotation);
 }
 
 static HRESULT WINAPI d3drm_frame3_SetZbufferMode(IDirect3DRMFrame3 *iface, D3DRMZBUFFERMODE mode)

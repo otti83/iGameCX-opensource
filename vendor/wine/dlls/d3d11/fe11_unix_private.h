@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct fe11_create_device_params;
+struct fe11_create_device_on12_params;
 struct fe11_release_params;
 struct fe11_create_texture2d_params;
 struct fe11_create_rtv_params;
@@ -48,6 +49,7 @@ struct fe11_clear_dsv_params;
 uint32_t igx_fe11_native_load( char *err, size_t errlen );
 
 void igx_fe11_op_create_device( struct fe11_create_device_params *p );
+void igx_fe11_op_create_device_on12( struct fe11_create_device_on12_params *params );
 void igx_fe11_op_release( struct fe11_release_params *p );
 void igx_fe11_op_device_create_texture2d( struct fe11_create_texture2d_params *p );
 void igx_fe11_op_device_create_rtv( struct fe11_create_rtv_params *p );
@@ -163,6 +165,7 @@ struct fe11_clear_view_rects_params;
 struct fe11_create_fence_params;
 struct fe11_fence_get_completed_params;
 struct fe11_context_fence_params;
+struct fe11_shared_fence_params;
 void igx_fe11_op_child_attach( struct fe11_child_attach_params *p );
 void igx_fe11_op_child_addref( struct fe11_child_addref_params *p );
 void igx_fe11_op_child_release( struct fe11_child_release_params *p );
@@ -174,6 +177,7 @@ void igx_fe11_op_context_clear_view_rects( struct fe11_clear_view_rects_params *
 void igx_fe11_op_device_create_fence( struct fe11_create_fence_params *p );
 void igx_fe11_op_fence_get_completed( struct fe11_fence_get_completed_params *p );
 void igx_fe11_op_context_fence( struct fe11_context_fence_params *p );
+void igx_fe11_op_shared_fence( struct fe11_shared_fence_params *p );
 void igx_fe11_op_texture2d_get_desc( struct fe11_get_desc_params *p );
 void igx_fe11_op_texture3d_get_desc( struct fe11_get_desc_params *p );
 void igx_fe11_op_texture1d_get_desc( struct fe11_get_desc_params *p );
@@ -183,6 +187,7 @@ void igx_fe11_op_shared_surface_make_texture( struct fe11_shared_surface_make_te
 void igx_fe11_op_shared_surface_make_texture_flags( struct fe11_shared_surface_make_texture_flags_params *p );
 void igx_fe11_op_shared_surface_release_keyed( struct fe11_shared_surface_release_keyed_params *p );
 void igx_fe11_op_shared_surface_bind_lifetime( struct fe11_shared_surface_bind_lifetime_params *p );
+int igx_fe11_shared_releases_waiting(void);
 void igx_fe11_drain_shared_releases( uint64_t owner_process,
                                      void (*close_handle)( uint32_t handle ) );
 

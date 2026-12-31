@@ -1771,6 +1771,7 @@ static void igx_retire_thread_data(void)
 void DECLSPEC_NORETURN igx_slot_exit_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_ending = 1;
     get_thread_data()->igx_hook_zone = NULL;
     igx_release_held_sections();
     igx_retire_thread_data();
@@ -1780,7 +1781,11 @@ void DECLSPEC_NORETURN igx_slot_exit_thread( int status )
 void abort_thread( int status )
 {
     IGX_EXITDBG( "abort_thread", status, 0 );
+#if defined(__aarch64__) && defined(__APPLE__)
+    igx_park_leave();
+#endif
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_ending = 1;
     get_thread_data()->igx_hook_zone = NULL;
     igx_release_held_sections();
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
@@ -1807,6 +1812,7 @@ static DECLSPEC_NORETURN void exit_thread( int status )
 {
     IGX_EXITDBG( "exit_thread", status, 0 );
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    get_thread_data()->igx_ending = 1;
     get_thread_data()->igx_hook_zone = NULL;
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );

@@ -537,6 +537,25 @@ static DWORD MCIQTZ_mciPlay(UINT wDevID, DWORD dwFlags, LPMCI_PLAY_PARMS lpParms
             return MCIERR_INTERNAL;
         }
     }
+
+    if (dwFlags & MCI_WAIT)
+    {
+        MSG msg;
+
+        while (wma->thread && MsgWaitForMultipleObjects(1, &wma->thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+        {
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (wma->thread)
+        {
+            CloseHandle(wma->thread);
+            wma->thread = NULL;
+        }
+    }
     return 0;
 }
 

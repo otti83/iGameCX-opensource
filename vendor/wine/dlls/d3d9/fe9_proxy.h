@@ -51,6 +51,20 @@ IDirect3DCubeTexture9       *fe9_cubetexture_create( struct fe9_device *, uint64
 IDirect3DVolumeTexture9     *fe9_volumetexture_create( struct fe9_device *, uint64_t native,
                                                       DWORD usage, D3DPOOL pool );
 IDirect3DSurface9           *fe9_surface_create( struct fe9_device *, uint64_t native );
+struct fe9_chain_info
+{
+    D3DPRESENT_PARAMETERS pp;
+    HWND                  window;
+    UINT                  present_count;
+    uint64_t              native;
+    struct fe9_device    *device;
+};
+IDirect3DSwapChain9Ex       *fe9_chain_create( struct fe9_device *, uint64_t native, const void *vtbl );
+struct fe9_chain_info       *fe9_chain_info( IDirect3DSwapChain9 * );
+ULONG                        fe9_chain_addref( IDirect3DSwapChain9 * );
+ULONG                        fe9_chain_release( IDirect3DSwapChain9 * );
+HRESULT                      fe9_chain_back_buffer( IDirect3DSwapChain9 *, UINT index, IDirect3DSurface9 **out );
+void                         fe9_chain_ended( struct fe9_device * );
 void                         fe9_surface_set_container( IDirect3DSurface9 *, IUnknown * );
 IDirect3DVertexDeclaration9 *fe9_vertexdecl_create( struct fe9_device *, uint64_t native, const void *data, UINT size );
 DWORD                       *fe9_vertexdecl_fvf( IDirect3DVertexDeclaration9 * );

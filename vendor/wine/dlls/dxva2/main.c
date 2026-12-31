@@ -30,6 +30,8 @@
 #include "dxva2api.h"
 #include "dxvahd.h"
 
+#include "winternl.h"
+#include "../winegstreamer/unixlib_dxva.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dxva2);
@@ -408,8 +410,14 @@ static HRESULT WINAPI device_manager_processor_service_CreateSurface(IDirectXVid
 
     for (i = 0; i < backbuffers + 1; ++i)
     {
-        if (FAILED(hr = IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, width, height, format,
-                pool, &surfaces[i], NULL)))
+        if (dxvaType == DXVA2_VideoProcessorRenderTarget && pool == D3DPOOL_DEFAULT
+                && (format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8R8G8B8))
+            hr = IDirect3DDevice9_CreateRenderTarget(manager->device, width, height, format, D3DMULTISAMPLE_NONE, 0,
+                    TRUE, &surfaces[i], NULL);
+        else
+            hr = IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, width, height, format,
+                    pool, &surfaces[i], NULL);
+        if (FAILED(hr))
             break;
     }
 
@@ -474,9 +482,23 @@ static HRESULT WINAPI device_manager_processor_service_GetVideoProcessorDeviceGu
 {
     unsigned int i;
 
+    struct device_manager *manager = impl_from_IDirectXVideoProcessorService(iface);
+    IDirect3DSurface9 *probe;
+
     FIXME("%p, %p, %p, %p semi-stub.\n", iface, video_desc, count, guids);
 
     *count = 0;
+
+    if (manager->device && video_desc->Format > 0xff)
+    {
+        if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, 16, 16, video_desc->Format,
+                D3DPOOL_DEFAULT, &probe, NULL)))
+        {
+            *guids = NULL;
+            return E_FAIL;
+        }
+        IDirect3DSurface9_Release(probe);
+    }
 
     if (!(*guids = CoTaskMemAlloc(ARRAY_SIZE(processor_devices) * sizeof(**guids))))
         return E_OUTOFMEMORY;
@@ -675,48 +697,340 @@ static ULONG WINAPI device_manager_decoder_service_Release(IDirectXVideoDecoderS
     return IDirect3DDeviceManager9_Release(&manager->IDirect3DDeviceManager9_iface);
 }
 
+#define BUFFER_TYPES 9
+
+static const GUID decoder_profiles[] =
+{
+    {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}},
+    {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}},
+};
+static const GUID no_encryption = {0x1b81bed0, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+#define D3DFMT_NV12 ((D3DFORMAT)MAKEFOURCC('N','V','1','2'))
+
+struct video_decoder
+{
+    IDirectXVideoDecoder IDirectXVideoDecoder_iface;
+    LONG refcount;
+    IDirectXVideoDecoderService *service;
+    GUID profile;
+    DXVA2_VideoDesc video_desc;
+    DXVA2_ConfigPictureDecode config;
+    IDirect3DSurface9 **surfaces;
+    unsigned int surface_count;
+    UINT64 handle;
+    void *buffer[BUFFER_TYPES];
+    UINT size[BUFFER_TYPES], submitted[BUFFER_TYPES];
+    IDirect3DSurface9 *target;
+};
+
+static NTSTATUS dxva_call(unsigned int code, void *params)
+{
+    static NTSTATUS (WINAPI *call)(unsigned int, void *);
+    HMODULE module;
+
+    if (!call && (!(module = LoadLibraryA("winegstreamer.dll"))
+            || !(call = (void *)GetProcAddress(module, "winegstreamer_dxva"))))
+        return (NTSTATUS)0xc00000bb;
+    return call(code, params);
+}
+
+static BOOL is_decoder_profile(const GUID *profile)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(decoder_profiles); ++i)
+        if (IsEqualGUID(profile, &decoder_profiles[i])) return TRUE;
+    return FALSE;
+}
+
+static struct video_decoder *impl_from_IDirectXVideoDecoder(IDirectXVideoDecoder *iface)
+{
+    return CONTAINING_RECORD(iface, struct video_decoder, IDirectXVideoDecoder_iface);
+}
+
+static HRESULT WINAPI video_decoder_QueryInterface(IDirectXVideoDecoder *iface, REFIID riid, void **obj)
+{
+    if (IsEqualIID(riid, &IID_IDirectXVideoDecoder) || IsEqualIID(riid, &IID_IUnknown))
+    {
+        *obj = iface;
+        IDirectXVideoDecoder_AddRef(iface);
+        return S_OK;
+    }
+    *obj = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI video_decoder_AddRef(IDirectXVideoDecoder *iface)
+{
+    return InterlockedIncrement(&impl_from_IDirectXVideoDecoder(iface)->refcount);
+}
+
+static ULONG WINAPI video_decoder_Release(IDirectXVideoDecoder *iface)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+    ULONG refcount = InterlockedDecrement(&decoder->refcount);
+    unsigned int i;
+
+    if (!refcount)
+    {
+        struct wg_dxva_close_params params = {decoder->handle};
+
+        dxva_call(unix_wg_dxva_close, &params);
+        for (i = 0; i < BUFFER_TYPES; ++i)
+            free(decoder->buffer[i]);
+        for (i = 0; i < decoder->surface_count; ++i)
+            IDirect3DSurface9_Release(decoder->surfaces[i]);
+        free(decoder->surfaces);
+        if (decoder->target) IDirect3DSurface9_Release(decoder->target);
+        IDirectXVideoDecoderService_Release(decoder->service);
+        free(decoder);
+    }
+    return refcount;
+}
+
+static HRESULT WINAPI video_decoder_GetVideoDecoderService(IDirectXVideoDecoder *iface,
+        IDirectXVideoDecoderService **service)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+
+    if (!service) return E_POINTER;
+    *service = decoder->service;
+    IDirectXVideoDecoderService_AddRef(*service);
+    return S_OK;
+}
+
+static HRESULT WINAPI video_decoder_GetCreationParameters(IDirectXVideoDecoder *iface, GUID *profile,
+        DXVA2_VideoDesc *video_desc, DXVA2_ConfigPictureDecode *config, IDirect3DSurface9 ***rts, UINT *count)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+    unsigned int i;
+
+    if (profile) *profile = decoder->profile;
+    if (video_desc) *video_desc = decoder->video_desc;
+    if (config) *config = decoder->config;
+    if (count) *count = decoder->surface_count;
+    if (rts)
+    {
+        if (!(*rts = CoTaskMemAlloc(decoder->surface_count * sizeof(**rts)))) return E_OUTOFMEMORY;
+        for (i = 0; i < decoder->surface_count; ++i)
+        {
+            (*rts)[i] = decoder->surfaces[i];
+            IDirect3DSurface9_AddRef((*rts)[i]);
+        }
+    }
+    return S_OK;
+}
+
+static UINT decoder_buffer_size(const struct video_decoder *decoder, UINT type)
+{
+    switch (type)
+    {
+        case DXVA2_PictureParametersBufferType:
+        case DXVA2_InverseQuantizationMatrixBufferType:
+            return 2048;
+        case DXVA2_SliceControlBufferType:
+            return 64 * 1024;
+        case DXVA2_BitStreamDateBufferType:
+            return max(decoder->video_desc.SampleWidth * decoder->video_desc.SampleHeight * 3 / 2, 2u * 1024 * 1024);
+        default:
+            return 0;
+    }
+}
+
+static HRESULT WINAPI video_decoder_GetBuffer(IDirectXVideoDecoder *iface, UINT type, void **buffer, UINT *size)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+
+    if (!buffer || !size || type >= BUFFER_TYPES || !decoder_buffer_size(decoder, type)) return E_INVALIDARG;
+    if (!decoder->buffer[type])
+    {
+        if (!(decoder->buffer[type] = calloc(1, decoder_buffer_size(decoder, type)))) return E_OUTOFMEMORY;
+        decoder->size[type] = decoder_buffer_size(decoder, type);
+    }
+    *buffer = decoder->buffer[type];
+    *size = decoder->size[type];
+    return S_OK;
+}
+
+static HRESULT WINAPI video_decoder_ReleaseBuffer(IDirectXVideoDecoder *iface, UINT type)
+{
+    return type < BUFFER_TYPES ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT WINAPI video_decoder_BeginFrame(IDirectXVideoDecoder *iface, IDirect3DSurface9 *target, void *pvp)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+
+    if (!target) return E_INVALIDARG;
+    IDirect3DSurface9_AddRef(target);
+    if (decoder->target) IDirect3DSurface9_Release(decoder->target);
+    decoder->target = target;
+    memset(decoder->submitted, 0, sizeof(decoder->submitted));
+    return S_OK;
+}
+
+static HRESULT WINAPI video_decoder_Execute(IDirectXVideoDecoder *iface, const DXVA2_DecodeExecuteParams *params)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+    unsigned int i;
+
+    if (!params || !params->pCompressedBuffers) return E_INVALIDARG;
+    for (i = 0; i < params->NumCompBuffers; ++i)
+    {
+        const DXVA2_DecodeBufferDesc *desc = &params->pCompressedBuffers[i];
+        UINT type = desc->CompressedBufferType;
+
+        if (type < BUFFER_TYPES && !desc->DataOffset && desc->DataSize <= decoder->size[type])
+            decoder->submitted[type] = desc->DataSize;
+        else
+            WARN("Buffer %u (offset %u, size %u) is not taken.\n", type, desc->DataOffset, desc->DataSize);
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI video_decoder_EndFrame(IDirectXVideoDecoder *iface, HANDLE *complete)
+{
+    struct video_decoder *decoder = impl_from_IDirectXVideoDecoder(iface);
+    struct wg_dxva_decode_params params = {0};
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT locked;
+    IDirect3DSurface9 *target;
+    HRESULT hr = S_OK;
+
+    if (!(target = decoder->target)) return E_INVALIDARG;
+    decoder->target = NULL;
+    params.handle = decoder->handle;
+    params.picture = (UINT_PTR)decoder->buffer[DXVA2_PictureParametersBufferType];
+    params.picture_size = decoder->submitted[DXVA2_PictureParametersBufferType];
+    if (decoder->submitted[DXVA2_InverseQuantizationMatrixBufferType])
+    {
+        params.matrices = (UINT_PTR)decoder->buffer[DXVA2_InverseQuantizationMatrixBufferType];
+        params.matrices_size = decoder->submitted[DXVA2_InverseQuantizationMatrixBufferType];
+    }
+    params.data = (UINT_PTR)decoder->buffer[DXVA2_BitStreamDateBufferType];
+    params.data_size = decoder->submitted[DXVA2_BitStreamDateBufferType];
+    if (params.picture_size && params.data_size && SUCCEEDED(IDirect3DSurface9_GetDesc(target, &desc))
+            && SUCCEEDED(hr = IDirect3DSurface9_LockRect(target, &locked, NULL, 0)))
+    {
+        params.output = (UINT_PTR)locked.pBits;
+        params.pitch = locked.Pitch;
+        params.width = desc.Width;
+        params.height = desc.Height;
+        if (dxva_call(unix_wg_dxva_decode, &params)) hr = E_FAIL;
+        IDirect3DSurface9_UnlockRect(target);
+    }
+    IDirect3DSurface9_Release(target);
+    return hr;
+}
+
+static const IDirectXVideoDecoderVtbl video_decoder_vtbl =
+{
+    video_decoder_QueryInterface,
+    video_decoder_AddRef,
+    video_decoder_Release,
+    video_decoder_GetVideoDecoderService,
+    video_decoder_GetCreationParameters,
+    video_decoder_GetBuffer,
+    video_decoder_ReleaseBuffer,
+    video_decoder_BeginFrame,
+    video_decoder_EndFrame,
+    video_decoder_Execute,
+};
+
 static HRESULT WINAPI device_manager_decoder_service_CreateSurface(IDirectXVideoDecoderService *iface,
         UINT width, UINT height, UINT backbuffers, D3DFORMAT format, D3DPOOL pool, DWORD usage, DWORD dxvaType,
         IDirect3DSurface9 **surfaces, HANDLE *shared_handle)
 {
-    FIXME("%p, %u, %u, %u, %#x, %d, %ld, %ld, %p, %p.\n", iface, width, height, backbuffers, format, pool, usage,
-            dxvaType, surfaces, shared_handle);
+    struct device_manager *manager = impl_from_IDirectXVideoDecoderService(iface);
+    unsigned int i;
+    HRESULT hr = S_OK;
 
-    return E_NOTIMPL;
+    if (backbuffers >= UINT_MAX || !surfaces)
+        return E_INVALIDARG;
+    memset(surfaces, 0, (backbuffers + 1) * sizeof(*surfaces));
+    for (i = 0; i <= backbuffers && SUCCEEDED(hr); ++i)
+        hr = IDirect3DDevice9_CreateOffscreenPlainSurface(manager->device, width, height, format, pool, &surfaces[i], NULL);
+    if (FAILED(hr))
+        while (i--)
+            if (surfaces[i])
+            {
+                IDirect3DSurface9_Release(surfaces[i]);
+                surfaces[i] = NULL;
+            }
+    return hr;
 }
 
 static HRESULT WINAPI device_manager_decoder_service_GetDecoderDeviceGuids(IDirectXVideoDecoderService *iface,
         UINT *count, GUID **guids)
 {
-    FIXME("%p, %p, %p.\n", iface, count, guids);
-
-    return E_NOTIMPL;
+    if (!count || !guids) return E_POINTER;
+    if (!(*guids = CoTaskMemAlloc(sizeof(decoder_profiles)))) return E_OUTOFMEMORY;
+    memcpy(*guids, decoder_profiles, sizeof(decoder_profiles));
+    *count = ARRAY_SIZE(decoder_profiles);
+    return S_OK;
 }
 
 static HRESULT WINAPI device_manager_decoder_service_GetDecoderRenderTargets(IDirectXVideoDecoderService *iface,
         REFGUID guid, UINT *count, D3DFORMAT **formats)
 {
-    FIXME("%p, %s, %p, %p.\n", iface, debugstr_guid(guid), count, formats);
-
-    return E_NOTIMPL;
+    if (!count || !formats || !is_decoder_profile(guid)) return E_INVALIDARG;
+    if (!(*formats = CoTaskMemAlloc(sizeof(**formats)))) return E_OUTOFMEMORY;
+    (*formats)[0] = D3DFMT_NV12;
+    *count = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI device_manager_decoder_service_GetDecoderConfigurations(IDirectXVideoDecoderService *iface,
         REFGUID guid, const DXVA2_VideoDesc *video_desc, void *reserved, UINT *count, DXVA2_ConfigPictureDecode **configs)
 {
-    FIXME("%p, %s, %p, %p, %p, %p.\n", iface, debugstr_guid(guid), video_desc, reserved, count, configs);
-
-    return E_NOTIMPL;
+    if (!count || !configs || !video_desc || !is_decoder_profile(guid)) return E_INVALIDARG;
+    if (!(*configs = CoTaskMemAlloc(sizeof(**configs)))) return E_OUTOFMEMORY;
+    memset(*configs, 0, sizeof(**configs));
+    (*configs)->guidConfigBitstreamEncryption = no_encryption;
+    (*configs)->guidConfigMBcontrolEncryption = no_encryption;
+    (*configs)->guidConfigResidDiffEncryption = no_encryption;
+    (*configs)->ConfigBitstreamRaw = IsEqualGUID(guid, &decoder_profiles[0]) ? 2 : 1;
+    *count = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI device_manager_decoder_service_CreateVideoDecoder(IDirectXVideoDecoderService *iface,
         REFGUID guid, const DXVA2_VideoDesc *video_desc, const DXVA2_ConfigPictureDecode *config, IDirect3DSurface9 **rts,
         UINT num_surfaces, IDirectXVideoDecoder **decoder)
 {
-    FIXME("%p, %s, %p, %p, %p, %u, %p.\n", iface, debugstr_guid(guid), video_desc, config, rts, num_surfaces,
-            decoder);
+    struct wg_dxva_open_params params = {0};
+    struct video_decoder *object;
+    unsigned int i;
 
-    return E_NOTIMPL;
+    if (!video_desc || !config || !rts || !num_surfaces || !decoder || !is_decoder_profile(guid)
+            || config->ConfigBitstreamRaw != (IsEqualGUID(guid, &decoder_profiles[0]) ? 2 : 1))
+        return E_INVALIDARG;
+    params.codec = IsEqualGUID(guid, &decoder_profiles[0]) ? WG_DXVA_H264 : WG_DXVA_HEVC;
+    if (dxva_call(unix_wg_dxva_open, &params)) return E_FAIL;
+    if (!(object = calloc(1, sizeof(*object))) || !(object->surfaces = calloc(num_surfaces, sizeof(*object->surfaces))))
+    {
+        struct wg_dxva_close_params close = {params.handle};
+
+        dxva_call(unix_wg_dxva_close, &close);
+        free(object);
+        return E_OUTOFMEMORY;
+    }
+    object->IDirectXVideoDecoder_iface.lpVtbl = &video_decoder_vtbl;
+    object->refcount = 1;
+    object->service = iface;
+    IDirectXVideoDecoderService_AddRef(iface);
+    object->profile = *guid;
+    object->video_desc = *video_desc;
+    object->config = *config;
+    object->handle = params.handle;
+    for (i = 0; i < num_surfaces; ++i)
+    {
+        object->surfaces[i] = rts[i];
+        IDirect3DSurface9_AddRef(rts[i]);
+    }
+    object->surface_count = num_surfaces;
+    *decoder = &object->IDirectXVideoDecoder_iface;
+    return S_OK;
 }
 
 static const IDirectXVideoDecoderServiceVtbl device_manager_decoder_service_vtbl =

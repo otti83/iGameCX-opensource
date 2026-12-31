@@ -15,3 +15,10 @@ wine_dll_leaf() {
         *) echo "$1.dll" ;;
     esac
 }
+
+wine_program_leaf() {
+    case "$1" in
+        *.*) echo "$1" ;;
+        *) echo "$1.exe" ;;
+    esac
+}

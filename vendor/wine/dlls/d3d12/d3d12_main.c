@@ -39,6 +39,9 @@
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
+HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT feature_count, const IID *iids, void *configurations,
+        UINT *configurations_sizes);
+
 static HMODULE vulkan_module;
 
 static __typeof__(vkd3d_create_instance) *p_vkd3d_create_instance;
@@ -91,7 +94,6 @@ static BOOL vkd3d_funcs_ready(void)
 /* FIXME: We should unload vulkan-1.dll. */
 static BOOL WINAPI load_vulkan_dll_once(INIT_ONCE *once, void *param, void **context)
 {
-    vulkan_module = LoadLibraryA("vulkan-1.dll");
     return TRUE;
 }
 
@@ -115,12 +117,153 @@ HRESULT WINAPI D3D12GetDebugInterface(REFIID iid, void **debug)
     return DXGI_ERROR_SDK_COMPONENT_MISSING;
 }
 
+struct igx_device_factory
+{
+    ID3D12DeviceFactory ID3D12DeviceFactory_iface;
+    LONG refcount;
+    D3D12_DEVICE_FACTORY_FLAGS flags;
+};
+
+static inline struct igx_device_factory *impl_from_factory(ID3D12DeviceFactory *iface)
+{
+    return CONTAINING_RECORD(iface, struct igx_device_factory, ID3D12DeviceFactory_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE factory_QueryInterface(ID3D12DeviceFactory *iface, REFIID iid, void **object)
+{
+    if (IsEqualGUID(iid, &IID_ID3D12DeviceFactory) || IsEqualGUID(iid, &IID_IUnknown))
+    {
+        ID3D12DeviceFactory_AddRef(iface);
+        *object = iface;
+        return S_OK;
+    }
+    *object = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE factory_AddRef(ID3D12DeviceFactory *iface)
+{
+    return InterlockedIncrement(&impl_from_factory(iface)->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE factory_Release(ID3D12DeviceFactory *iface)
+{
+    ULONG refcount = InterlockedDecrement(&impl_from_factory(iface)->refcount);
+
+    if (!refcount) free(impl_from_factory(iface));
+    return refcount;
+}
+
+static HRESULT STDMETHODCALLTYPE factory_InitializeFromGlobalState(ID3D12DeviceFactory *iface) { return S_OK; }
+static HRESULT STDMETHODCALLTYPE factory_ApplyToGlobalState(ID3D12DeviceFactory *iface) { return S_OK; }
+
+static HRESULT STDMETHODCALLTYPE factory_SetFlags(ID3D12DeviceFactory *iface, D3D12_DEVICE_FACTORY_FLAGS flags)
+{
+    impl_from_factory(iface)->flags = flags;
+    return S_OK;
+}
+
+static D3D12_DEVICE_FACTORY_FLAGS STDMETHODCALLTYPE factory_GetFlags(ID3D12DeviceFactory *iface)
+{
+    return impl_from_factory(iface)->flags;
+}
+
+static HRESULT STDMETHODCALLTYPE factory_GetConfigurationInterface(ID3D12DeviceFactory *iface, REFCLSID clsid,
+        REFIID iid, void **object)
+{
+    return D3D12GetInterface(clsid, iid, object);
+}
+
+static HRESULT STDMETHODCALLTYPE factory_EnableExperimentalFeatures(ID3D12DeviceFactory *iface, UINT count,
+        const IID *iids, void *structs, UINT *sizes)
+{
+    return D3D12EnableExperimentalFeatures(count, iids, structs, sizes);
+}
+
+static HRESULT STDMETHODCALLTYPE factory_CreateDevice(ID3D12DeviceFactory *iface, IUnknown *adapter,
+        D3D_FEATURE_LEVEL level, REFIID iid, void **device)
+{
+    return D3D12CreateDevice(adapter, level, iid, device);
+}
+
+static const ID3D12DeviceFactoryVtbl factory_vtbl =
+{
+    factory_QueryInterface,
+    factory_AddRef,
+    factory_Release,
+    factory_InitializeFromGlobalState,
+    factory_ApplyToGlobalState,
+    factory_SetFlags,
+    factory_GetFlags,
+    factory_GetConfigurationInterface,
+    factory_EnableExperimentalFeatures,
+    factory_CreateDevice,
+};
+
+static HRESULT STDMETHODCALLTYPE config_QueryInterface(ID3D12SDKConfiguration1 *iface, REFIID iid, void **object)
+{
+    if (IsEqualGUID(iid, &IID_ID3D12SDKConfiguration1) || IsEqualGUID(iid, &IID_ID3D12SDKConfiguration)
+            || IsEqualGUID(iid, &IID_IUnknown))
+    {
+        *object = iface;
+        return S_OK;
+    }
+    *object = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE config_AddRef(ID3D12SDKConfiguration1 *iface) { return 2; }
+static ULONG STDMETHODCALLTYPE config_Release(ID3D12SDKConfiguration1 *iface) { return 1; }
+
+static HRESULT STDMETHODCALLTYPE config_SetSDKVersion(ID3D12SDKConfiguration1 *iface, UINT version, const char *path)
+{
+    ERR_(winediag)("iGameCX: ID3D12SDKConfiguration::SetSDKVersion(%u, %s): refused (needs developer mode on Windows).\n",
+            version, debugstr_a(path));
+    return E_FAIL;
+}
+
+static HRESULT STDMETHODCALLTYPE config_CreateDeviceFactory(ID3D12SDKConfiguration1 *iface, UINT version,
+        const char *path, REFIID iid, void **object)
+{
+    struct igx_device_factory *factory;
+    HRESULT hr;
+
+    if (!object) return E_POINTER;
+    *object = NULL;
+    if (!version) return E_INVALIDARG;
+    ERR_(winediag)("iGameCX: D3D12 SDK %u (%s) asked for a device factory; the built-in runtime serves it.\n",
+            version, debugstr_a(path));
+    if (!(factory = calloc(1, sizeof(*factory)))) return E_OUTOFMEMORY;
+    factory->ID3D12DeviceFactory_iface.lpVtbl = &factory_vtbl;
+    factory->refcount = 1;
+    hr = factory_QueryInterface(&factory->ID3D12DeviceFactory_iface, iid, object);
+    factory_Release(&factory->ID3D12DeviceFactory_iface);
+    return hr;
+}
+
+static void STDMETHODCALLTYPE config_FreeUnusedSDKs(ID3D12SDKConfiguration1 *iface) {}
+
+static const ID3D12SDKConfiguration1Vtbl config_vtbl =
+{
+    config_QueryInterface,
+    config_AddRef,
+    config_Release,
+    config_SetSDKVersion,
+    config_CreateDeviceFactory,
+    config_FreeUnusedSDKs,
+};
+
+static ID3D12SDKConfiguration1 sdk_configuration = { &config_vtbl };
+
 HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID iid, void **object)
 {
-    ERR_(winediag)("iGameCX: D3D12GetInterface(clsid %s, iid %s) -- not provided, returning E_NOINTERFACE. "
-            "The export exists so this refusal is distinguishable from GetProcAddress returning NULL.\n",
-            debugstr_guid(clsid), debugstr_guid(iid));
+    TRACE("clsid %s, iid %s, object %p.\n", debugstr_guid(clsid), debugstr_guid(iid), object);
 
+    if (IsEqualGUID(clsid, &CLSID_D3D12SDKConfiguration))
+        return config_QueryInterface(&sdk_configuration, iid, object);
+
+    ERR_(winediag)("iGameCX: D3D12GetInterface(clsid %s, iid %s) -- not provided, returning E_NOINTERFACE.\n",
+            debugstr_guid(clsid), debugstr_guid(iid));
     if (object)
         *object = NULL;
     return E_NOINTERFACE;
@@ -382,6 +525,14 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     if (device) *device = NULL;
     return DXGI_ERROR_UNSUPPORTED;
 #endif
+
+    {
+        const UINT *sdk = (const UINT *)GetProcAddress(GetModuleHandleW(NULL), "D3D12SDKVersion");
+        static LONG logged;
+
+        if (sdk && !InterlockedExchange(&logged, 1))
+            ERR_(winediag)("iGameCX: the program ships D3D12 SDK %u; the built-in runtime serves it.\n", *sdk);
+    }
 
     if (igamecx_d12mt_try_create_device(adapter, minimum_feature_level, iid, device, &d12mt_hr))
         return d12mt_hr;

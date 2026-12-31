@@ -7,6 +7,7 @@
 #include "winbase.h"
 #include "winternl.h"
 #include "d3d12.h"
+#include "d3d12video.h"
 #include "dxgi1_4.h"
 
 #include "d12mt_unixlib.h"
@@ -20,6 +21,16 @@ ID3D12Resource *d12mt_sparse_resource_create(UINT64, ID3D12Device *, UINT);
 ID3D12Heap *d12mt_sparse_heap_create(UINT64, const D3D12_HEAP_DESC *, ID3D12Device *, UINT);
 UINT64 d12mt_sparse_resource_handle(ID3D12Resource *, ID3D12Device *, UINT *);
 UINT64 d12mt_sparse_heap_handle(ID3D12Heap *, ID3D12Device *, UINT);
+
+void d12mt_queue_execute_native( ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists );
+
+struct d12mt_video_queue;
+HRESULT d12mt_video_device_create( ID3D12Device *device, void **out );
+ID3D12CommandAllocator *d12mt_video_allocator_create( ID3D12Device *device );
+HRESULT d12mt_video_list_create( ID3D12Device *device, BOOL recording, REFIID riid, void **out );
+void d12mt_video_execute( struct d12mt_video_queue **state, ID3D12CommandQueue *queue, ID3D12Device *device,
+        UINT count, ID3D12CommandList *const *lists );
+void d12mt_video_queue_destroy( struct d12mt_video_queue *state );
 
 ID3D12CommandAllocator *d12mt_allocator_create( UINT64 handle );
 ID3D12Fence *d12mt_fence_create( UINT64 handle );
@@ -64,5 +75,25 @@ static inline void d12mt_pin_module( void )
     GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                         (const WCHAR *)d12mt_pin_module, &module );
 }
+
+struct d12mt_private_entry
+{
+    struct d12mt_private_entry *next;
+    GUID tag;
+    BOOL is_interface;
+    UINT size;
+    union { IUnknown *object; void *data; } u;
+};
+
+struct d12mt_private_store
+{
+    SRWLOCK lock;
+    struct d12mt_private_entry *head;
+};
+
+void d12mt_private_store_cleanup( struct d12mt_private_store *store );
+HRESULT d12mt_private_store_set( struct d12mt_private_store *store, REFGUID tag, UINT size, const void *data,
+        BOOL is_interface );
+HRESULT d12mt_private_store_get( struct d12mt_private_store *store, REFGUID tag, UINT *size, void *data );
 
 #endif

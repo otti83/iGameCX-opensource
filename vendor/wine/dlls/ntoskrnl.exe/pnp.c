@@ -69,15 +69,8 @@ static int igamecx_env_is_set( const char *name_a )
 
 void wine_igamecx_module_trace( const char *env_name, const char *msg )
 {
-    HANDLE h;
-    IO_STATUS_BLOCK io = {{0}};
-    SIZE_T n = 0;
-
     if (!igamecx_env_is_set( env_name )) return;
-    h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
-    if (!h || h == INVALID_HANDLE_VALUE) return;
-    while (msg[n]) n++;
-    NtWriteFile( h, NULL, NULL, NULL, &io, (void *)msg, (ULONG)n, NULL, NULL );
+    __wine_dbg_write( msg, strlen(msg) );
 }
 
 void wine_igamecx_trace_kv( const char *env_name, const char *prefix,

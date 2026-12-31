@@ -511,6 +511,12 @@ HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *l
         return E_FAIL;
     }
 
+    if (!dxgi_adapter->wined3d_adapter)
+    {
+        ERR("A wined3d device layer is not available on the d12mt backend; returning DXGI_ERROR_UNSUPPORTED.\n");
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
     /* Unlike other flags, this flag does not change device behaviour, but
      * instead causes creation to fail if "video support" is not available.
      *

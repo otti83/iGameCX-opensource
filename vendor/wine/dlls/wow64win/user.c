@@ -3028,6 +3028,36 @@ NTSTATUS WINAPI wow64_NtUserGetPointerInfoList( UINT *args )
     return ret;
 }
 
+NTSTATUS WINAPI wow64_NtUserGetTouchInputInfo( UINT *args )
+{
+    HTOUCHINPUT handle = get_handle( &args );
+    UINT count = get_ulong( &args );
+    struct
+    {
+        LONG x, y;
+        ULONG hSource;
+        DWORD dwID, dwFlags, dwMask, dwTime;
+        ULONG dwExtraInfo;
+        DWORD cxContact, cyContact;
+    } *inputs32 = get_ptr( &args );
+    int size = get_ulong( &args );
+    TOUCHINPUT input;
+
+    if (!count || !inputs32 || size != sizeof(*inputs32)) return NtUserGetTouchInputInfo( handle, 0, NULL, 0 );
+    if (!NtUserGetTouchInputInfo( handle, 1, &input, sizeof(input) )) return FALSE;
+    inputs32->x = input.x;
+    inputs32->y = input.y;
+    inputs32->hSource = HandleToUlong( input.hSource );
+    inputs32->dwID = input.dwID;
+    inputs32->dwFlags = input.dwFlags;
+    inputs32->dwMask = input.dwMask;
+    inputs32->dwTime = input.dwTime;
+    inputs32->dwExtraInfo = input.dwExtraInfo;
+    inputs32->cxContact = input.cxContact;
+    inputs32->cyContact = input.cyContact;
+    return TRUE;
+}
+
 NTSTATUS WINAPI wow64_NtUserGetPointerType( UINT *args )
 {
     UINT id = get_ulong( &args );

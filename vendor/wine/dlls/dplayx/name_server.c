@@ -98,6 +98,7 @@ void NS_AddRemoteComputerAsNameServer( LPCVOID                      lpcNSAddrHdr
   DPSESSIONDESC2 dpsd;
   DWORD maxNameLength;
   DWORD nameLength;
+  DWORD count = 0;
 
   TRACE( "%p, %p, %p\n", lpcNSAddrHdr, lpcMsg, lpNSInfo );
 
@@ -120,6 +121,13 @@ void NS_AddRemoteComputerAsNameServer( LPCVOID                      lpcNSAddrHdr
     cbReleaseNSNode( lpCacheNode );
   }
 
+  NS_PruneSessionCache( lpNSInfo );
+  for( lpCacheNode = DPQ_FIRST( lpCache->first ); lpCacheNode;
+       lpCacheNode = DPQ_NEXT( lpCacheNode->next ) )
+    count++;
+  if( count >= 256 )
+    return;
+
   /* Add this to the list */
   lpCacheNode = calloc( 1, sizeof( *lpCacheNode ) );
 
@@ -130,6 +138,11 @@ void NS_AddRemoteComputerAsNameServer( LPCVOID                      lpcNSAddrHdr
   }
 
   lpCacheNode->lpNSAddrHdr = malloc( dwHdrSize );
+  if( !lpCacheNode->lpNSAddrHdr )
+  {
+    free( lpCacheNode );
+    return;
+  }
   CopyMemory( lpCacheNode->lpNSAddrHdr, lpcNSAddrHdr, dwHdrSize );
 
   dpsd = lpcMsg->sd;

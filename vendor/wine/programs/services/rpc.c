@@ -1289,6 +1289,15 @@ DWORD __cdecl svcctl_StartServiceW(
     if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
         return ERROR_SERVICE_DISABLED;
 
+#ifdef IGX_SCM_DLL
+    if (!wcsicmp(service->service_entry->name, L"RpcSs") &&
+        !(dwNumServiceArgs == 1 && lpServiceArgVectors && !wcscmp(lpServiceArgVectors[0], L"igx-local-server")))
+    {
+        WINE_WARN("RpcSs is not started here: no local COM server is registered for the class\n");
+        return ERROR_SERVICE_DISABLED;
+    }
+#endif
+
     if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
         return ERROR_SERVICE_DATABASE_LOCKED;
 
@@ -2218,8 +2227,10 @@ DWORD RPC_Init(void)
         return err;
     }
 
+#ifndef IGX_SCM_DLL
     NtSetInformationProcess( GetCurrentProcess(), ProcessWineMakeProcessSystem,
                              &exit_event, sizeof(HANDLE *) );
+#endif
     return ERROR_SUCCESS;
 }
 

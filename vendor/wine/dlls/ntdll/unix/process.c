@@ -739,7 +739,7 @@ static NTSTATUS igx_spawn_in_slot( const RTL_USER_PROCESS_PARAMETERS *params, in
     int (*spawn)( const struct igx_slot_spawn_request * ) =
         (int (*)( const struct igx_slot_spawn_request * ))dlsym( RTLD_DEFAULT, "igx_host_slot_spawn" );
     char socket_env[64], reserve_env[64], band_env[64];
-    const char *env[14], *band_size, *be, *orig;
+    const char *env[14], *band_size, *be, *orig, *pe32;
     BOOL box64;
     struct igx_slot_spawn_request req;
     WORD machine = pe_info->machine;
@@ -757,8 +757,9 @@ static NTSTATUS igx_spawn_in_slot( const RTL_USER_PROCESS_PARAMETERS *params, in
     env[n++] = machine == IMAGE_FILE_MACHINE_I386 ? "IGAMECX_GUEST_BASE=1" : "IGAMECX_GUEST_BASE";
     be = getenv( "IGAMECX_CPU_BACKEND" );
     orig = getenv( "IGAMECX_CPU_BACKEND_PARENT" );
+    pe32 = getenv( "IGAMECX_BOX64_PE32" );
     box64 = (be && !strcmp( be, "box64" )) || (orig && !strcmp( orig, "box64" ));
-    if (box64 && is_machine_64bit( machine ))
+    if (box64 && (is_machine_64bit( machine ) || !pe32 || pe32[0] != '0'))
     {
         env[n++] = "IGAMECX_CPU_BACKEND=box64";
         env[n++] = "IGAMECX_CPU_BACKEND_PARENT";
@@ -1062,6 +1063,13 @@ NTSTATUS wow64_wine_spawnvp( void *args )
     return ret;
 }
 #endif
+
+static BOOL igx_in_app_host(void)
+{
+    static int found = -1;
+    if (found < 0) found = dlsym( RTLD_DEFAULT, "igx_host_slot_spawn" ) != NULL;
+    return found;
+}
 
 /***********************************************************************
  *           fork_and_exec
@@ -1455,7 +1463,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
              machine, process_flags, thread_flags );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !igx_in_app_host() && !fork_and_exec( &attr, unix_name, unixdir, params ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );

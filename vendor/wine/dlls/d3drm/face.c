@@ -32,6 +32,36 @@ static inline struct d3drm_face *impl_from_IDirect3DRMFace2(IDirect3DRMFace2 *if
     return CONTAINING_RECORD(iface, struct d3drm_face, IDirect3DRMFace2_iface);
 }
 
+static HRESULT d3drm_face_add_corner(struct d3drm_face *face, DWORD vertex, DWORD normal)
+{
+    if (face->vertex_count == ARRAY_SIZE(face->corners))
+        return D3DRMERR_BADVALUE;
+    face->corners[face->vertex_count][0] = vertex;
+    face->corners[face->vertex_count++][1] = normal;
+    return D3DRM_OK;
+}
+
+static HRESULT d3drm_face_add_vertex(struct d3drm_face *face, D3DVALUE x, D3DVALUE y, D3DVALUE z)
+{
+    DWORD index;
+    HRESULT hr;
+
+    if (!face->builder)
+        return D3DRMERR_BADVALUE;
+    if (FAILED(hr = d3drm_mesh_builder_add_vertex(face->builder, x, y, z, &index)))
+        return hr;
+    return d3drm_face_add_corner(face, index, ~0u);
+}
+
+static void d3drm_face_set_texture(struct d3drm_face *face, IDirect3DRMTexture3 *texture)
+{
+    if (texture)
+        IDirect3DRMTexture3_AddRef(texture);
+    if (face->texture)
+        IDirect3DRMTexture3_Release(face->texture);
+    face->texture = texture;
+}
+
 static HRESULT WINAPI d3drm_face1_QueryInterface(IDirect3DRMFace *iface, REFIID riid, void **out)
 {
     struct d3drm_face *face = impl_from_IDirect3DRMFace(iface);
@@ -79,6 +109,8 @@ static ULONG WINAPI d3drm_face1_Release(IDirect3DRMFace *iface)
     if (!refcount)
     {
         d3drm_object_cleanup((IDirect3DRMObject *)iface, &face->obj);
+        if (face->texture)
+            IDirect3DRMTexture3_Release(face->texture);
         free(face);
     }
 
@@ -198,17 +230,21 @@ static HRESULT WINAPI d3drm_face1_GetClassName(IDirect3DRMFace *iface, DWORD *si
 
 static HRESULT WINAPI d3drm_face1_AddVertex(IDirect3DRMFace *iface, D3DVALUE x, D3DVALUE y, D3DVALUE z)
 {
-    FIXME("iface %p, x %.8e, y %.8e, z %.8e stub!\n", iface, x, y, z);
+    struct d3drm_face *face = impl_from_IDirect3DRMFace(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, x %.8e, y %.8e, z %.8e.\n", iface, x, y, z);
+
+    return d3drm_face_add_vertex(face, x, y, z);
 }
 
 static HRESULT WINAPI d3drm_face1_AddVertexAndNormalIndexed(IDirect3DRMFace *iface,
         DWORD vertex, DWORD normal)
 {
-    FIXME("iface %p, vertex %lu, normal %lu stub!\n", iface, vertex, normal);
+    struct d3drm_face *face = impl_from_IDirect3DRMFace(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, vertex %lu, normal %lu.\n", iface, vertex, normal);
+
+    return d3drm_face_add_corner(face, vertex, normal);
 }
 
 static HRESULT WINAPI d3drm_face2_SetColorRGB(IDirect3DRMFace2 *iface, D3DVALUE red, D3DVALUE green, D3DVALUE blue)
@@ -254,9 +290,18 @@ static HRESULT WINAPI d3drm_face1_SetColor(IDirect3DRMFace *iface, D3DCOLOR colo
 
 static HRESULT WINAPI d3drm_face1_SetTexture(IDirect3DRMFace *iface, IDirect3DRMTexture *texture)
 {
-    FIXME("iface %p, texture %p stub!\n", iface, texture);
+    struct d3drm_face *face = impl_from_IDirect3DRMFace(iface);
+    IDirect3DRMTexture3 *texture3 = NULL;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, texture %p.\n", iface, texture);
+
+    if (texture && FAILED(hr = IDirect3DRMTexture_QueryInterface(texture, &IID_IDirect3DRMTexture3, (void **)&texture3)))
+        return hr;
+    d3drm_face_set_texture(face, texture3);
+    if (texture3)
+        IDirect3DRMTexture3_Release(texture3);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_face1_SetTextureCoordinates(IDirect3DRMFace *iface,
@@ -467,24 +512,29 @@ static HRESULT WINAPI d3drm_face2_GetClassName(IDirect3DRMFace2 *iface, DWORD *s
 
 static HRESULT WINAPI d3drm_face2_AddVertex(IDirect3DRMFace2 *iface, D3DVALUE x, D3DVALUE y, D3DVALUE z)
 {
-    FIXME("iface %p, x %.8e, y %.8e, z %.8e stub!\n", iface, x, y, z);
+    struct d3drm_face *face = impl_from_IDirect3DRMFace2(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, x %.8e, y %.8e, z %.8e.\n", iface, x, y, z);
+
+    return d3drm_face_add_vertex(face, x, y, z);
 }
 
 static HRESULT WINAPI d3drm_face2_AddVertexAndNormalIndexed(IDirect3DRMFace2 *iface,
         DWORD vertex, DWORD normal)
 {
-    FIXME("iface %p, vertex %lu, normal %lu stub!\n", iface, vertex, normal);
+    struct d3drm_face *face = impl_from_IDirect3DRMFace2(iface);
 
-    return E_NOTIMPL;
+    TRACE("iface %p, vertex %lu, normal %lu.\n", iface, vertex, normal);
+
+    return d3drm_face_add_corner(face, vertex, normal);
 }
 
 static HRESULT WINAPI d3drm_face2_SetTexture(IDirect3DRMFace2 *iface, IDirect3DRMTexture3 *texture)
 {
-    FIXME("iface %p, texture %p stub!\n", iface, texture);
+    TRACE("iface %p, texture %p.\n", iface, texture);
 
-    return E_NOTIMPL;
+    d3drm_face_set_texture(impl_from_IDirect3DRMFace2(iface), texture);
+    return D3DRM_OK;
 }
 
 static HRESULT WINAPI d3drm_face2_SetTextureCoordinates(IDirect3DRMFace2 *iface,

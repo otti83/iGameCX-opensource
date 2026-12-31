@@ -470,18 +470,645 @@ static HRESULT WINAPI d3drm_viewport1_Clear(IDirect3DRMViewport *iface)
     return d3drm_viewport2_Clear(&viewport->IDirect3DRMViewport2_iface, D3DRMCLEAR_ALL);
 }
 
+struct rm_light
+{
+    D3DRMLIGHTTYPE type;
+    float r, g, b, range, c, l, q, umbra, penumbra;
+    D3DVECTOR position, direction;
+};
+
+struct rm_render
+{
+    struct d3drm_viewport *viewport;
+    IDirect3DDevice *device;
+    IDirect3DExecuteBuffer *buffer;
+    D3DMATRIXHANDLE matrices[3];
+    struct rm_light lights[32];
+    unsigned int light_count;
+    float ambient[3];
+    D3DVECTOR eye;
+    D3DLVERTEX vertices[999];
+    unsigned int count;
+    D3DTEXTUREHANDLE texture;
+    D3DRMRENDERQUALITY quality;
+    D3DMATRIX world;
+};
+
+#define RM_BUFFER_SIZE (999 * sizeof(D3DLVERTEX) + 333 * sizeof(D3DTRIANGLE) + 512)
+
+static BYTE *rm_instruction(BYTE *p, BYTE op, BYTE size, WORD count)
+{
+    D3DINSTRUCTION *i = (D3DINSTRUCTION *)p;
+
+    i->bOpcode = op;
+    i->bSize = size;
+    i->wCount = count;
+    return p + sizeof(*i);
+}
+
+static BYTE *rm_state(BYTE *p, DWORD type, DWORD value)
+{
+    D3DSTATE *s = (D3DSTATE *)p;
+
+    s->drstRenderStateType = type;
+    s->dwArg[0] = value;
+    return p + sizeof(*s);
+}
+
+static void rm_flush(struct rm_render *r)
+{
+    D3DEXECUTEBUFFERDESC desc = {sizeof(desc)};
+    D3DEXECUTEDATA data = {sizeof(data)};
+    D3DPROCESSVERTICES *pv;
+    D3DTRIANGLE *triangle;
+    BYTE *base, *p;
+    unsigned int i;
+
+    if (!r->count || FAILED(IDirect3DExecuteBuffer_Lock(r->buffer, &desc)))
+    {
+        r->count = 0;
+        return;
+    }
+    base = desc.lpData;
+    memcpy(base, r->vertices, r->count * sizeof(*r->vertices));
+    p = base + r->count * sizeof(*r->vertices);
+    data.dwInstructionOffset = p - base;
+    p = rm_instruction(p, D3DOP_STATERENDER, sizeof(D3DSTATE), 9);
+    p = rm_state(p, D3DRENDERSTATE_ZENABLE, TRUE);
+    p = rm_state(p, D3DRENDERSTATE_ZWRITEENABLE, TRUE);
+    p = rm_state(p, D3DRENDERSTATE_CULLMODE, D3DCULL_CCW);
+    p = rm_state(p, D3DRENDERSTATE_TEXTUREHANDLE, r->texture);
+    p = rm_state(p, D3DRENDERSTATE_TEXTUREPERSPECTIVE, TRUE);
+    p = rm_state(p, D3DRENDERSTATE_TEXTUREMAPBLEND, D3DTBLEND_MODULATE);
+    p = rm_state(p, D3DRENDERSTATE_SPECULARENABLE, TRUE);
+    p = rm_state(p, D3DRENDERSTATE_SHADEMODE,
+            (r->quality & D3DRMSHADE_MASK) == D3DRMSHADE_FLAT ? D3DSHADE_FLAT : D3DSHADE_GOURAUD);
+    p = rm_state(p, D3DRENDERSTATE_FILLMODE, (r->quality & D3DRMFILL_MASK) == D3DRMFILL_POINTS ? D3DFILL_POINT
+            : (r->quality & D3DRMFILL_MASK) == D3DRMFILL_WIREFRAME ? D3DFILL_WIREFRAME : D3DFILL_SOLID);
+    p = rm_instruction(p, D3DOP_STATETRANSFORM, sizeof(D3DSTATE), 3);
+    p = rm_state(p, D3DTRANSFORMSTATE_WORLD, r->matrices[0]);
+    p = rm_state(p, D3DTRANSFORMSTATE_VIEW, r->matrices[1]);
+    p = rm_state(p, D3DTRANSFORMSTATE_PROJECTION, r->matrices[2]);
+    p = rm_instruction(p, D3DOP_PROCESSVERTICES, sizeof(D3DPROCESSVERTICES), 1);
+    pv = (D3DPROCESSVERTICES *)p;
+    memset(pv, 0, sizeof(*pv));
+    pv->dwFlags = D3DPROCESSVERTICES_TRANSFORM;
+    pv->dwCount = r->count;
+    p += sizeof(*pv);
+    p = rm_instruction(p, D3DOP_TRIANGLE, sizeof(D3DTRIANGLE), r->count / 3);
+    for (i = 0; i < r->count / 3; ++i, p += sizeof(*triangle))
+    {
+        triangle = (D3DTRIANGLE *)p;
+        triangle->v1 = i * 3;
+        triangle->v2 = i * 3 + 1;
+        triangle->v3 = i * 3 + 2;
+        triangle->wFlags = D3DTRIFLAG_EDGEENABLETRIANGLE;
+    }
+    p = rm_instruction(p, D3DOP_EXIT, 0, 0);
+    IDirect3DExecuteBuffer_Unlock(r->buffer);
+
+    data.dwVertexCount = r->count;
+    data.dwInstructionLength = p - base - data.dwInstructionOffset;
+    IDirect3DExecuteBuffer_SetExecuteData(r->buffer, &data);
+    if (FAILED(IDirect3DDevice_Execute(r->device, r->buffer, r->viewport->d3d_viewport, D3DEXECUTE_CLIPPED)))
+        ERR("Failed to draw %u vertices.\n", r->count);
+    r->count = 0;
+}
+
+static float rm_dot(const D3DVECTOR *a, const D3DVECTOR *b)
+{
+    return a->x * b->x + a->y * b->y + a->z * b->z;
+}
+
+static D3DVECTOR rm_transform(const D3DVECTOR *v, const D3DMATRIX *m, float w)
+{
+    D3DVECTOR r;
+
+    r.x = v->x * m->_11 + v->y * m->_21 + v->z * m->_31 + w * m->_41;
+    r.y = v->x * m->_12 + v->y * m->_22 + v->z * m->_32 + w * m->_42;
+    r.z = v->x * m->_13 + v->y * m->_23 + v->z * m->_33 + w * m->_43;
+    return r;
+}
+
+static DWORD rm_colour(float a, float r, float g, float b)
+{
+    DWORD ia = min(max(a, 0.0f), 1.0f) * 255.0f + 0.5f, ir = min(max(r, 0.0f), 1.0f) * 255.0f + 0.5f;
+    DWORD ig = min(max(g, 0.0f), 1.0f) * 255.0f + 0.5f, ib = min(max(b, 0.0f), 1.0f) * 255.0f + 0.5f;
+
+    return ia << 24 | ir << 16 | ig << 8 | ib;
+}
+
+static void rm_shade(struct rm_render *r, const D3DVECTOR *position, const D3DVECTOR *normal, D3DCOLOR base,
+        const struct d3drm_material *material, D3DCOLOR *colour, D3DCOLOR *specular)
+{
+    D3DVECTOR p = rm_transform(position, &r->world, 1.0f), n = rm_transform(normal, &r->world, 0.0f), view, l, half;
+    float diffuse[3] = {r->ambient[0], r->ambient[1], r->ambient[2]}, shine[3] = {0.0f}, d, a, spot;
+    const struct rm_light *light;
+    unsigned int i;
+    float cr = ((base >> 16) & 0xff) / 255.0f, cg = ((base >> 8) & 0xff) / 255.0f, cb = (base & 0xff) / 255.0f;
+    float ca = (base >> 24) / 255.0f;
+
+    if ((r->quality & D3DRMLIGHT_MASK) == D3DRMLIGHT_OFF)
+    {
+        *colour = rm_colour(ca, cr, cg, cb);
+        *specular = 0;
+        return;
+    }
+
+    D3DRMVectorNormalize(&n);
+    view.x = r->eye.x - p.x;
+    view.y = r->eye.y - p.y;
+    view.z = r->eye.z - p.z;
+    D3DRMVectorNormalize(&view);
+    for (i = 0; i < r->light_count; ++i)
+    {
+        light = &r->lights[i];
+        a = 1.0f;
+        if (light->type == D3DRMLIGHT_DIRECTIONAL)
+        {
+            l.x = -light->direction.x;
+            l.y = -light->direction.y;
+            l.z = -light->direction.z;
+        }
+        else
+        {
+            l.x = light->position.x - p.x;
+            l.y = light->position.y - p.y;
+            l.z = light->position.z - p.z;
+            d = D3DRMVectorModulus(&l);
+            if (light->range > 0.0f && d > light->range && light->type != D3DRMLIGHT_PARALLELPOINT)
+                continue;
+            if (light->type != D3DRMLIGHT_PARALLELPOINT)
+            {
+                float fade = light->c + light->l * d + light->q * d * d;
+                if (fade > 0.0f)
+                    a = 1.0f / fade;
+            }
+        }
+        D3DRMVectorNormalize(&l);
+        if (light->type == D3DRMLIGHT_SPOT)
+        {
+            spot = -rm_dot(&l, &light->direction);
+            if (spot <= cosf(light->penumbra / 2.0f))
+                continue;
+            if (spot < cosf(light->umbra / 2.0f))
+                a *= (spot - cosf(light->penumbra / 2.0f)) / (cosf(light->umbra / 2.0f) - cosf(light->penumbra / 2.0f));
+        }
+        if ((d = rm_dot(&n, &l)) <= 0.0f)
+            continue;
+        diffuse[0] += light->r * d * a;
+        diffuse[1] += light->g * d * a;
+        diffuse[2] += light->b * d * a;
+        if (material && material->power > 0.0f)
+        {
+            half.x = l.x + view.x;
+            half.y = l.y + view.y;
+            half.z = l.z + view.z;
+            D3DRMVectorNormalize(&half);
+            d = rm_dot(&n, &half);
+            d = d > 0.0f ? powf(d, material->power) * a : 0.0f;
+            shine[0] += light->r * d;
+            shine[1] += light->g * d;
+            shine[2] += light->b * d;
+        }
+    }
+
+    *colour = rm_colour(ca, cr * diffuse[0] + (material ? material->emissive.r : 0.0f),
+            cg * diffuse[1] + (material ? material->emissive.g : 0.0f),
+            cb * diffuse[2] + (material ? material->emissive.b : 0.0f));
+    *specular = material ? rm_colour(0.0f, shine[0] * material->specular.r, shine[1] * material->specular.g,
+            shine[2] * material->specular.b) : 0;
+}
+
+static D3DTEXTUREHANDLE rm_texture(struct rm_render *r, IDirect3DRMTexture3 *iface)
+{
+    struct d3drm_texture *texture;
+    DDSURFACEDESC desc = {sizeof(desc)};
+    IDirect3DTexture *d3d_texture;
+    const D3DRMIMAGE *image;
+    unsigned int width = 1, height = 1, x, y, bytes, i;
+
+    if (!iface)
+        return 0;
+    texture = CONTAINING_RECORD(iface, struct d3drm_texture, IDirect3DRMTexture3_iface);
+    if (texture->upload_device == r->device)
+        return texture->handle;
+
+    if (texture->upload)
+        IDirectDrawSurface_Release(texture->upload);
+    texture->upload = NULL;
+    texture->upload_device = r->device;
+    texture->handle = 0;
+
+    image = texture->image;
+    if (!image && !texture->surface)
+        return 0;
+    if (image)
+    {
+        while (width < image->width && width < 1024) width *= 2;
+        while (height < image->height && height < 1024) height *= 2;
+    }
+    else
+    {
+        if (FAILED(IDirectDrawSurface_GetSurfaceDesc(texture->surface, &desc)))
+            return 0;
+        width = desc.dwWidth;
+        height = desc.dwHeight;
+    }
+
+    memset(&desc, 0, sizeof(desc));
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+    desc.dwWidth = width;
+    desc.dwHeight = height;
+    desc.ddpfPixelFormat.dwSize = sizeof(desc.ddpfPixelFormat);
+    desc.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
+    desc.ddpfPixelFormat.dwRGBBitCount = 32;
+    desc.ddpfPixelFormat.dwRBitMask = 0x00ff0000;
+    desc.ddpfPixelFormat.dwGBitMask = 0x0000ff00;
+    desc.ddpfPixelFormat.dwBBitMask = 0x000000ff;
+    desc.ddpfPixelFormat.dwRGBAlphaBitMask = 0xff000000;
+    if (FAILED(IDirectDraw_CreateSurface(r->viewport->device->ddraw, &desc, &texture->upload, NULL)))
+        return 0;
+
+    if (!image)
+    {
+        IDirectDrawSurface_Blt(texture->upload, NULL, texture->surface, NULL, DDBLT_WAIT, NULL);
+    }
+    else if (SUCCEEDED(IDirectDrawSurface_Lock(texture->upload, NULL, &desc, DDLOCK_WAIT, NULL)))
+    {
+        bytes = (image->depth + 7) / 8;
+        for (y = 0; y < height; ++y)
+        {
+            const BYTE *src = (const BYTE *)image->buffer1 + y * image->height / height * image->bytes_per_line;
+            DWORD *dst = (DWORD *)((BYTE *)desc.lpSurface + y * desc.lPitch);
+
+            for (x = 0; x < width; ++x)
+            {
+                const BYTE *s = src + x * image->width / width * bytes;
+                DWORD v = 0;
+
+                if (!image->rgb && image->depth <= 8)
+                {
+                    if (*s < image->palette_size)
+                        v = image->palette[*s].red << 16 | image->palette[*s].green << 8 | image->palette[*s].blue;
+                }
+                else
+                {
+                    DWORD pixel = 0, masks[3] = {image->red_mask, image->green_mask, image->blue_mask};
+
+                    memcpy(&pixel, s, min(bytes, 4));
+                    for (i = 0; i < 3; ++i)
+                    {
+                        DWORD mask = masks[i], shift = 0, value;
+
+                        if (!mask)
+                            continue;
+                        while (!(mask & 1)) { mask >>= 1; ++shift; }
+                        value = (pixel >> shift) & mask;
+                        v |= value * 255 / mask << (16 - 8 * i);
+                    }
+                }
+                dst[x] = 0xff000000 | v;
+            }
+        }
+        IDirectDrawSurface_Unlock(texture->upload, NULL);
+    }
+    if (SUCCEEDED(IDirectDrawSurface_QueryInterface(texture->upload, &IID_IDirect3DTexture, (void **)&d3d_texture)))
+    {
+        IDirect3DTexture_GetHandle(d3d_texture, r->device, &texture->handle);
+        IDirect3DTexture_Release(d3d_texture);
+    }
+    return texture->handle;
+}
+
+struct rm_corner
+{
+    D3DVECTOR position, normal;
+    float u, v;
+};
+
+static void rm_polygon(struct rm_render *r, const struct rm_corner *corners, unsigned int count, D3DCOLOR colour,
+        const struct d3drm_material *material, IDirect3DRMTexture3 *texture)
+{
+    BOOL flat = (r->quality & D3DRMSHADE_MASK) == D3DRMSHADE_FLAT;
+    D3DTEXTUREHANDLE handle = rm_texture(r, texture);
+    D3DCOLOR shaded[32], specular[32];
+    D3DVECTOR a, b, face;
+    unsigned int i, j;
+
+    if (count < 3 || count > ARRAY_SIZE(shaded))
+        return;
+    a.x = corners[2].position.x - corners[1].position.x;
+    a.y = corners[2].position.y - corners[1].position.y;
+    a.z = corners[2].position.z - corners[1].position.z;
+    b.x = corners[0].position.x - corners[1].position.x;
+    b.y = corners[0].position.y - corners[1].position.y;
+    b.z = corners[0].position.z - corners[1].position.z;
+    D3DRMVectorCrossProduct(&face, &a, &b);
+    D3DRMVectorNormalize(&face);
+
+    for (i = 0; i < count; ++i)
+    {
+        const D3DVECTOR *n = flat || !D3DRMVectorModulus((D3DVECTOR *)&corners[i].normal) ? &face : &corners[i].normal;
+
+        rm_shade(r, &corners[flat ? 0 : i].position, n, colour, material, &shaded[i], &specular[i]);
+    }
+
+    for (i = 1; i + 1 < count; ++i)
+    {
+        const unsigned int fan[3] = {0, i, i + 1};
+
+        if (handle != r->texture || r->count == ARRAY_SIZE(r->vertices))
+        {
+            rm_flush(r);
+            r->texture = handle;
+        }
+        for (j = 0; j < 3; ++j)
+        {
+            D3DLVERTEX *v = &r->vertices[r->count++];
+
+            memset(v, 0, sizeof(*v));
+            v->x = corners[fan[j]].position.x;
+            v->y = corners[fan[j]].position.y;
+            v->z = corners[fan[j]].position.z;
+            v->color = shaded[flat ? 0 : fan[j]];
+            v->specular = specular[flat ? 0 : fan[j]];
+            v->tu = corners[fan[j]].u;
+            v->tv = corners[fan[j]].v;
+        }
+    }
+}
+
+static const struct d3drm_material *rm_material(IDirect3DRMMaterial2 *iface)
+{
+    return iface ? CONTAINING_RECORD(iface, struct d3drm_material, IDirect3DRMMaterial2_iface) : NULL;
+}
+
+static void rm_builder_corner(const struct d3drm_mesh_builder *mesh, DWORD vertex, DWORD normal, struct rm_corner *c)
+{
+    memset(c, 0, sizeof(*c));
+    if (vertex < mesh->nb_vertices)
+        c->position = mesh->vertices[vertex];
+    if (normal < mesh->nb_normals)
+        c->normal = mesh->normals[normal];
+    if (vertex < mesh->nb_coords2d)
+    {
+        c->u = mesh->pCoords2d[vertex].u;
+        c->v = mesh->pCoords2d[vertex].v;
+    }
+}
+
+static void rm_mesh_builder(struct rm_render *r, const struct d3drm_mesh_builder *mesh)
+{
+    const DWORD *data = mesh->pFaceData;
+    D3DRMRENDERQUALITY device = r->viewport->device->quality;
+    D3DCOLOR base = mesh->color ? mesh->color : 0xffffffff;
+    struct rm_corner corners[32];
+    unsigned int i, j, n;
+
+    r->quality = device && device < mesh->quality ? device : mesh->quality;
+
+    for (i = 0; data && i < mesh->nb_faces; ++i, data += 1 + data[0] * 2)
+    {
+        const struct mesh_material *m = NULL;
+
+        if (mesh->material_indices && mesh->material_indices[i] < mesh->nb_materials)
+            m = &mesh->materials[mesh->material_indices[i]];
+        n = min(data[0], ARRAY_SIZE(corners));
+        for (j = 0; j < n; ++j)
+            rm_builder_corner(mesh, data[1 + 2 * j], data[2 + 2 * j], &corners[j]);
+        rm_polygon(r, corners, n, m ? m->color : base, rm_material(m && m->material ? m->material : mesh->material),
+                m && m->texture ? m->texture : mesh->texture);
+    }
+
+    for (i = 0; i < mesh->nb_added; ++i)
+    {
+        const struct d3drm_face *face = mesh->faces[i];
+
+        for (j = 0; j < face->vertex_count; ++j)
+            rm_builder_corner(mesh, face->corners[j][0], face->corners[j][1], &corners[j]);
+        rm_polygon(r, corners, face->vertex_count, face->color ? face->color : base, rm_material(mesh->material),
+                face->texture ? face->texture : mesh->texture);
+    }
+}
+
+static void rm_mesh(struct rm_render *r, const struct d3drm_mesh *mesh)
+{
+    D3DRMRENDERQUALITY device = r->viewport->device->quality;
+    struct rm_corner corners[32];
+    unsigned int g, i, j, n;
+
+    r->quality = device ? device : D3DRMRENDER_GOURAUD;
+    for (g = 0; g < mesh->nb_groups; ++g)
+    {
+        const struct mesh_group *group = &mesh->groups[g];
+        const unsigned int *data = group->face_data;
+
+        for (i = 0; i < group->nb_faces; ++i, data += n)
+        {
+            n = group->vertex_per_face ? group->vertex_per_face : *data++;
+            if (n > ARRAY_SIZE(corners))
+                continue;
+            for (j = 0; j < n; ++j)
+            {
+                const D3DRMVERTEX *v = &group->vertices[data[j] < group->nb_vertices ? data[j] : 0];
+
+                corners[j].position = v->position;
+                corners[j].normal = v->normal;
+                corners[j].u = v->tu;
+                corners[j].v = v->tv;
+            }
+            rm_polygon(r, corners, n, group->color ? group->color : 0xffffffff, rm_material(group->material),
+                    group->texture);
+        }
+    }
+}
+
+static void rm_matrix(struct rm_render *r, unsigned int index, D3DMATRIX *matrix)
+{
+    IDirect3DDevice_SetMatrix(r->device, r->matrices[index], matrix);
+}
+
+static void rm_frame(struct rm_render *r, const struct d3drm_frame *frame)
+{
+    struct d3drm_matrix world;
+    SIZE_T i;
+
+    d3drm_frame_world(frame, &world);
+    for (i = 0; i < frame->nb_visuals; ++i)
+    {
+        IDirect3DRMMeshBuilder3 *builder;
+        IDirect3DRMMesh *mesh;
+        IDirect3DRMFrame3 *child;
+        IUnknown *visual = (IUnknown *)frame->visuals[i];
+
+        memcpy(&r->world, &world, sizeof(r->world));
+        rm_matrix(r, 0, &r->world);
+        if (SUCCEEDED(IUnknown_QueryInterface(visual, &IID_IDirect3DRMMeshBuilder3, (void **)&builder)))
+        {
+            rm_mesh_builder(r, CONTAINING_RECORD(builder, struct d3drm_mesh_builder, IDirect3DRMMeshBuilder3_iface));
+            IDirect3DRMMeshBuilder3_Release(builder);
+        }
+        else if (SUCCEEDED(IUnknown_QueryInterface(visual, &IID_IDirect3DRMMesh, (void **)&mesh)))
+        {
+            rm_mesh(r, CONTAINING_RECORD(mesh, struct d3drm_mesh, IDirect3DRMMesh_iface));
+            IDirect3DRMMesh_Release(mesh);
+        }
+        else if (SUCCEEDED(IUnknown_QueryInterface(visual, &IID_IDirect3DRMFrame3, (void **)&child)))
+        {
+            rm_frame(r, unsafe_impl_from_IDirect3DRMFrame3(child));
+            IDirect3DRMFrame3_Release(child);
+        }
+        else
+        {
+            static int once;
+
+            if (!once++)
+                FIXME("Visual %p is of a kind that is not drawn.\n", visual);
+        }
+        rm_flush(r);
+    }
+    for (i = 0; i < frame->nb_children; ++i)
+        rm_frame(r, unsafe_impl_from_IDirect3DRMFrame3(frame->children[i]));
+}
+
+static void rm_collect_lights(struct rm_render *r, const struct d3drm_frame *frame)
+{
+    struct d3drm_matrix world;
+    SIZE_T i;
+
+    d3drm_frame_world(frame, &world);
+    for (i = 0; i < frame->nb_lights; ++i)
+    {
+        const struct d3drm_light *light = CONTAINING_RECORD(frame->lights[i], struct d3drm_light, IDirect3DRMLight_iface);
+        float red = ((light->color >> 16) & 0xff) / 255.0f, green = ((light->color >> 8) & 0xff) / 255.0f;
+        float blue = (light->color & 0xff) / 255.0f;
+        struct rm_light *out;
+
+        if (light->type == D3DRMLIGHT_AMBIENT)
+        {
+            r->ambient[0] += red;
+            r->ambient[1] += green;
+            r->ambient[2] += blue;
+            continue;
+        }
+        if (r->light_count == ARRAY_SIZE(r->lights))
+            continue;
+        out = &r->lights[r->light_count++];
+        out->type = light->type;
+        out->r = red;
+        out->g = green;
+        out->b = blue;
+        out->range = light->range;
+        out->c = light->cattenuation;
+        out->l = light->lattenuation;
+        out->q = light->qattenuation;
+        out->umbra = light->umbra;
+        out->penumbra = light->penumbra;
+        out->position.x = world._41;
+        out->position.y = world._42;
+        out->position.z = world._43;
+        out->direction.x = world._31;
+        out->direction.y = world._32;
+        out->direction.z = world._33;
+        D3DRMVectorNormalize(&out->direction);
+    }
+    for (i = 0; i < frame->nb_children; ++i)
+        rm_collect_lights(r, unsafe_impl_from_IDirect3DRMFrame3(frame->children[i]));
+}
+
+static HRESULT rm_render_scene(struct d3drm_viewport *viewport, struct d3drm_frame *frame)
+{
+    struct d3drm_frame *camera = unsafe_impl_from_IDirect3DRMFrame(viewport->camera), *root;
+    float front = viewport->clip.front, back = viewport->clip.back;
+    D3DEXECUTEBUFFERDESC desc = {sizeof(desc)};
+    D3DMATRIX view = {0}, projection = {0};
+    struct d3drm_matrix world;
+    float half_width, half_height, x, y;
+    struct rm_render *r;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!viewport->d3d_viewport || !camera || !frame)
+        return D3DRMERR_BADOBJECT;
+    if (!(r = calloc(1, sizeof(*r))))
+        return E_OUTOFMEMORY;
+    r->viewport = viewport;
+    r->device = viewport->device->device;
+
+    desc.dwFlags = D3DDEB_BUFSIZE;
+    desc.dwBufferSize = RM_BUFFER_SIZE;
+    if (FAILED(hr = IDirect3DDevice_CreateExecuteBuffer(r->device, &desc, &r->buffer, NULL)))
+        goto done;
+    for (i = 0; i < ARRAY_SIZE(r->matrices); ++i)
+        if (FAILED(hr = IDirect3DDevice_CreateMatrix(r->device, &r->matrices[i])))
+            goto done;
+
+    d3drm_frame_world(camera, &world);
+    r->eye.x = world._41;
+    r->eye.y = world._42;
+    r->eye.z = world._43;
+    {
+        float lx = world._11 * world._11 + world._12 * world._12 + world._13 * world._13;
+        float ly = world._21 * world._21 + world._22 * world._22 + world._23 * world._23;
+        float lz = world._31 * world._31 + world._32 * world._32 + world._33 * world._33;
+
+        view._11 = world._11 / lx; view._21 = world._12 / lx; view._31 = world._13 / lx;
+        view._12 = world._21 / ly; view._22 = world._22 / ly; view._32 = world._23 / ly;
+        view._13 = world._31 / lz; view._23 = world._32 / lz; view._33 = world._33 / lz;
+    }
+    view._41 = -(r->eye.x * view._11 + r->eye.y * view._21 + r->eye.z * view._31);
+    view._42 = -(r->eye.x * view._12 + r->eye.y * view._22 + r->eye.z * view._32);
+    view._43 = -(r->eye.x * view._13 + r->eye.y * view._23 + r->eye.z * view._33);
+    view._44 = 1.0f;
+
+    half_width = (viewport->clip.right - viewport->clip.left) / 2.0f;
+    half_height = (viewport->clip.top - viewport->clip.bottom) / 2.0f;
+    x = (viewport->clip.right + viewport->clip.left) / 2.0f;
+    y = (viewport->clip.top + viewport->clip.bottom) / 2.0f;
+    projection._11 = front / half_width;
+    projection._22 = front / half_height;
+    projection._31 = -x / half_width;
+    projection._32 = -y / half_height;
+    projection._33 = back / (back - front);
+    projection._34 = 1.0f;
+    projection._43 = -front * back / (back - front);
+    rm_matrix(r, 1, &view);
+    rm_matrix(r, 2, &projection);
+
+    for (root = frame; root->parent; root = root->parent)
+        ;
+    rm_collect_lights(r, root);
+
+    IDirect3DDevice_BeginScene(r->device);
+    rm_frame(r, frame);
+    IDirect3DDevice_EndScene(r->device);
+    hr = D3DRM_OK;
+
+done:
+    for (i = 0; i < ARRAY_SIZE(r->matrices); ++i)
+        if (r->matrices[i])
+            IDirect3DDevice_DeleteMatrix(r->device, r->matrices[i]);
+    if (r->buffer)
+        IDirect3DExecuteBuffer_Release(r->buffer);
+    free(r);
+    return hr;
+}
+
 static HRESULT WINAPI d3drm_viewport2_Render(IDirect3DRMViewport2 *iface, IDirect3DRMFrame3 *frame)
 {
-    FIXME("iface %p, frame %p stub!\n", iface, frame);
+    TRACE("iface %p, frame %p.\n", iface, frame);
 
-    return D3DRM_OK;
+    return rm_render_scene(impl_from_IDirect3DRMViewport2(iface), unsafe_impl_from_IDirect3DRMFrame3(frame));
 }
 
 static HRESULT WINAPI d3drm_viewport1_Render(IDirect3DRMViewport *iface, IDirect3DRMFrame *frame)
 {
-    FIXME("iface %p, frame %p stub!\n", iface, frame);
+    TRACE("iface %p, frame %p.\n", iface, frame);
 
-    return D3DRM_OK;
+    return rm_render_scene(impl_from_IDirect3DRMViewport(iface), unsafe_impl_from_IDirect3DRMFrame(frame));
 }
 
 static HRESULT WINAPI d3drm_viewport2_SetFront(IDirect3DRMViewport2 *iface, D3DVALUE front)

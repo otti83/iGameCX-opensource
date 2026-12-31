@@ -653,13 +653,16 @@ static bool amt_from_wg_format_video_indeo(AM_MEDIA_TYPE *mt, const struct wg_fo
         return false;
 
     mt->majortype = MEDIATYPE_Video;
-    if (format->u.video.version == 5)
+    if (format->u.video.version == 5 || format->u.video.version == 4 || format->u.video.version == 3)
     {
         mt->subtype = MEDIASUBTYPE_IV50;
+        mt->subtype.Data1 = format->u.video.version == 5 ? MAKEFOURCC('I','V','5','0')
+                : format->u.video.version == 4 ? MAKEFOURCC('I','V','4','1') : MAKEFOURCC('I','V','3','2');
     }
     else
     {
         FIXME("Unhandled version %u.\n", format->u.video.version);
+        CoTaskMemFree(video_format);
         return false;
     }
     mt->lSampleSize = 1;
@@ -1101,6 +1104,10 @@ static bool amt_to_wg_format_video_indeo(const AM_MEDIA_TYPE *mt, struct wg_form
     format->major_type = WG_MAJOR_TYPE_VIDEO_INDEO;
     if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IV50))
         format->u.video.version = 5;
+    else if (mt->subtype.Data1 == MAKEFOURCC('I','V','4','1'))
+        format->u.video.version = 4;
+    else
+        format->u.video.version = 3;
     format->u.video.width = video_format->bmiHeader.biWidth;
     format->u.video.height = video_format->bmiHeader.biHeight;
     format->u.video.fps_n = 10000000;
@@ -1192,7 +1199,8 @@ bool amt_to_wg_format(const AM_MEDIA_TYPE *mt, struct wg_format *format)
     {
         if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_CVID))
             return amt_to_wg_format_video_cinepak(mt, format);
-        if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IV50))
+        if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IV50) || mt->subtype.Data1 == MAKEFOURCC('I','V','4','1')
+                || mt->subtype.Data1 == MAKEFOURCC('I','V','3','2') || mt->subtype.Data1 == MAKEFOURCC('I','V','3','1'))
             return amt_to_wg_format_video_indeo(mt, format);
         if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_WMV1)
                 || IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_WMV2)

@@ -271,12 +271,7 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
 
 static void igamecx_plugplay_inproc_log( const char *s )
 {
-    HANDLE h = NtCurrentTeb()->Peb->ProcessParameters->hStdError;
-    IO_STATUS_BLOCK io = {{0}};
-    SIZE_T n = 0;
-    if (h == INVALID_HANDLE_VALUE || h == NULL) return;
-    while (s[n]) n++;
-    NtWriteFile( h, NULL, NULL, NULL, &io, (PVOID)s, (ULONG)n, NULL, NULL );
+    __wine_dbg_write( s, strlen(s) );
 }
 
 __declspec(dllexport) DWORD WINAPI igamecx_plugplay_inproc_run( void *param )

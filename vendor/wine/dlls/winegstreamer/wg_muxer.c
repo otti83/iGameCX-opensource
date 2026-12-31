@@ -43,6 +43,10 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
+#ifndef HAVE_FFMPEG
+
 #include <stdio.h>
 
 #include "ntstatus.h"
@@ -557,3 +561,5 @@ NTSTATUS wg_muxer_finalize(void *args)
 
     return STATUS_SUCCESS;
 }
+
+#endif

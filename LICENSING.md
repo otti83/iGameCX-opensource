@@ -11,6 +11,9 @@ notices for code Wine includes in `vendor/wine/NOTICES.md`. Files we added that 
 
 `vendor/wine/CHANGES.iGameCX` marks them "added". `dlls/wineios.drv` is based on Wine's `dlls/wineandroid.drv`.
 
+**FFmpeg** (`vendor/ffmpeg-deps`): the unmodified release archive, LGPL 2.1 or later as configured by `scripts/build-ffmpeg.sh`
+(no `--enable-gpl`, `--enable-version3` or `--enable-nonfree`). **dav1d** (same place): the unmodified release archive, BSD 2-Clause.
+
 **GnuTLS, Nettle, GMP** (`vendor/gnutls-deps/distfiles`): the unmodified release archives; each contains its licence.
 
 **D12MT headers** (`vendor/d12mt/include`): `d12mt_*.h` are MIT (`vendor/d12mt/LICENSES/MIT.txt`). The headers in `vkd3d`,

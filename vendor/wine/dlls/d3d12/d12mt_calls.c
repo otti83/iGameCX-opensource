@@ -13,6 +13,7 @@
 #include <d12mt_present.h>
 #include <d12mt_present_latency_internal.h>
 #include <d12mt_shared_fence_internal.h>
+#include <d12mt_shared_surface_internal.h>
 #include <d12mt_partial_factory.h>
 #include <d12mt_sparse_buffer_internal.h>
 #include <d12mt_sparse_texture_internal.h>
@@ -25,6 +26,7 @@
 #include <d12mt_meta_dispatch_internal.h>
 
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -64,9 +66,14 @@ static HRESULT (*p_d12mt_swapchain_get_buffer)( d12mt_swapchain *sc, uint32_t in
         ID3D12Resource **out );
 static uint32_t (*p_d12mt_swapchain_get_current_index)( d12mt_swapchain *sc );
 static HRESULT (*p_d12mt_swapchain_present)( d12mt_swapchain *sc, const d12mt_present_desc *desc );
+static HRESULT (*p_d12mt_swapchain_set_source_size)( d12mt_swapchain *sc, uint32_t width, uint32_t height );
 static HRESULT (*p_d12mt_swapchain_resize)( d12mt_swapchain *sc, const d12mt_swapchain_desc *desc );
 static void (*p_d12mt_swapchain_destroy)( d12mt_swapchain *sc );
 static int d12mt_present_available;
+static HRESULT (*p_d12mt_swapchain_set_color_space)( d12mt_swapchain *sc, uint32_t color_space );
+static HRESULT (*p_d12mt_swapchain_set_hdr_metadata)( d12mt_swapchain *sc, float min_nits, float max_nits );
+static HRESULT (*p_d12mt_swapchain_get_shown)( d12mt_swapchain *sc, uint32_t *behind, uint64_t *age_ns );
+static float (*p_d12mt_display_headroom)(void);
 
 uint32_t igx_d12mt_native_load( char *err, size_t errlen )
 {
@@ -101,8 +108,13 @@ uint32_t igx_d12mt_native_load( char *err, size_t errlen )
     SOFT_SYM( p_d12mt_swapchain_get_buffer, "d12mt_swapchain_get_buffer" );
     SOFT_SYM( p_d12mt_swapchain_get_current_index, "d12mt_swapchain_get_current_index" );
     SOFT_SYM( p_d12mt_swapchain_present, "d12mt_swapchain_present" );
+    SOFT_SYM( p_d12mt_swapchain_set_source_size, "d12mt_swapchain_set_source_size" );
     SOFT_SYM( p_d12mt_swapchain_resize, "d12mt_swapchain_resize" );
     SOFT_SYM( p_d12mt_swapchain_destroy, "d12mt_swapchain_destroy" );
+    SOFT_SYM( p_d12mt_swapchain_set_color_space, "d12mt_swapchain_set_color_space" );
+    SOFT_SYM( p_d12mt_swapchain_set_hdr_metadata, "d12mt_swapchain_set_hdr_metadata" );
+    SOFT_SYM( p_d12mt_swapchain_get_shown, "d12mt_swapchain_get_shown" );
+    SOFT_SYM( p_d12mt_display_headroom, "d12mt_display_headroom" );
 #undef SOFT_SYM
     d12mt_present_available = ( p_d12mt_swapchain_create && p_d12mt_swapchain_get_buffer
             && p_d12mt_swapchain_get_current_index && p_d12mt_swapchain_present
@@ -698,6 +710,75 @@ void igx_d12mt_op_device_create_placed_resource( struct d12mt_create_placed_reso
     p->hr = (uint32_t)hr;
 }
 
+void igx_d12mt_op_device_create_reserved_resource( struct d12mt_create_reserved_resource_params *p )
+{
+    ID3D12Resource *res = NULL;
+    HRESULT hr = ID3D12Device_CreateReservedResource( dev(p->device), (const D3D12_RESOURCE_DESC *)(uintptr_t)p->desc_ptr,
+            (D3D12_RESOURCE_STATES)p->initial_state, (const D3D12_CLEAR_VALUE *)(uintptr_t)p->clear_value_ptr,
+            &IID_ID3D12Resource, (void **)&res );
+    p->resource = igx_slot_own( res, IGX_SLOT_OBJECT, NULL );
+    p->hr = (uint32_t)hr;
+}
+
+void igx_d12mt_op_device_open_shared_surface( struct d12mt_open_shared_surface_params *p )
+{
+    D3D12_RESOURCE_DESC desc = { D3D12_RESOURCE_DIMENSION_TEXTURE2D };
+    ID12MTSharedSurfaceV2 *shared = NULL;
+    ID3D12Resource *res = NULL;
+    HRESULT hr;
+
+    desc.Width = p->width;
+    desc.Height = p->height;
+    desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.Format = (DXGI_FORMAT)p->format;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    hr = ID3D12Device_QueryInterface( dev(p->device), &IID_ID12MTSharedSurfaceV2, (void **)&shared );
+    if (SUCCEEDED(hr))
+    {
+        hr = shared->lpVtbl->OpenSharedTexture2D( shared, &desc, p->port, &res );
+        shared->lpVtbl->Release( shared );
+    }
+    mach_port_deallocate( mach_task_self(), (mach_port_t)p->port );
+    p->resource = igx_slot_own( res, IGX_SLOT_OBJECT, NULL );
+    p->hr = (uint32_t)hr;
+}
+
+void igx_d12mt_op_device_get_resource_tiling( struct d12mt_get_resource_tiling_params *p )
+{
+    ID3D12Device_GetResourceTiling( dev(p->device), (ID3D12Resource *)(uintptr_t)p->resource,
+            (UINT *)(uintptr_t)p->total_ptr, (D3D12_PACKED_MIP_INFO *)(uintptr_t)p->packed_ptr,
+            (D3D12_TILE_SHAPE *)(uintptr_t)p->shape_ptr, (UINT *)(uintptr_t)p->count_ptr, p->first,
+            (D3D12_SUBRESOURCE_TILING *)(uintptr_t)p->tilings_ptr );
+}
+
+void igx_d12mt_op_queue_update_tile_mappings( struct d12mt_update_tile_mappings_params *p )
+{
+    ID3D12CommandQueue_UpdateTileMappings( (ID3D12CommandQueue *)(uintptr_t)p->queue,
+            (ID3D12Resource *)(uintptr_t)p->resource, p->region_count,
+            (const D3D12_TILED_RESOURCE_COORDINATE *)(uintptr_t)p->coords_ptr,
+            (const D3D12_TILE_REGION_SIZE *)(uintptr_t)p->sizes_ptr, (ID3D12Heap *)(uintptr_t)p->heap,
+            p->range_count, (const D3D12_TILE_RANGE_FLAGS *)(uintptr_t)p->range_flags_ptr,
+            (const UINT *)(uintptr_t)p->heap_offsets_ptr, (const UINT *)(uintptr_t)p->tile_counts_ptr,
+            (D3D12_TILE_MAPPING_FLAGS)p->flags );
+}
+
+void igx_d12mt_op_queue_copy_tile_mappings( struct d12mt_copy_tile_mappings_params *p )
+{
+    ID3D12CommandQueue_CopyTileMappings( (ID3D12CommandQueue *)(uintptr_t)p->queue,
+            (ID3D12Resource *)(uintptr_t)p->dst, (const D3D12_TILED_RESOURCE_COORDINATE *)(uintptr_t)p->dst_coord_ptr,
+            (ID3D12Resource *)(uintptr_t)p->src, (const D3D12_TILED_RESOURCE_COORDINATE *)(uintptr_t)p->src_coord_ptr,
+            (const D3D12_TILE_REGION_SIZE *)(uintptr_t)p->size_ptr, (D3D12_TILE_MAPPING_FLAGS)p->flags );
+}
+
+void igx_d12mt_op_list_copy_tiles( struct d12mt_list_copy_tiles_params *p )
+{
+    ID3D12GraphicsCommandList_CopyTiles( list(p->list), (ID3D12Resource *)(uintptr_t)p->resource,
+            (const D3D12_TILED_RESOURCE_COORDINATE *)(uintptr_t)p->coord_ptr,
+            (const D3D12_TILE_REGION_SIZE *)(uintptr_t)p->size_ptr, (ID3D12Resource *)(uintptr_t)p->buffer,
+            p->buffer_offset, (D3D12_TILE_COPY_FLAGS)p->flags );
+}
+
 void igx_d12mt_op_device_copy_descriptors_simple( struct d12mt_copy_descriptors_simple_params *p )
 {
     D3D12_CPU_DESCRIPTOR_HANDLE dst, src;
@@ -914,7 +995,7 @@ void igx_d12mt_op_resource_map( struct d12mt_resource_map_params *p )
 {
     void *data = NULL;
     HRESULT hr = ID3D12Resource_Map( (ID3D12Resource *)(uintptr_t)p->resource,
-            p->subresource, (const D3D12_RANGE *)(uintptr_t)p->range_ptr, &data );
+            p->subresource, (const D3D12_RANGE *)(uintptr_t)p->range_ptr, p->data ? NULL : &data );
     p->data = (uint64_t)(uintptr_t)data;
     p->hr = (uint32_t)hr;
 }
@@ -923,6 +1004,19 @@ void igx_d12mt_op_resource_unmap( struct d12mt_resource_unmap_params *p )
 {
     ID3D12Resource_Unmap( (ID3D12Resource *)(uintptr_t)p->resource,
             p->subresource, (const D3D12_RANGE *)(uintptr_t)p->range_ptr );
+}
+
+void igx_d12mt_op_resource_write_subresource( struct d12mt_resource_subresource_params *p )
+{
+    p->hr = (uint32_t)ID3D12Resource_WriteToSubresource( (ID3D12Resource *)(uintptr_t)p->resource, p->subresource,
+            (const D3D12_BOX *)(uintptr_t)p->box_ptr, (const void *)(uintptr_t)p->data, p->row_pitch, p->slice_pitch );
+}
+
+void igx_d12mt_op_resource_read_subresource( struct d12mt_resource_subresource_params *p )
+{
+    p->hr = (uint32_t)ID3D12Resource_ReadFromSubresource( (ID3D12Resource *)(uintptr_t)p->resource,
+            (void *)(uintptr_t)p->data, p->row_pitch, p->slice_pitch, p->subresource,
+            (const D3D12_BOX *)(uintptr_t)p->box_ptr );
 }
 
 void igx_d12mt_op_resource_get_gpu_va( struct d12mt_resource_get_gpu_va_params *p )
@@ -1379,6 +1473,24 @@ void igx_d12mt_op_list_draw_indexed_instanced( struct d12mt_list_draw_indexed_pa
             p->instance_count, p->start_index, p->base_vertex, p->start_instance );
 }
 
+void igx_d12mt_op_list_barrier( struct d12mt_list_barrier_params *p )
+{
+    ID3D12GraphicsCommandList7 *list7 = NULL;
+    D3D12_GLOBAL_BARRIER global;
+    D3D12_BARRIER_GROUP group;
+
+    if (FAILED( ID3D12GraphicsCommandList_QueryInterface( list(p->list), &IID_ID3D12GraphicsCommandList7,
+            (void **)&list7 ) )) return;
+    memset( &global, 0, sizeof(global) );
+    global.SyncBefore = global.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+    memset( &group, 0, sizeof(group) );
+    group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+    group.NumBarriers = 1;
+    group.pGlobalBarriers = &global;
+    ID3D12GraphicsCommandList7_Barrier( list7, 1, &group );
+    ID3D12GraphicsCommandList7_Release( list7 );
+}
+
 void igx_d12mt_op_list_resource_barrier( struct d12mt_list_resource_barrier_params *p )
 {
     uint32_t n__ = p->count < (uint32_t)D12MT_MAX_BARRIERS ? p->count : (uint32_t)D12MT_MAX_BARRIERS;
@@ -1670,7 +1782,7 @@ static const igx_host_presentation_v1 *igx_present_svc( void )
     {
         igx_host_presentation_get_v1_fn get = (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
         const igx_host_presentation_v1 *t = get ? get() : NULL;
-        if (t && t->version >= 1 && t->struct_size >= sizeof(*t)) svc = t;
+        if (t && t->version >= 1 && t->struct_size >= IGX_PRESENTATION_BASE_SIZE) svc = t;
         resolved = 1;
     }
     return svc;
@@ -1955,7 +2067,35 @@ void igx_d12mt_op_swapchain_present( struct d12mt_swapchain_present_params *p )
     pd.struct_size = sizeof(pd);
     pd.flags = p->flags;
     pd.minimum_display_duration_ns = p->minimum_display_duration_ns;
+    if (p_d12mt_swapchain_set_source_size)
+        p_d12mt_swapchain_set_source_size( sc_of(p->swapchain), p->source_width, p->source_height );
     p->hr = (uint32_t)p_d12mt_swapchain_present( sc_of(p->swapchain), &pd );
+}
+
+void igx_d12mt_op_swapchain_display( struct d12mt_swapchain_display_params *p )
+{
+    d12mt_swapchain *sc = sc_of(p->swapchain);
+
+    p->hr = (uint32_t)D12MT_E_NOTIMPL;
+    p->behind = 0;
+    p->age_ns = 0;
+    switch (p->op)
+    {
+    case D12MT_DISPLAY_COLOR_SPACE:
+        if (p_d12mt_swapchain_set_color_space) p->hr = p_d12mt_swapchain_set_color_space( sc, p->value );
+        break;
+    case D12MT_DISPLAY_METADATA:
+        if (p_d12mt_swapchain_set_hdr_metadata)
+            p->hr = p_d12mt_swapchain_set_hdr_metadata( sc, p->value / 10000.0f, (float)p->value2 );
+        break;
+    case D12MT_DISPLAY_SHOWN:
+        if (p_d12mt_swapchain_get_shown) p->hr = p_d12mt_swapchain_get_shown( sc, &p->behind, &p->age_ns );
+        break;
+    case D12MT_DISPLAY_HEADROOM:
+        p->behind = p_d12mt_display_headroom ? (uint32_t)(p_d12mt_display_headroom() * 1000.0f) : 1000;
+        p->hr = 0;
+        break;
+    }
 }
 
 void igx_d12mt_op_swapchain_resize( struct d12mt_swapchain_resize_params *p )

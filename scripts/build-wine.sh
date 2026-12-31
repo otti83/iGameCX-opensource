@@ -59,6 +59,7 @@ build_tools() {
 check_lane_flags() {
     grep -q '^CFLAGS .*-include .*igx_slot_env.h' "$1/Makefile" && grep -q '^x86_64_CFLAGS = .*-ffile-prefix-map' "$1/Makefile" ||
         die "$1/Makefile lost its flags (regenerated during the build, a Makefile.in changed?): delete the objects this run built and run again"
+    grep -q '^CFLAGS .*-O2 ' "$1/Makefile" || die "$1/Makefile lost -O2 (regenerated during the build?): delete the objects this run built and run again"
     local ruleless; ruleless=$(grep -a "Nothing to be done for" "$1/make.log" | head -5 || true)
     [ -z "$ruleless" ] || die "$1 has files that no rule makes (see their Makefile.in, ENABLE_ARCHS): $ruleless"
 }
@@ -67,6 +68,7 @@ build_lane() {
     local lane="$1" sdk_name triple min_flag expected build sdk cc cxx audio=0 i386=0 font=0 tls=0 coreaudio_arg=--without-coreaudio archs=aarch64,x86_64
     local freetype_arg=--without-freetype freetype_cflags= freetype_libs= freetype_soname=
     local gnutls_arg=--without-gnutls gnutls_cflags= gnutls_libs= gnutls_soname=
+    local ffmpeg_args=() ffmpeg_prefix=
     local native_defines= framework_overrides=(APPLICATIONSERVICES_LIBS= DISKARBITRATION_LIBS= APPKIT_LIBS= SECURITY_LIBS= IOKIT_LIBS= ac_cv_header_IOKit_IOKitLib_h=no)
     case "$lane" in
         macos|macos-audio|macos-i386)
@@ -181,6 +183,17 @@ build_lane() {
             gnutls_soname="@rpath/libgnutls.30.dylib" ;;
         *) die "unknown lane: $lane" ;;
     esac
+    case "$lane" in
+        macos|macos-i386) ffmpeg_prefix=macos ;;
+        simulator|simulator-i386) ffmpeg_prefix=simulator ;;
+        device|device-i386) ffmpeg_prefix=device ;;
+    esac
+    if [ -n "$ffmpeg_prefix" ]; then
+        ffmpeg_prefix="${IGAMECX_FFMPEG_OUT:-$ROOT/vendor/ffmpeg-deps}/prefix-$ffmpeg_prefix"
+        [ -f "$ffmpeg_prefix/lib/libavcodec.dylib" ] || die "build FFmpeg first: bash scripts/build-ffmpeg.sh (missing $ffmpeg_prefix)"
+        ffmpeg_args=(--enable-winegstreamer FFMPEG_CFLAGS="-I$ffmpeg_prefix/include"
+            FFMPEG_LIBS="-L$ffmpeg_prefix/lib -lavformat -lavcodec -lswscale -lswresample -lavutil")
+    fi
     [ -x "$LLVM_MINGW/bin/aarch64-w64-mingw32-clang" ] || die "llvm-mingw missing: $LLVM_MINGW"
     [ -x "$LLVM_MINGW/bin/x86_64-w64-mingw32-clang" ] || die "x86_64 llvm-mingw missing: $LLVM_MINGW"
     [ -x "$TOOLS/tools/winegcc/winegcc" ] || die "host tools missing: run '$0 tools'"
@@ -194,6 +207,7 @@ build_lane() {
     fi
     if [ ! -f "$build/Makefile" ] || [ "${IGAMECX_WINE_RECONFIGURE:-0}" = 1 ] ||
        ! grep -Fxq "srcdir = $WINE" "$build/Makefile" ||
+       { [ -n "$ffmpeg_prefix" ] && ! grep -q "^FFMPEG_CFLAGS = -I$ffmpeg_prefix/include" "$build/Makefile"; } ||
        { [ "$expected" != MACOS ] && [ "$WINE/configure" -nt "$build/config.status" ]; }; then
         (cd "$build" && PATH="$LLVM_MINGW/bin:$PATH" "$WINE/configure" \
             ${config_build[@]+"${config_build[@]}"} --host=aarch64-apple-darwin --with-wine-tools="$TOOLS" \
@@ -212,6 +226,7 @@ build_lane() {
             ac_cv_lib_soname_freetype="$freetype_soname" \
             GNUTLS_CFLAGS="$gnutls_cflags" GNUTLS_LIBS="$gnutls_libs" \
             ac_cv_lib_soname_gnutls="$gnutls_soname" \
+            ${ffmpeg_args[@]+"${ffmpeg_args[@]}"} \
             ${framework_overrides[@]+"${framework_overrides[@]}"} \
             2>&1 | tee configure.log)
     fi
@@ -250,6 +265,15 @@ build_lane() {
     if ! grep -q '^CFLAGS .*-include .*igx_slot_env.h' "$build/Makefile"; then
         sed -i.igx-bak -e "/^CFLAGS *=/s|\$| -include $WINE/include/wine/igx_slot_env.h|" "$build/Makefile"
         rm -f "$build/Makefile.igx-bak"
+    fi
+    if ! grep -q '^CFLAGS .*-O2 ' "$build/Makefile"; then
+        sed -i.igx-bak -e "/^CFLAGS *=/s|= |= -O2 |" "$build/Makefile"
+        rm -f "$build/Makefile.igx-bak"
+    fi
+    grep -q '^CFLAGS .*-O2 ' "$build/Makefile" || die "no optimisation in CFLAGS: $build/Makefile"
+    if [ "$(cat "$build/.igx-stamp-opt" 2>/dev/null)" != O2 ]; then
+        find "$build" -name '*.o' -not -path '*-windows/*' -delete
+        echo O2 > "$build/.igx-stamp-opt"
     fi
     local slot_headers; slot_headers="$(cat "$WINE/include/wine/igx_slot_env.h" "$WINE/include/wine/igx_slot_heap.h" | shasum -a 256)"
     if [ "$(cat "$build/.igx-stamp-slot-env" 2>/dev/null)" != "$slot_headers" ]; then
@@ -293,13 +317,18 @@ build_lane() {
         local i386_targets=(dlls/ntdll/ntdll.so dlls/wow64cpu/wow64cpu.so \
             dlls/win32u/win32u.so dlls/crypt32/crypt32.so \
             dlls/ws2_32/ws2_32.so dlls/dnsapi/dnsapi.so dlls/secur32/secur32.so dlls/d3d9/d3d9.so \
-            dlls/d3d11/d3d11.so dlls/d3d12/d3d12.so)
+            dlls/d3d11/d3d11.so dlls/d3d12/d3d12.so
+            dlls/winevulkan/winevulkan.so)
         [ "$lane" != macos-i386 ] || i386_targets+=(dlls/dwrite/dwrite.so)
         local i386_dll i386_leaf i386_names
         i386_names=$(wine_dll_names "$ROOT" i386 wine-i386-base-dlls wine-game-dlls)
         for i386_dll in $i386_names; do
             i386_targets+=("dlls/$i386_dll/i386-windows/$(wine_dll_leaf "$i386_dll")")
         done
+        for i386_dll in $(wine_dll_names "$ROOT" i386 wine-programs); do
+            i386_targets+=("programs/$i386_dll/i386-windows/$(wine_program_leaf "$i386_dll")")
+        done
+        i386_targets+=(dlls/winedmo/winedmo.so dlls/winegstreamer/winegstreamer.so dlls/winegstreamer/i386-windows/winegstreamer.dll)
         i386_targets+=(programs/notepad/i386-windows/notepad.exe programs/start/i386-windows/start.exe programs/msiexec/i386-windows/msiexec.exe programs/reg/i386-windows/reg.exe programs/regsvr32/i386-windows/regsvr32.exe dlls/stdole2.tlb/i386-windows/stdole2.tlb dlls/winspool.drv/i386-windows/winspool.drv)
         i386_targets+=(dlls/comctl32_v6/i386-windows/comctl32_v6.dll)
         i386_targets+=(dlls/wow64/aarch64-windows/wow64.dll \
@@ -355,7 +384,9 @@ build_lane() {
         dlls/ws2_32/ws2_32.so dlls/crypt32/crypt32.so dlls/wined3d/wined3d.so dlls/opengl32/opengl32.so
         dlls/netapi32/netapi32.so dlls/winebus.sys/winebus.so dlls/nsiproxy.sys/nsiproxy.so
         dlls/winspool.drv/winspool.so
+        dlls/winedmo/winedmo.so dlls/winegstreamer/winegstreamer.so
         dlls/d3d12/d3d12.so dlls/dxgi/dxgi.so dlls/d3d11/d3d11.so dlls/d3d9/d3d9.so dlls/dwrite/dwrite.so
+        dlls/winevulkan/winevulkan.so
     )
     local nls_file
     for nls_file in "$WINE"/nls/*.nls; do
@@ -387,7 +418,7 @@ build_lane() {
         targets+=("dlls/bthprops.cpl/$arch/bthprops.cpl")
         targets+=("dlls/normaliz/$arch/normaliz.dll")
             targets+=("programs/notepad/$arch/notepad.exe" "programs/cmd/$arch/cmd.exe" "programs/start/$arch/start.exe" "programs/msiexec/$arch/msiexec.exe" "programs/reg/$arch/reg.exe" "programs/regsvr32/$arch/regsvr32.exe")
-        for dll in dinput8 hid wmvcore; do
+        for dll in dinput8 hid wmvcore winegstreamer winedmo; do
             targets+=("dlls/$dll/$arch/$dll.dll")
         done
         for dll in mscoree gdiplus icmp; do
@@ -401,6 +432,9 @@ build_lane() {
     done
     for dll in $(wine_dll_names "$ROOT" x86_64 wine-game-dlls); do
         targets+=("dlls/$dll/x86_64-windows/$(wine_dll_leaf "$dll")")
+    done
+    for dll in $(wine_dll_names "$ROOT" x86_64 wine-programs); do
+        targets+=("programs/$dll/x86_64-windows/$(wine_program_leaf "$dll")")
     done
     targets+=(dlls/wow64/aarch64-windows/wow64.dll dlls/wow64cpu/aarch64-windows/wow64cpu.dll)
     targets+=(dlls/wow64win/aarch64-windows/wow64win.dll)

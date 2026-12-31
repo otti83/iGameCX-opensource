@@ -72,7 +72,10 @@
 #undef HRESULT
 #undef STDMETHODCALLTYPE
 
+#include <math.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -94,112 +97,16 @@
 WINE_DEFAULT_DEBUG_CHANNEL(midi);
 
 #include <TargetConditionals.h>
-#if TARGET_OS_IPHONE
-
-NTSTATUS unix_midi_init(void *args)
-{
-    struct midi_init_params *params = args;
-    *params->err = DRV_FAILURE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_midi_release(void *args)
-{
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_midi_out_message(void *args)
-{
-    struct midi_out_message_params *params = args;
-    params->notify->send_notify = FALSE;
-    *params->err = MMSYSERR_NOTENABLED;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_midi_in_message(void *args)
-{
-    struct midi_in_message_params *params = args;
-    params->notify->send_notify = FALSE;
-    *params->err = MMSYSERR_NOTENABLED;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_midi_notify_wait(void *args)
-{
-    struct midi_notify_wait_params *params = args;
-    *params->quit = TRUE;
-    return STATUS_SUCCESS;
-}
-
-#ifdef _WIN64
-typedef UINT PTR32;
-
-NTSTATUS unix_wow64_midi_init(void *args)
-{
-    struct { PTR32 err; } *params = args;
-    UINT *err = ULongToPtr(params->err);
-    *err = DRV_FAILURE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_wow64_midi_out_message(void *args)
-{
-    struct
-    {
-        UINT dev_id;
-        UINT msg;
-        PTR32 user;
-        PTR32 param_1;
-        PTR32 param_2;
-        PTR32 err;
-        PTR32 notify;
-    } *params = args;
-    struct notify_context *notify = ULongToPtr(params->notify);
-    UINT *err = ULongToPtr(params->err);
-    notify->send_notify = FALSE;
-    *err = MMSYSERR_NOTENABLED;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_wow64_midi_in_message(void *args)
-{
-    struct
-    {
-        UINT dev_id;
-        UINT msg;
-        PTR32 user;
-        PTR32 param_1;
-        PTR32 param_2;
-        PTR32 err;
-        PTR32 notify;
-    } *params = args;
-    struct notify_context *notify = ULongToPtr(params->notify);
-    UINT *err = ULongToPtr(params->err);
-    notify->send_notify = FALSE;
-    *err = MMSYSERR_NOTENABLED;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS unix_wow64_midi_notify_wait(void *args)
-{
-    struct
-    {
-        PTR32 quit;
-        PTR32 notify;
-    } *params = args;
-    BOOL *quit = ULongToPtr(params->quit);
-    *quit = TRUE;
-    return STATUS_SUCCESS;
-}
-#endif /* _WIN64 */
-
-#else
 
 struct midi_dest
 {
     /* graph and synth are only used for MIDI Synth */
     AUGraph graph;
     AudioUnit synth;
+    AudioUnit mixer;
+    BOOL lazy_patches;
+    float peak;
+    UINT silenced;
 
     MIDIEndpointRef dest;
 
@@ -245,6 +152,16 @@ static struct notify_context notify_buffer[NOTIFY_BUFFER_SIZE];
 static struct notify_context *notify_read, *notify_write;
 
 #define MAX_MIDI_SYNTHS 1
+
+static const char *sound_bank_path(void)
+{
+    static char path[1024];
+    const char *nls_dir = getenv("WINE_NLS_DIR");
+
+    if (!nls_dir) return NULL;
+    snprintf(path, sizeof(path), "%s/../soundfont/GeneralUser-GS.sf2", nls_dir);
+    return access(path, R_OK) ? NULL : path;
+}
 
 static void midi_in_lock(BOOL lock)
 {
@@ -429,6 +346,18 @@ NTSTATUS unix_midi_init(void *args)
     notify_read = notify_write = notify_buffer;
     pthread_mutex_unlock(&notify_mutex);
 
+#if TARGET_OS_IPHONE
+    CFRelease(name);
+    sc = !sound_bank_path();
+    if (sc)
+    {
+        ERR("no sound bank: MIDI output is not available\n");
+        *params->err = DRV_FAILURE;
+        return STATUS_SUCCESS;
+    }
+    num_dests = MAX_MIDI_SYNTHS;
+    num_srcs = 0;
+#else
     sc = MIDIClientCreate(name, NULL /* FIXME use notify proc */, NULL, &midi_client);
     if (!sc) igx_slot_own((void *)(OWNED_MIDI | midi_client), IGX_SLOT_AUDIO, retire_midi_client);
     CFRelease(name);
@@ -441,6 +370,7 @@ NTSTATUS unix_midi_init(void *args)
 
     num_dests = MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
     num_srcs = MIDIGetNumberOfSources();
+#endif
 
     TRACE("num_dests %d num_srcs %d\n", num_dests, num_srcs);
 
@@ -550,78 +480,123 @@ NTSTATUS unix_midi_release(void *args)
     return STATUS_SUCCESS;
 }
 
-/*
- *  MIDI Synth Unit
- */
-static BOOL synth_unit_create_default(AUGraph *graph, AudioUnit *synth)
+static BOOL synth_unit_create_default(struct midi_dest *out)
 {
-    AudioComponentDescription desc;
-    AUNode synth_node;
-    AUNode out_node;
+    AudioComponentDescription desc = { .componentManufacturer = kAudioUnitManufacturer_Apple };
+    AUNode synth_node, mixer_node, out_node;
+    const char *bank = sound_bank_path();
     OSStatus sc;
 
-    sc = NewAUGraph(graph);
-    if (sc != noErr)
+    if ((sc = NewAUGraph(&out->graph)))
     {
         ERR("NewAUGraph return %s\n", coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
 
-    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
-    desc.componentFlags = 0;
-    desc.componentFlagsMask = 0;
-
-    /* create synth node */
     desc.componentType = kAudioUnitType_MusicDevice;
-    desc.componentSubType = kAudioUnitSubType_DLSSynth;
-
-    sc = AUGraphAddNode(*graph, &desc, &synth_node);
-    if (sc != noErr)
+#if TARGET_OS_IPHONE
+    desc.componentSubType = kAudioUnitSubType_MIDISynth;
+#else
+    desc.componentSubType = bank ? kAudioUnitSubType_MIDISynth : kAudioUnitSubType_DLSSynth;
+#endif
+    out->lazy_patches = desc.componentSubType == kAudioUnitSubType_MIDISynth;
+    if ((sc = AUGraphAddNode(out->graph, &desc, &synth_node)))
     {
         ERR("AUGraphAddNode cannot create synthNode : %s\n", coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
 
-    /* create out node */
-    desc.componentType = kAudioUnitType_Output;
-    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    desc.componentType = kAudioUnitType_Mixer;
+    desc.componentSubType = kAudioUnitSubType_MultiChannelMixer;
+    if ((sc = AUGraphAddNode(out->graph, &desc, &mixer_node)))
+    {
+        ERR("AUGraphAddNode cannot create mixerNode : %s\n", coreaudio_dbgstr_fourcc(sc));
+        return FALSE;
+    }
 
-    sc = AUGraphAddNode(*graph, &desc, &out_node);
-    if (sc != noErr)
+    desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+    desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
+    if ((sc = AUGraphAddNode(out->graph, &desc, &out_node)))
     {
         ERR("AUGraphAddNode cannot create outNode %s\n", coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
 
-    sc = AUGraphOpen(*graph);
-    if (sc != noErr)
+    if ((sc = AUGraphOpen(out->graph)))
     {
         ERR("AUGraphOpen returns %s\n", coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
 
-    /* connecting the nodes */
-    sc = AUGraphConnectNodeInput(*graph, synth_node, 0, out_node, 0);
-    if (sc != noErr)
+    if ((sc = AUGraphConnectNodeInput(out->graph, synth_node, 0, mixer_node, 0)) ||
+        (sc = AUGraphConnectNodeInput(out->graph, mixer_node, 0, out_node, 0)) ||
+        (sc = AUGraphNodeInfo(out->graph, synth_node, 0, &out->synth)) ||
+        (sc = AUGraphNodeInfo(out->graph, mixer_node, 0, &out->mixer)))
     {
-        ERR("AUGraphConnectNodeInput cannot connect synthNode to outNode : %s\n",
-            coreaudio_dbgstr_fourcc(sc));
+        ERR("cannot connect the synthesiser : %s\n", coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
 
-    /* Get the synth unit */
-    sc = AUGraphNodeInfo(*graph, synth_node, 0, synth);
-    if (sc != noErr)
+    AudioUnitSetParameter(out->mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Input, 0, 0.3f, 0);
+    AudioUnitSetParameter(out->mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Output, 0, 1.0f, 0);
+
+    if (bank)
     {
-        ERR("AUGraphNodeInfo return %s\n", coreaudio_dbgstr_fourcc(sc));
-        return FALSE;
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)bank, strlen(bank), false);
+
+        sc = AudioUnitSetProperty(out->synth, kMusicDeviceProperty_SoundBankURL, kAudioUnitScope_Global, 0, &url, sizeof(url));
+        CFRelease(url);
+        if (sc)
+        {
+            ERR("cannot load the sound bank %s : %s\n", bank, coreaudio_dbgstr_fourcc(sc));
+            return FALSE;
+        }
     }
 
     return TRUE;
 }
 
-static BOOL synth_unit_init(AudioUnit synth, AUGraph graph)
+static void synth_load_patch(struct midi_dest *dest, UInt8 status, UInt8 program)
 {
+    UInt32 on = 1, off = 0;
+
+    AudioUnitSetProperty(dest->synth, kAUMIDISynthProperty_EnablePreload, kAudioUnitScope_Global, 0, &on, sizeof(on));
+    MusicDeviceMIDIEvent(dest->synth, status, program, 0, 0);
+    AudioUnitSetProperty(dest->synth, kAUMIDISynthProperty_EnablePreload, kAudioUnitScope_Global, 0, &off, sizeof(off));
+    MusicDeviceMIDIEvent(dest->synth, status, program, 0, 0);
+}
+
+static OSStatus synth_output_notify(void *context, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
+                                    UInt32 bus, UInt32 frames, AudioBufferList *data)
+{
+    struct midi_dest *dest = context;
+    UInt32 i, j;
+
+    if (!(*flags & kAudioUnitRenderAction_PostRender) || !data) return noErr;
+    for (i = 0; i < data->mNumberBuffers; ++i)
+    {
+        float *samples = data->mBuffers[i].mData;
+        if (!samples) continue;
+        for (j = 0; j < data->mBuffers[i].mDataByteSize / sizeof(float); ++j)
+        {
+            float level = fabsf(samples[j]);
+            if (!(level <= 16.0f)) { samples[j] = 0.0f; dest->silenced++; }
+            else if (level > dest->peak) dest->peak = level;
+        }
+    }
+    return noErr;
+}
+
+static BOOL synth_unit_init(struct midi_dest *dest)
+{
+    AUGraph graph = dest->graph;
+    AudioStreamBasicDescription fmt = {0};
+    UInt32 size = sizeof(fmt);
+    UInt8 chn;
     OSStatus sc;
 
     sc = AUGraphInitialize(graph);
@@ -631,12 +606,21 @@ static BOOL synth_unit_init(AudioUnit synth, AUGraph graph)
         return FALSE;
     }
 
+    dest->peak = 0;
+    dest->silenced = 0;
+    if (!AudioUnitGetProperty(dest->mixer, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, &size) &&
+        (fmt.mFormatFlags & kAudioFormatFlagIsFloat) && fmt.mBitsPerChannel == 32)
+        AudioUnitAddRenderNotify(dest->mixer, synth_output_notify, dest);
+
     sc = AUGraphStart(graph);
     if (sc != noErr)
     {
         ERR("AUGraphStart(%p) returns %s\n", graph, coreaudio_dbgstr_fourcc(sc));
         return FALSE;
     }
+
+    if (dest->lazy_patches)
+        for (chn = 0; chn < 16; chn++) synth_load_patch(dest, 0xc0 | chn, 0);
 
     return TRUE;
 }
@@ -710,13 +694,13 @@ static UINT midi_out_open(WORD dev_id, MIDIOPENDESC *midi_desc, UINT flags, stru
     dest = dests + dev_id;
     if (dest->caps.wTechnology == MOD_SYNTH)
     {
-        if (!synth_unit_create_default(&dest->graph, &dest->synth))
+        if (!synth_unit_create_default(dest))
         {
             ERR("SynthUnit_CreateDefaultSynthUnit dest=%p failed\n", dest);
             return MMSYSERR_ERROR;
         }
         igx_slot_own(dest->graph, IGX_SLOT_AUDIO, retire_synth_graph);
-        if (!synth_unit_init(dest->synth, dest->graph))
+        if (!synth_unit_init(dest))
         {
             ERR("SynthUnit_Initialise dest=%p failed\n", dest);
             return MMSYSERR_ERROR;
@@ -746,9 +730,14 @@ static UINT midi_out_close(WORD dev_id, struct notify_context *notify)
     dest = dests + dev_id;
 
     if (dest->caps.wTechnology == MOD_SYNTH)
+    {
         synth_unit_close(dest->graph);
+        TRACE("synth peak %f\n", dest->peak);
+        if (dest->silenced) ERR("%u samples of the synthesiser were not sound and were silenced\n", dest->silenced);
+    }
     dest->graph = 0;
     dest->synth = 0;
+    dest->mixer = 0;
 
     set_out_notify(notify, dest, dev_id, MOM_CLOSE, 0, 0);
 
@@ -807,6 +796,11 @@ static UINT midi_out_data(WORD dev_id, UINT data)
 
     if (dest->caps.wTechnology == MOD_SYNTH)
     {
+        if (dest->lazy_patches && (bytes[0] & 0xf0) == 0xc0)
+        {
+            synth_load_patch(dest, bytes[0], bytes[1]);
+            return MMSYSERR_NOERROR;
+        }
         sc = MusicDeviceMIDIEvent(dest->synth, bytes[0], bytes[1], bytes[2], 0);
         if (sc != noErr)
         {
@@ -971,7 +965,8 @@ static UINT midi_out_get_volume(WORD dev_id, UINT *volume)
         float left;
 
         if (!once++) FIXME("independent left/right volume not implemented\n");
-        AudioUnitGetParameter(dests[dev_id].synth, kHALOutputParam_Volume, kAudioUnitParameterFlag_Output, 0, &left);
+        if (!dests[dev_id].mixer) return MMSYSERR_NOTENABLED;
+        AudioUnitGetParameter(dests[dev_id].mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Output, 0, &left);
         *volume = (WORD)(left * 0xffff) + ((WORD)(left * 0xffff) << 16);
         return MMSYSERR_NOERROR;
     }
@@ -997,7 +992,8 @@ static UINT midi_out_set_volume(WORD dev_id, UINT volume)
         left  = LOWORD(volume) / 65535.0f;
         right = HIWORD(volume) / 65535.0f;
 
-        AudioUnitSetParameter(dests[dev_id].synth, kHALOutputParam_Volume, kAudioUnitParameterFlag_Output,
+        if (!dests[dev_id].mixer) return MMSYSERR_NOTENABLED;
+        AudioUnitSetParameter(dests[dev_id].mixer, kMultiChannelMixerParam_Volume, kAudioUnitScope_Output,
                               0, fmaxf(left, right), 0);
         return MMSYSERR_NOERROR;
     }
@@ -1769,5 +1765,3 @@ NTSTATUS unix_wow64_midi_notify_wait(void *args)
 }
 
 #endif /* _WIN64 */
-
-#endif

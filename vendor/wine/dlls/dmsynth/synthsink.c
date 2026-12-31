@@ -57,6 +57,8 @@ struct synth_sink
     DWORD written; /* number of bytes written out */
     HANDLE render_stop_event;
     HANDLE render_thread;
+
+    HANDLE timing_done, render_done;
 };
 
 static inline struct synth_sink *impl_from_IDirectMusicSynthSink(IDirectMusicSynthSink *iface)
@@ -235,7 +237,7 @@ struct timing_thread_params
     HANDLE started_event;
 };
 
-static DWORD CALLBACK synth_sink_timing_thread(void *args)
+static DWORD synth_sink_timing_run(void *args)
 {
     struct timing_thread_params *params = args;
     DSBCAPS caps = {.dwSize = sizeof(DSBCAPS)};
@@ -374,7 +376,7 @@ struct render_thread_params
     HANDLE started_event;
 };
 
-static DWORD CALLBACK synth_sink_render_thread(void *args)
+static DWORD synth_sink_render_run(void *args)
 {
     struct render_thread_params *params = args;
     DSBCAPS caps = {.dwSize = sizeof(DSBCAPS)};
@@ -443,6 +445,39 @@ done:
     return 0;
 }
 
+static DWORD synth_sink_thread(void *args, DWORD (*run)(void *), HANDLE done)
+{
+    HMODULE module;
+    DWORD ret;
+
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)synth_sink_thread, &module);
+    ret = run(args);
+    SetEvent(done);
+    FreeLibraryAndExitThread(module, ret);
+}
+
+static DWORD CALLBACK synth_sink_timing_thread(void *args)
+{
+    struct timing_thread_params *params = args;
+    return synth_sink_thread(args, synth_sink_timing_run, params->sink->timing_done);
+}
+
+static DWORD CALLBACK synth_sink_render_thread(void *args)
+{
+    struct render_thread_params *params = args;
+    return synth_sink_thread(args, synth_sink_render_run, params->sink->render_done);
+}
+
+static void synth_sink_join(HANDLE done, HANDLE *thread)
+{
+    HANDLE handles[] = {done, *thread};
+
+    WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE);
+    ResetEvent(done);
+    CloseHandle(*thread);
+    *thread = NULL;
+}
+
 static HRESULT synth_sink_activate(struct synth_sink *This)
 {
     IDirectMusicSynthSink *iface = &This->IDirectMusicSynthSink_iface;
@@ -506,7 +541,7 @@ static HRESULT synth_sink_activate(struct synth_sink *This)
         ERR("Failed to create render thread, error %lu\n", GetLastError());
         hr = HRESULT_FROM_WIN32(GetLastError());
         SetEvent(This->timing_stop_event);
-        WaitForSingleObject(This->timing_thread, INFINITE);
+        synth_sink_join(This->timing_done, &This->timing_thread);
         IDirectSoundBuffer_Release(render_params.buffer);
         IDirectMusicSynth_Release(render_params.synth);
         CloseHandle(render_params.started_event);
@@ -524,11 +559,9 @@ static HRESULT synth_sink_deactivate(struct synth_sink *This)
     if (!This->active) return S_OK;
 
     SetEvent(This->render_stop_event);
-    WaitForSingleObject(This->render_thread, INFINITE);
-    This->render_thread = NULL;
+    synth_sink_join(This->render_done, &This->render_thread);
     SetEvent(This->timing_stop_event);
-    WaitForSingleObject(This->timing_thread, INFINITE);
-    This->timing_thread = NULL;
+    synth_sink_join(This->timing_done, &This->timing_thread);
     This->active = FALSE;
 
     return S_OK;
@@ -591,6 +624,8 @@ static ULONG WINAPI synth_sink_Release(IDirectMusicSynthSink *iface)
 
         This->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&This->cs);
+        CloseHandle(This->render_done);
+        CloseHandle(This->timing_done);
         CloseHandle(This->render_stop_event);
         CloseHandle(This->timing_stop_event);
 
@@ -934,6 +969,8 @@ HRESULT synth_sink_create(IUnknown **ret_iface)
 
     obj->timing_stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     obj->render_stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    obj->timing_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    obj->render_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     InitializeCriticalSectionEx(&obj->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     obj->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
 

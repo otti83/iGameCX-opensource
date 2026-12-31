@@ -26,6 +26,8 @@
 
 #include "config.h"
 
+#ifndef HAVE_FFMPEG
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1209,3 +1211,5 @@ bool wg_format_compare(const struct wg_format *a, const struct wg_format *b)
     assert(0);
     return false;
 }
+
+#endif

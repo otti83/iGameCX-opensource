@@ -74,6 +74,7 @@ static void fe11_drain_shared_after_call(void)
 {
     static __thread int draining;
     TEB *teb;
+    if (!igx_fe11_shared_releases_waiting()) return;
     if (draining || !(teb = NtCurrentTeb())) return;
     draining = 1;
     igx_fe11_drain_shared_releases( (uint64_t)(uintptr_t)teb->ClientId.UniqueProcess,
@@ -92,6 +93,7 @@ static void fe11_drain_shared_after_call(void)
     }
 
 FE11_ENTRY( fe11_unix_create_device, igx_fe11_op_create_device, fe11_create_device_params )
+FE11_ENTRY( fe11_unix_create_device_on12, igx_fe11_op_create_device_on12, fe11_create_device_on12_params )
 FE11_ENTRY( fe11_unix_release, igx_fe11_op_release, fe11_release_params )
 FE11_ENTRY( fe11_unix_device_create_texture2d, igx_fe11_op_device_create_texture2d, fe11_create_texture2d_params )
 FE11_ENTRY( fe11_unix_device_create_rtv, igx_fe11_op_device_create_rtv, fe11_create_rtv_params )
@@ -222,6 +224,7 @@ FE11_ENTRY( fe11_unix_context_clear_view_rects, igx_fe11_op_context_clear_view_r
 FE11_ENTRY( fe11_unix_device_create_fence, igx_fe11_op_device_create_fence, fe11_create_fence_params )
 FE11_ENTRY( fe11_unix_fence_get_completed, igx_fe11_op_fence_get_completed, fe11_fence_get_completed_params )
 FE11_ENTRY( fe11_unix_context_fence, igx_fe11_op_context_fence, fe11_context_fence_params )
+FE11_ENTRY( fe11_unix_shared_fence, igx_fe11_op_shared_fence, fe11_shared_fence_params )
 FE11_ENTRY( fe11_unix_texture2d_get_desc, igx_fe11_op_texture2d_get_desc, fe11_get_desc_params )
 FE11_ENTRY( fe11_unix_texture3d_get_desc, igx_fe11_op_texture3d_get_desc, fe11_get_desc_params )
 FE11_ENTRY( fe11_unix_texture1d_get_desc, igx_fe11_op_texture1d_get_desc, fe11_get_desc_params )
@@ -354,6 +357,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     fe11_unix_device_create_fence,
     fe11_unix_fence_get_completed,
     fe11_unix_context_fence,
+    fe11_unix_create_device_on12,
+    fe11_unix_shared_fence,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_fe11_funcs_count );
@@ -475,6 +480,16 @@ static NTSTATUS wow64_create_device( void *args )
     NTSTATUS status = fe11_unix_create_device( args );
 
     if (!status && (int32_t)params->hr >= 0 && params->device) fe11_guest_attach_device( params->device );
+    return status;
+}
+
+static NTSTATUS wow64_create_device_on12( void *args )
+{
+    struct fe11_create_device_on12_params *params = args;
+    NTSTATUS status = fe11_unix_create_device_on12( args );
+
+    if (!status && (int32_t)params->create.hr >= 0 && params->create.device)
+        fe11_guest_attach_device( params->create.device );
     return status;
 }
 
@@ -620,6 +635,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     fe11_unix_device_create_fence,
     fe11_unix_fence_get_completed,
     fe11_unix_context_fence,
+    wow64_create_device_on12,
+    fe11_unix_shared_fence,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_fe11_funcs_count );

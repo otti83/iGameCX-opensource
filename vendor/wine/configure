@@ -22487,6 +22487,7 @@ wine_fn_config_makefile dlls/ieframe enable_ieframe
 wine_fn_config_makefile dlls/ieframe/tests enable_tests
 wine_fn_config_makefile dlls/ieproxy enable_ieproxy
 wine_fn_config_makefile dlls/iertutil enable_iertutil
+wine_fn_config_makefile dlls/igxscm enable_igxscm
 wine_fn_config_makefile dlls/iertutil/tests enable_tests
 wine_fn_config_makefile dlls/ifsmgr.vxd enable_ifsmgr_vxd
 wine_fn_config_makefile dlls/imaadp32.acm enable_imaadp32_acm

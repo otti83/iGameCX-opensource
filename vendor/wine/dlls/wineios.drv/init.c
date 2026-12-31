@@ -47,15 +47,20 @@ __attribute__((visibility("default"))) pthread_mutex_t *igamecx_ios_framebuffer_
 __attribute__((visibility("default"))) unsigned int   igamecx_ios_surface_flush_count = 0;
 static struct igx_fb_transport shared_frame = IGX_FB_INITIALIZER;
 extern void igx_cursor_close(void);
-__attribute__((visibility("default"))) void igx_slot_image_teardown(void) { igx_fb_close(&shared_frame); igx_cursor_close(); }
+extern void igx_windows_ended(void);
+__attribute__((visibility("default"))) void igx_slot_image_teardown(void)
+{
+    igx_windows_ended();
+    igx_fb_close(&shared_frame);
+    igx_cursor_close();
+}
 static int process_private_frame;
 static DWORD empty_frame_fill;
 
-int igamecx_ios_framebuffer_private_fill(DWORD *fill)
+int igamecx_ios_framebuffer_fill(DWORD *fill)
 {
-    if (!process_private_frame) return 0;
     *fill = empty_frame_fill;
-    return 1;
+    return process_private_frame;
 }
 
 int igamecx_ios_framebuffer_begin_write(void) { return igx_fb_begin_write(&shared_frame); }
@@ -271,6 +276,7 @@ static UINT IOS_UpdateDisplayDevices( const struct gdi_device_manager *device_ma
 }
 
 extern BOOL ios_drain_mouse_events( void );
+extern LRESULT IOS_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam );
 
 static BOOL IOS_ProcessEvents( DWORD mask )
 {
@@ -303,6 +309,7 @@ static const struct user_driver_funcs ios_drv_funcs =
     .pChangeDisplaySettings = IOS_ChangeDisplaySettings,
     .pUpdateDisplayDevices  = IOS_UpdateDisplayDevices,
     .pProcessEvents         = IOS_ProcessEvents,
+    .pWindowMessage         = IOS_WindowMessage,
     .pSetDesktopWindow      = IOS_SetDesktopWindow,
     .pSetCursor             = IOS_SetCursor,
     .pSetCursorPos          = IOS_SetCursorPos,

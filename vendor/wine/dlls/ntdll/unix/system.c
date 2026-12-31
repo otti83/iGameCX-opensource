@@ -4937,7 +4937,14 @@ NTSTATUS WINAPI NtRaiseHardError( NTSTATUS status, ULONG count,
                                   ULONG params_mask, void **params,
                                   HARDERROR_RESPONSE_OPTION option, HARDERROR_RESPONSE *response )
 {
+    ULONG i;
+
     FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );
+    for (i = 0; params && i < count && i < 5; i++)
+    {
+        if (!(params_mask & (1u << i))) FIXME( "  %u: %p\n", i, params[i] );
+        else if (params[i]) FIXME( "  %u: %s\n", i, debugstr_us( params[i] ));
+    }
     return STATUS_NOT_IMPLEMENTED;
 }
 

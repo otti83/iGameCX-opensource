@@ -529,6 +529,9 @@ static int resolve_identifier(struct hlsl_ctx *ctx, const char *text, struct hls
             ret = VAR_IDENTIFIER;
             break;
         }
+        /* "Texture" written as the value of a state is the D3DTA constant, not the type */
+        if (ctx->in_state_block && !ascii_strcasecmp(name, "texture") && strcmp(name, "texture"))
+            continue;
         if (hlsl_get_type(scope, name, false, true))
         {
             ret = TYPE_IDENTIFIER;

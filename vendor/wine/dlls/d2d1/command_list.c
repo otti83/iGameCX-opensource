@@ -1243,3 +1243,223 @@ void d2d_command_list_fill_opacity_mask(struct d2d_command_list *command_list, c
         command->src_rect = d2d_command_list_write_field(data, &offset, src_rect, sizeof(*src_rect));
     }
 }
+
+struct d2d_replay_sink
+{
+    ID2D1CommandSink ID2D1CommandSink_iface;
+    ID2D1DeviceContext *context;
+    D2D1_MATRIX_3X2_F base;
+};
+
+static inline ID2D1DeviceContext *replay_target(ID2D1CommandSink *iface)
+{
+    return CONTAINING_RECORD(iface, struct d2d_replay_sink, ID2D1CommandSink_iface)->context;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_QueryInterface(ID2D1CommandSink *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE replay_AddRef(ID2D1CommandSink *iface)
+{
+    return 1;
+}
+
+static ULONG STDMETHODCALLTYPE replay_Release(ID2D1CommandSink *iface)
+{
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_BeginDraw(ID2D1CommandSink *iface)
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_EndDraw(ID2D1CommandSink *iface)
+{
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetAntialiasMode(ID2D1CommandSink *iface, D2D1_ANTIALIAS_MODE mode)
+{
+    ID2D1DeviceContext_SetAntialiasMode(replay_target(iface), mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetTags(ID2D1CommandSink *iface, D2D1_TAG tag1, D2D1_TAG tag2)
+{
+    ID2D1DeviceContext_SetTags(replay_target(iface), tag1, tag2);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetTextAntialiasMode(ID2D1CommandSink *iface, D2D1_TEXT_ANTIALIAS_MODE mode)
+{
+    ID2D1DeviceContext_SetTextAntialiasMode(replay_target(iface), mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetTextRenderingParams(ID2D1CommandSink *iface, IDWriteRenderingParams *params)
+{
+    ID2D1DeviceContext_SetTextRenderingParams(replay_target(iface), params);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetTransform(ID2D1CommandSink *iface, const D2D1_MATRIX_3X2_F *m)
+{
+    struct d2d_replay_sink *sink = CONTAINING_RECORD(iface, struct d2d_replay_sink, ID2D1CommandSink_iface);
+    const D2D1_MATRIX_3X2_F *b = &sink->base;
+    D2D1_MATRIX_3X2_F r;
+
+    r._11 = m->_11 * b->_11 + m->_12 * b->_21;
+    r._12 = m->_11 * b->_12 + m->_12 * b->_22;
+    r._21 = m->_21 * b->_11 + m->_22 * b->_21;
+    r._22 = m->_21 * b->_12 + m->_22 * b->_22;
+    r._31 = m->_31 * b->_11 + m->_32 * b->_21 + b->_31;
+    r._32 = m->_31 * b->_12 + m->_32 * b->_22 + b->_32;
+    ID2D1DeviceContext_SetTransform(sink->context, &r);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetPrimitiveBlend(ID2D1CommandSink *iface, D2D1_PRIMITIVE_BLEND blend)
+{
+    ID2D1DeviceContext_SetPrimitiveBlend(replay_target(iface), blend);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_SetUnitMode(ID2D1CommandSink *iface, D2D1_UNIT_MODE mode)
+{
+    ID2D1DeviceContext_SetUnitMode(replay_target(iface), mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_Clear(ID2D1CommandSink *iface, const D2D1_COLOR_F *colour)
+{
+    ID2D1DeviceContext_Clear(replay_target(iface), colour);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawGlyphRun(ID2D1CommandSink *iface, D2D1_POINT_2F origin,
+        const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *brush,
+        DWRITE_MEASURING_MODE mode)
+{
+    ID2D1DeviceContext_DrawGlyphRun(replay_target(iface), origin, run, desc, brush, mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawLine(ID2D1CommandSink *iface, D2D1_POINT_2F p0, D2D1_POINT_2F p1,
+        ID2D1Brush *brush, float width, ID2D1StrokeStyle *style)
+{
+    ID2D1DeviceContext_DrawLine(replay_target(iface), p0, p1, brush, width, style);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawGeometry(ID2D1CommandSink *iface, ID2D1Geometry *geometry,
+        ID2D1Brush *brush, float width, ID2D1StrokeStyle *style)
+{
+    ID2D1DeviceContext_DrawGeometry(replay_target(iface), geometry, brush, width, style);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawRectangle(ID2D1CommandSink *iface, const D2D1_RECT_F *rect,
+        ID2D1Brush *brush, float width, ID2D1StrokeStyle *style)
+{
+    ID2D1DeviceContext_DrawRectangle(replay_target(iface), rect, brush, width, style);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawBitmap(ID2D1CommandSink *iface, ID2D1Bitmap *bitmap,
+        const D2D1_RECT_F *dst, float opacity, D2D1_INTERPOLATION_MODE mode, const D2D1_RECT_F *src,
+        const D2D1_MATRIX_4X4_F *perspective)
+{
+    ID2D1DeviceContext_DrawBitmap(replay_target(iface), bitmap, dst, opacity, mode, src, perspective);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawImage(ID2D1CommandSink *iface, ID2D1Image *image,
+        const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, D2D1_INTERPOLATION_MODE interpolation,
+        D2D1_COMPOSITE_MODE composite)
+{
+    ID2D1DeviceContext_DrawImage(replay_target(iface), image, offset, rect, interpolation, composite);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_DrawGdiMetafile(ID2D1CommandSink *iface, ID2D1GdiMetafile *metafile,
+        const D2D1_POINT_2F *offset)
+{
+    ID2D1DeviceContext_DrawGdiMetafile(replay_target(iface), metafile, offset);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_FillMesh(ID2D1CommandSink *iface, ID2D1Mesh *mesh, ID2D1Brush *brush)
+{
+    ID2D1DeviceContext_FillMesh(replay_target(iface), mesh, brush);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_FillOpacityMask(ID2D1CommandSink *iface, ID2D1Bitmap *mask,
+        ID2D1Brush *brush, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+{
+    ID2D1DeviceContext_FillOpacityMask(replay_target(iface), mask, brush, dst, src);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_FillGeometry(ID2D1CommandSink *iface, ID2D1Geometry *geometry,
+        ID2D1Brush *brush, ID2D1Brush *opacity)
+{
+    ID2D1DeviceContext_FillGeometry(replay_target(iface), geometry, brush, opacity);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_FillRectangle(ID2D1CommandSink *iface, const D2D1_RECT_F *rect,
+        ID2D1Brush *brush)
+{
+    ID2D1DeviceContext_FillRectangle(replay_target(iface), rect, brush);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_PushAxisAlignedClip(ID2D1CommandSink *iface, const D2D1_RECT_F *rect,
+        D2D1_ANTIALIAS_MODE mode)
+{
+    ID2D1DeviceContext_PushAxisAlignedClip(replay_target(iface), rect, mode);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_PushLayer(ID2D1CommandSink *iface, const D2D1_LAYER_PARAMETERS1 *params,
+        ID2D1Layer *layer)
+{
+    ID2D1DeviceContext_PushLayer(replay_target(iface), params, layer);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_PopAxisAlignedClip(ID2D1CommandSink *iface)
+{
+    ID2D1DeviceContext_PopAxisAlignedClip(replay_target(iface));
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE replay_PopLayer(ID2D1CommandSink *iface)
+{
+    ID2D1DeviceContext_PopLayer(replay_target(iface));
+    return S_OK;
+}
+
+static const ID2D1CommandSinkVtbl replay_vtbl =
+{
+    replay_QueryInterface, replay_AddRef, replay_Release, replay_BeginDraw, replay_EndDraw, replay_SetAntialiasMode,
+    replay_SetTags, replay_SetTextAntialiasMode, replay_SetTextRenderingParams, replay_SetTransform,
+    replay_SetPrimitiveBlend, replay_SetUnitMode, replay_Clear, replay_DrawGlyphRun, replay_DrawLine,
+    replay_DrawGeometry, replay_DrawRectangle, replay_DrawBitmap, replay_DrawImage, replay_DrawGdiMetafile,
+    replay_FillMesh, replay_FillOpacityMask, replay_FillGeometry, replay_FillRectangle, replay_PushAxisAlignedClip,
+    replay_PushLayer, replay_PopAxisAlignedClip, replay_PopLayer,
+};
+
+HRESULT d2d_command_list_replay(ID2D1CommandList *command_list, ID2D1DeviceContext *context,
+        const D2D1_MATRIX_3X2_F *base)
+{
+    struct d2d_replay_sink sink = {{&replay_vtbl}, context, *base};
+
+    ID2D1DeviceContext_SetTransform(context, base);
+    return ID2D1CommandList_Stream(command_list, &sink.ID2D1CommandSink_iface);
+}

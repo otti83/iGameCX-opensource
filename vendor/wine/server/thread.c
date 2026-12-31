@@ -120,6 +120,7 @@ struct thread_apc
     struct object      *owner;    /* object that queued this apc */
     struct reserve     *reserve;  /* reserve object associated with apc object */
     int                 executed; /* has it been executed by the client? */
+    obj_handle_t        run_handle;
     union apc_call      call;     /* call arguments */
     union apc_result    result;   /* call results once executed */
 };
@@ -128,6 +129,7 @@ static void thread_apc_dump( struct object *obj, int verbose );
 static struct object *thread_apc_get_sync( struct object *obj );
 static void thread_apc_destroy( struct object *obj );
 static void clear_apc_queue( struct list *queue );
+static void cancel_run_apcs( struct thread *thread );
 
 static const struct object_ops thread_apc_ops =
 {
@@ -419,6 +421,7 @@ static inline void init_thread_structure( struct thread *thread )
     list_init( &thread->mutex_list );
     list_init( &thread->d3dkmt_mutexes );
     list_init( &thread->system_apc );
+    list_init( &thread->run_apc );
     list_init( &thread->user_apc );
     list_init( &thread->kernel_object );
 
@@ -614,6 +617,7 @@ static void cleanup_thread( struct thread *thread )
         thread->context = NULL;
     }
     clear_apc_queue( &thread->system_apc );
+    cancel_run_apcs( thread );
     clear_apc_queue( &thread->user_apc );
     free( thread->req_data );
     free( thread->reply_data );
@@ -730,6 +734,7 @@ static struct thread_apc *create_apc( struct object *owner, const union apc_call
         apc->owner       = owner;
         apc->reserve     = NULL;
         apc->executed    = 0;
+        apc->run_handle  = 0;
         apc->result.type = APC_NONE;
         if (owner) grab_object( owner );
 
@@ -1829,6 +1834,35 @@ static void clear_apc_queue( struct list *queue )
     }
 }
 
+static void cancel_run_apcs( struct thread *thread )
+{
+    unsigned int err = get_error();
+    struct list *ptr;
+
+    while ((ptr = list_head( &thread->run_apc )))
+    {
+        struct thread_apc *apc = LIST_ENTRY( ptr, struct thread_apc, entry ), *found;
+
+        list_remove( &apc->entry );
+        if (!apc->owner)
+        {
+            memset( &apc->result, 0, sizeof(apc->result) );
+            apc->result.type = apc->call.type;
+            apc->result.unmap_view.status = thread->process->is_terminating ? STATUS_PROCESS_IS_TERMINATING
+                                                                            : STATUS_THREAD_IS_TERMINATING;
+        }
+        apc->executed = 1;
+        signal_sync( apc->sync );
+        if ((found = (struct thread_apc *)get_handle_obj( thread->process, apc->run_handle, 0, &thread_apc_ops )))
+        {
+            if (found == apc) close_handle( thread->process, apc->run_handle );
+            release_object( found );
+        }
+        release_object( apc );
+    }
+    set_error( err );
+}
+
 /* add an fd to the inflight list */
 /* return list index, or -1 on error */
 int thread_add_inflight_fd( struct thread *thread, int client, int server )
@@ -1948,8 +1982,7 @@ void kill_thread( struct thread *thread, int violent_death )
     {
         while (thread->wait) end_wait( thread, STATUS_THREAD_IS_TERMINATING );
         send_thread_wakeup( thread, 0, thread->exit_code );
-        /* if it is waiting on the socket, we don't need to send a SIGQUIT */
-        violent_death = 0;
+        if (!igx_defer_death) violent_death = 0;
     }
     kill_console_processes( thread, 0 );
     shared_surface_thread_exit( thread );
@@ -2346,7 +2379,7 @@ DECL_HANDLER(select)
     union select_op select_op;
     data_size_t op_size, ctx_size;
     struct context *ctx;
-    struct thread_apc *apc;
+    struct thread_apc *apc, *running;
     const union apc_result *result = get_req_data();
     unsigned int ctx_count;
 
@@ -2416,6 +2449,13 @@ DECL_HANDLER(select)
     {
         if (!(apc = (struct thread_apc *)get_handle_obj( current->process, req->prev_apc,
                                                          0, &thread_apc_ops ))) return;
+        LIST_FOR_EACH_ENTRY( running, &current->run_apc, struct thread_apc, entry )
+        {
+            if (running != apc) continue;
+            list_remove( &apc->entry );
+            release_object( apc );
+            break;
+        }
         apc->result = *result;
         apc->executed = 1;
         if (apc->result.type == APC_CREATE_THREAD)  /* transfer the handle to the caller process */
@@ -2451,6 +2491,9 @@ DECL_HANDLER(select)
         if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
         {
             set_reply_data( &apc->call, sizeof(apc->call) );
+            apc->run_handle = reply->apc_handle;
+            list_add_tail( &current->run_apc, &apc->entry );
+            grab_object( apc );
         }
         else
         {

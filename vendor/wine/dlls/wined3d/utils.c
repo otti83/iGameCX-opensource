@@ -2260,7 +2260,6 @@ static void draw_test_quad(struct wined3d_caps_gl_ctx *ctx, const struct wined3d
         { 1.0f,  1.0f, 0.0f},
     };
     static const char vs_core_header[] =
-        "#version 150\n"
         "in vec4 pos;\n"
         "in vec4 color;\n"
         "out vec4 out_color;\n"
@@ -2278,7 +2277,6 @@ static void draw_test_quad(struct wined3d_caps_gl_ctx *ctx, const struct wined3d
         "    out_color = color;\n"
         "}\n";
     static const char fs_core[] =
-        "#version 150\n"
         "in vec4 out_color;\n"
         "out vec4 fragment_color;\n"
         "\n"
@@ -2294,7 +2292,7 @@ static void draw_test_quad(struct wined3d_caps_gl_ctx *ctx, const struct wined3d
         "{\n"
         "    gl_FragData[0] = out_color;\n"
         "}\n";
-    const char *source[2];
+    const char *source[3], *version;
     GLuint vs_id, fs_id;
     unsigned int i;
 
@@ -2333,19 +2331,20 @@ static void draw_test_quad(struct wined3d_caps_gl_ctx *ctx, const struct wined3d
         BOOL use_glsl_150 = gl_info->glsl_version >= MAKEDWORD_VERSION(1, 50);
 
         ctx->test_program_id = GL_EXTCALL(glCreateProgram());
+        version = gl_info->glsl_version >= MAKEDWORD_VERSION(3, 30) ? "#version 330\n" : "#version 150\n";
 
         vs_id = GL_EXTCALL(glCreateShader(GL_VERTEX_SHADER));
-        source[0] = use_glsl_150 ? vs_core_header : vs_legacy_header;
-        source[1] = vs_body;
-        GL_EXTCALL(glShaderSource(vs_id, 2, source, NULL));
+        source[0] = use_glsl_150 ? version : "";
+        source[1] = use_glsl_150 ? vs_core_header : vs_legacy_header;
+        source[2] = vs_body;
+        GL_EXTCALL(glShaderSource(vs_id, 3, source, NULL));
         GL_EXTCALL(glAttachShader(ctx->test_program_id, vs_id));
-        GL_EXTCALL(glDeleteShader(vs_id));
 
         fs_id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
-        source[0] = use_glsl_150 ? fs_core : fs_legacy;
-        GL_EXTCALL(glShaderSource(fs_id, 1, source, NULL));
+        source[0] = use_glsl_150 ? version : "";
+        source[1] = use_glsl_150 ? fs_core : fs_legacy;
+        GL_EXTCALL(glShaderSource(fs_id, 2, source, NULL));
         GL_EXTCALL(glAttachShader(ctx->test_program_id, fs_id));
-        GL_EXTCALL(glDeleteShader(fs_id));
 
         GL_EXTCALL(glBindAttribLocation(ctx->test_program_id, 0, "pos"));
         GL_EXTCALL(glBindAttribLocation(ctx->test_program_id, 1, "color"));
@@ -2357,6 +2356,8 @@ static void draw_test_quad(struct wined3d_caps_gl_ctx *ctx, const struct wined3d
         print_glsl_info_log(gl_info, vs_id, FALSE);
         GL_EXTCALL(glCompileShader(fs_id));
         print_glsl_info_log(gl_info, fs_id, FALSE);
+        GL_EXTCALL(glDeleteShader(vs_id));
+        GL_EXTCALL(glDeleteShader(fs_id));
         GL_EXTCALL(glLinkProgram(ctx->test_program_id));
         shader_glsl_validate_link(gl_info, ctx->test_program_id);
     }

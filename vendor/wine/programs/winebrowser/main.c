@@ -50,6 +50,7 @@
 #include <ddeml.h>
 
 #include "wine/debug.h"
+#include "wine/igx_ask.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(winebrowser);
 
@@ -381,7 +382,8 @@ static WCHAR *convert_file_uri(IUri *uri)
  */
 int wmain(int argc, WCHAR *argv[])
 {
-    WCHAR *url = argv[1];
+    WCHAR *url = argv[1], *path;
+    DWORD size = 2 * MAX_PATH;
     BSTR display_uri = NULL;
     DWORD scheme;
     IUri *uri;
@@ -405,6 +407,14 @@ int wmain(int argc, WCHAR *argv[])
 
     free(ddeString);
     IUri_GetScheme(uri, &scheme);
+
+    if (scheme == URL_SCHEME_FILE && (path = malloc( size * sizeof(WCHAR) )))
+    {
+        if ((!wcsnicmp( url, L"file:", 5 ) ? SUCCEEDED(PathCreateFromUrlW( url, path, &size, 0 )) : !wcscpy_s( path, size, url )) &&
+            igx_app_opens( path )) return 0;
+        free( path );
+    }
+    else if (igx_app_opens( url )) return 0;
 
     if(scheme == URL_SCHEME_FILE) {
         display_uri = convert_file_uri(uri);

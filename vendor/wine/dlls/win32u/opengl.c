@@ -222,6 +222,7 @@ static const char *parse_version( const char *version, int *major, int *minor )
 {
     const char *ptr = version;
 
+    if (!strncmp( ptr, "OpenGL ES ", 10 )) ptr += 10;
     *major = atoi( ptr );
     if (*major <= 0) *major = 1;
     while (isdigit( *ptr )) ++ptr;
@@ -3117,6 +3118,22 @@ static BOOL win32u_wglBindTexImageARB( HPBUFFERARB client_pbuffer, int buffer )
 
     funcs->p_glGetIntegerv( binding_from_target( pbuffer->texture_target ), &prev_texture );
 
+    if (driver_funcs->bind_in_context)
+    {
+        int prev_fbo = 0, prev_buffer = 0;
+
+        if (!driver_funcs->p_context_activate( current, pbuffer->drawable, pbuffer->drawable )) return GL_FALSE;
+        funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &prev_fbo );
+        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, pbuffer->drawable->read_fbo );
+        funcs->p_glGetIntegerv( GL_READ_BUFFER, &prev_buffer );
+        funcs->p_glReadBuffer( pbuffer->drawable->read_fbo ? drawable_buffer_from_buffer( pbuffer->drawable, source ) : GL_BACK );
+        funcs->p_glCopyTexImage2D( pbuffer->texture_target, 0, pbuffer->texture_format, 0, 0, size.cx, size.cy, 0 );
+        funcs->p_glReadBuffer( prev_buffer );
+        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, prev_fbo );
+        driver_funcs->p_context_activate( current, get_target( current->draw, current ), get_target( current->read, current ) );
+        return GL_TRUE;
+    }
+
     make_thread_context_current( current->root_context, pbuffer->drawable );
     opengl_drawable_flush( pbuffer->drawable, GL_FLUSH_ACTIVATE );
 
@@ -3251,6 +3268,15 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
 
     if (attrs.profile & WGL_CONTEXT_ES2_PROFILE_BIT_EXT)
     {
+        static const struct opengl_context_attrs none;
+        const BOOLEAN *supported = get_root_context( none )->extensions;
+
+        if (supported[WGL_EXT_create_context_es2_profile] && attrs.profile == WGL_CONTEXT_ES2_PROFILE_BIT_EXT)
+        {
+            if (attrs.major < 0) attrs.major = 1;
+            if (attrs.minor < 0) attrs.minor = 0;
+            goto create;
+        }
         FIXME( "OpenGL ES contexts are not supported\n" );
         RtlSetLastWin32Error( ERROR_INVALID_PROFILE_ARB );
         return FALSE;
@@ -3284,6 +3310,7 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
         attrs.profile = WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB;
     }
 
+create:
     if (!(root = get_root_context( attrs )) || (share && share->root_context != root))
     {
         ERR( "Failed to share attrs %s with context %p attrs %s\n", debugstr_opengl_context_attrs( &attrs ),

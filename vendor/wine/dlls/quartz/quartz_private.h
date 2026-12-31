@@ -95,6 +95,9 @@ struct video_window
     const struct video_window_ops *ops;
 };
 
+HRESULT quartz_surface_to_dib(const BYTE *bits, LONG pitch, DWORD layout, unsigned int width, unsigned int height,
+        unsigned int surface_height, BITMAPINFOHEADER *header, BYTE *out);
+
 struct video_window_ops
 {
     void (*get_default_rect)(struct video_window *window, RECT *rect);

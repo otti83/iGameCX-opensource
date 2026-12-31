@@ -2887,6 +2887,38 @@ NTSTATUS system_time_precise( void *args )
 }
 
 
+NTSTATUS counter_params( void *args )
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    struct counter_params *params = args;
+    const volatile unsigned char *cont_hwclock = (const volatile unsigned char *)0xfffffc091;
+    LONGLONG low = LLONG_MIN, high = LLONG_MAX;
+    mach_timebase_info_data_t timebase;
+    int i;
+
+    if (mach_timebase_info( &timebase ) || timebase.numer != 125 || timebase.denom != 3) return STATUS_NOT_SUPPORTED;
+    if (!*cont_hwclock) return STATUS_NOT_SUPPORTED;
+    for (i = 0; i < 1000 && low != high; i++)
+    {
+        ULONGLONG before, after, now;
+
+        __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r" (before) );
+        now = mach_continuous_time();
+        __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r" (after) );
+        low = max( low, (LONGLONG)(now - after) );
+        high = min( high, (LONGLONG)(now - before) );
+        if (low > high) return STATUS_NOT_SUPPORTED;
+    }
+    if (low != high) return STATUS_NOT_SUPPORTED;
+    params->base = low;
+    params->freq = 24000000;
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+
 /******************************************************************************
  *              NtCreateKeyedEvent (NTDLL.@)
  */

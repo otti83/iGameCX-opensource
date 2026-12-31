@@ -1106,7 +1106,7 @@
     SYSCALL_ENTRY( 0x144e, NtUserGetThreadState, 4 ) \
     SYSCALL_ENTRY( 0x144f, NtUserGetTitleBarInfo, 8 ) \
     SYSCALL_ENTRY( 0x1450, NtUserGetTopLevelWindow, 0 ) \
-    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 0 ) \
+    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 16 ) \
     SYSCALL_ENTRY( 0x1452, NtUserGetTouchValidationStatus, 0 ) \
     SYSCALL_ENTRY( 0x1453, NtUserGetUniformSpaceMapping, 0 ) \
     SYSCALL_ENTRY( 0x1454, NtUserGetUnpredictedMessagePos, 0 ) \
@@ -2648,7 +2648,7 @@
     SYSCALL_ENTRY( 0x144e, NtUserGetThreadState, 8 ) \
     SYSCALL_ENTRY( 0x144f, NtUserGetTitleBarInfo, 16 ) \
     SYSCALL_ENTRY( 0x1450, NtUserGetTopLevelWindow, 0 ) \
-    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 0 ) \
+    SYSCALL_ENTRY( 0x1451, NtUserGetTouchInputInfo, 32 ) \
     SYSCALL_ENTRY( 0x1452, NtUserGetTouchValidationStatus, 0 ) \
     SYSCALL_ENTRY( 0x1453, NtUserGetUniformSpaceMapping, 0 ) \
     SYSCALL_ENTRY( 0x1454, NtUserGetUnpredictedMessagePos, 0 ) \
@@ -3849,7 +3849,6 @@
     SYSCALL_STUB( NtUserGetSysMenuOffset ) \
     SYSCALL_STUB( NtUserGetSystemContentRects ) \
     SYSCALL_STUB( NtUserGetTopLevelWindow ) \
-    SYSCALL_STUB( NtUserGetTouchInputInfo ) \
     SYSCALL_STUB( NtUserGetTouchValidationStatus ) \
     SYSCALL_STUB( NtUserGetUniformSpaceMapping ) \
     SYSCALL_STUB( NtUserGetUnpredictedMessagePos ) \

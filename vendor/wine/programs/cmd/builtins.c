@@ -90,6 +90,7 @@ const WCHAR inbuilt[][10] = {
         L"CHOICE",
         L"MKLINK",
         L"",
+        L"MODE",
         L"EXIT"
 };
 static const WCHAR externals[][10] = {
@@ -2458,6 +2459,25 @@ RETURN_CODE WCMD_setshow_directory(struct word_iterator *iterator)
     return errorlevel = return_code;
 }
 
+DWORD WCMD_date_string(WCHAR *buffer, DWORD size)
+{
+    const BOOL us = GetUserDefaultLangID() == MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    return GetDateFormatW(LOCALE_USER_DEFAULT, us ? 0 : DATE_SHORTDATE, NULL, us ? L"ddd MM/dd/yyyy" : NULL, buffer, size);
+}
+
+DWORD WCMD_time_string(WCHAR *buffer, DWORD size)
+{
+    WCHAR separator[4], point[4];
+    SYSTEMTIME st;
+
+    if (size < 24) return 0;
+    GetLocalTime(&st);
+    if (!GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STIME, separator, ARRAY_SIZE(separator))) wcscpy(separator, L":");
+    if (!GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, point, ARRAY_SIZE(point))) wcscpy(point, L".");
+    return swprintf(buffer, size, L"%2u%s%02u%s%02u%s%02u", st.wHour, separator, st.wMinute, separator, st.wSecond,
+                    point, st.wMilliseconds / 10);
+}
+
 /****************************************************************************
  * WCMD_setshow_date
  *
@@ -2472,11 +2492,16 @@ RETURN_CODE WCMD_setshow_date(void)
 
     if (!*param1)
     {
-        if (GetDateFormatW(LOCALE_USER_DEFAULT, 0, NULL, NULL, curdate, ARRAY_SIZE(curdate)))
+        if (WCMD_date_string(curdate, ARRAY_SIZE(curdate)))
         {
-            WCMD_output(WCMD_LoadMessage(WCMD_CURRENTDATE), curdate);
-            if (wcsstr(quals, L"/T") == NULL)
+            if (wcsstr(quals, L"/T"))
             {
+                WCMD_output_asis(curdate);
+                WCMD_output_asis(L"\r\n");
+            }
+            else
+            {
+                WCMD_output(WCMD_LoadMessage(WCMD_CURRENTDATE), curdate);
                 WCMD_output(WCMD_LoadMessage(WCMD_NEWDATE));
                 WCMD_output_flush();
                 if (WCMD_fgets(buffer, ARRAY_SIZE(buffer), GetStdHandle(STD_INPUT_HANDLE)))
@@ -3271,17 +3296,22 @@ RETURN_CODE WCMD_setshow_prompt(void)
 RETURN_CODE WCMD_setshow_time(void)
 {
     RETURN_CODE return_code = NO_ERROR;
+    const BOOL only_show = wcsstr(quals, L"/T") != NULL;
     WCHAR curtime[64], buffer[64];
-    SYSTEMTIME st;
 
     if (!*param1)
     {
-        GetLocalTime(&st);
-        if (GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, NULL, curtime, ARRAY_SIZE(curtime)))
+        if (only_show ? GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, NULL, NULL, curtime, ARRAY_SIZE(curtime))
+                      : WCMD_time_string(curtime, ARRAY_SIZE(curtime)))
         {
-            WCMD_output(WCMD_LoadMessage(WCMD_CURRENTTIME), curtime);
-            if (wcsstr(quals, L"/T") == NULL)
+            if (only_show)
             {
+                WCMD_output_asis(curtime);
+                WCMD_output_asis(L"\r\n");
+            }
+            else
+            {
+                WCMD_output(WCMD_LoadMessage(WCMD_CURRENTTIME), curtime);
                 WCMD_output(WCMD_LoadMessage(WCMD_NEWTIME));
                 WCMD_output_flush();
                 if (WCMD_fgets(buffer, ARRAY_SIZE(buffer), GetStdHandle(STD_INPUT_HANDLE)))
@@ -3330,6 +3360,135 @@ RETURN_CODE WCMD_shift(const WCHAR *args)
     context -> shift_count[9] = context -> shift_count[9] + 1;
   }
   return NO_ERROR;
+}
+
+static WCHAR *join_arguments( WCHAR **argv, int argc )
+{
+    size_t len = 1;
+    WCHAR *ret, *p;
+    const WCHAR *s;
+    int i, slashes;
+
+    for (i = 0; i < argc; i++) len += 2 * wcslen( argv[i] ) + 3;
+    p = ret = xalloc( len * sizeof(WCHAR) );
+    for (i = 0; i < argc; i++)
+    {
+        const BOOL quote = !argv[i][0] || wcspbrk( argv[i], L" \t\"" );
+
+        if (i) *p++ = ' ';
+        if (quote) *p++ = '"';
+        for (s = argv[i], slashes = 0; *s; s++)
+        {
+            if (*s == '"') for (slashes++; slashes; slashes--) *p++ = '\\';
+            else slashes = *s == '\\' ? slashes + 1 : 0;
+            *p++ = *s;
+        }
+        if (quote)
+        {
+            while (slashes--) *p++ = '\\';
+            *p++ = '"';
+        }
+    }
+    *p = 0;
+    return ret;
+}
+
+static BOOL find_program( const WCHAR *dir, const WCHAR *name, WCHAR *path )
+{
+    WCHAR exts[MAX_PATH], *ext, *next;
+
+    if (wcschr( name, '.' ) && SearchPathW( dir, name, NULL, MAX_PATH, path, NULL ) &&
+        !(GetFileAttributesW( path ) & FILE_ATTRIBUTE_DIRECTORY)) return TRUE;
+    if (!GetEnvironmentVariableW( L"PATHEXT", exts, ARRAY_SIZE(exts) )) wcscpy( exts, L".com;.exe;.bat;.cmd" );
+    for (ext = exts; ext && *ext; ext = next)
+    {
+        if ((next = wcschr( ext, ';' ))) *next++ = 0;
+        if (SearchPathW( dir, name, ext, MAX_PATH, path, NULL )) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL start_here( const WCHAR *cmdline )
+{
+    static const struct { const WCHAR *name; DWORD flags; } priorities[] =
+    {
+        { L"/low", IDLE_PRIORITY_CLASS }, { L"/belownormal", BELOW_NORMAL_PRIORITY_CLASS }, { L"/normal", NORMAL_PRIORITY_CLASS },
+        { L"/abovenormal", ABOVE_NORMAL_PRIORITY_CLASS }, { L"/high", HIGH_PRIORITY_CLASS }, { L"/realtime", REALTIME_PRIORITY_CLASS },
+    };
+    SHELLEXECUTEINFOW sei = {.cbSize = sizeof(sei), .fMask = SEE_MASK_FLAG_DDEWAIT | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
+                             .lpVerb = L"open", .nShow = SW_SHOWNORMAL};
+    WCHAR path[MAX_PATH], *title = NULL, *file = NULL, *params = NULL, **argv;
+    DWORD flags = CREATE_NEW_CONSOLE, type, exit_code = 0;
+    BOOL wait = FALSE, ret = FALSE;
+    int argc, i, k;
+
+    if (!(argv = CommandLineToArgvW( cmdline, &argc ))) return FALSE;
+    for (i = 1; i < argc; i++)
+    {
+        if (!title && argv[i][0] == '"')
+        {
+            title = argv[i] + 1;
+            if (*title && title[wcslen( title ) - 1] == '"') title[wcslen( title ) - 1] = 0;
+            continue;
+        }
+        if (argv[i][0] != '/') break;
+        for (k = 0; k < ARRAY_SIZE(priorities) && wcsicmp( argv[i], priorities[k].name ); k++) {}
+        if (k < ARRAY_SIZE(priorities)) flags |= priorities[k].flags;
+        else if (!wcsicmp( argv[i], L"/b" )) flags &= ~CREATE_NEW_CONSOLE;
+        else if (!wcsicmp( argv[i], L"/i" )) continue;
+        else if (!wcsicmp( argv[i], L"/min" )) sei.nShow = SW_SHOWMINIMIZED;
+        else if (!wcsicmp( argv[i], L"/max" )) sei.nShow = SW_SHOWMAXIMIZED;
+        else if (!wcsicmp( argv[i], L"/w" ) || !wcsicmp( argv[i], L"/wait" )) wait = TRUE;
+        else if (towupper( argv[i][1] ) == 'D' && (argv[i][2] || i + 1 < argc))
+        {
+            WCHAR *dir = argv[i][2] ? argv[i] + 2 : argv[++i];
+            if (dir[0] == '"') dir++;
+            if (dir[0] && dir[wcslen( dir ) - 1] == '"') dir[wcslen( dir ) - 1] = 0;
+            sei.lpDirectory = dir;
+        }
+        else goto done;
+    }
+    file = i < argc ? argv[i++] : (WCHAR *)L"cmd.exe";
+    params = join_arguments( argv + i, argc - i );
+    if (!(sei.lpDirectory && find_program( sei.lpDirectory, file, path )) && !find_program( NULL, file, path ))
+        lstrcpynW( path, file, ARRAY_SIZE(path) );
+
+    if (GetBinaryTypeW( path, &type ))
+    {
+        STARTUPINFOW si = {.cb = sizeof(si), .lpTitle = title, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = sei.nShow};
+        PROCESS_INFORMATION pi;
+        size_t len = wcslen( path ) + wcslen( params ) + 4;
+        WCHAR *line = xalloc( len * sizeof(WCHAR) );
+
+        swprintf( line, len, L"\"%s\" %s", path, params );
+        if ((ret = CreateProcessW( path, line, NULL, NULL, FALSE, flags, NULL, sei.lpDirectory, &si, &pi )))
+        {
+            CloseHandle( pi.hThread );
+            sei.hProcess = pi.hProcess;
+        }
+        free( line );
+    }
+    else if (wcslen( file ) < ARRAY_SIZE(path))
+    {
+        sei.lpFile = path;
+        sei.lpParameters = params;
+        if (!(flags & CREATE_NEW_CONSOLE)) sei.fMask |= SEE_MASK_NO_CONSOLE;
+        ret = ShellExecuteExW( &sei );
+    }
+    if (ret && sei.hProcess)
+    {
+        if (wait)
+        {
+            WaitForSingleObject( sei.hProcess, INFINITE );
+            GetExitCodeProcess( sei.hProcess, &exit_code );
+        }
+        CloseHandle( sei.hProcess );
+    }
+    if (ret) errorlevel = exit_code;
+done:
+    free( params );
+    LocalFree( argv );
+    return ret;
 }
 
 /****************************************************************************
@@ -3436,6 +3595,12 @@ RETURN_CODE WCMD_start(WCHAR *args)
     /* build command-line if not built yet */
     if (!have_title) {
         lstrcatW( cmdline, args );
+    }
+
+    if (start_here( cmdline ))
+    {
+        free(cmdline);
+        return errorlevel;
     }
 
     memset( &st, 0, sizeof(STARTUPINFOW) );
@@ -4102,6 +4267,55 @@ RETURN_CODE WCMD_color(void)
       }
   }
   return errorlevel = return_code;
+}
+
+RETURN_CODE WCMD_mode(WCHAR *args)
+{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    unsigned int columns = 0, lines = 0, numbers = 0;
+    WCHAR *context, *word;
+    SMALL_RECT window;
+    COORD size, start = {0, 0};
+    DWORD written;
+
+    for (word = wcstok_s(args, L" \t,;", &context); word; word = wcstok_s(NULL, L" \t,;", &context))
+    {
+        if (!wcsicmp(word, L"CON") || !wcsicmp(word, L"CON:")) continue;
+        if (!wcsnicmp(word, L"COLS=", 5)) columns = wcstoul(word + 5, NULL, 10);
+        else if (!wcsnicmp(word, L"LINES=", 6)) lines = wcstoul(word + 6, NULL, 10);
+        else if (!wcsnicmp(word, L"RATE=", 5) || !wcsnicmp(word, L"DELAY=", 6)) continue;
+        else if (!wcsicmp(word, L"CO80") || !wcsicmp(word, L"BW80")) columns = 80;
+        else if (!wcsicmp(word, L"CO40") || !wcsicmp(word, L"BW40")) columns = 40;
+        else if (iswdigit(*word) && !numbers++) columns = wcstoul(word, NULL, 10);
+        else if (iswdigit(*word)) lines = wcstoul(word, NULL, 10);
+        else
+        {
+            WCMD_output_stderr(L"%1 - %2\r\n", L"MODE", word);
+            return errorlevel = ERROR_INVALID_FUNCTION;
+        }
+    }
+    if (!GetConsoleScreenBufferInfo(out, &info)) return errorlevel = ERROR_INVALID_FUNCTION;
+    if (!columns && !lines)
+    {
+        WCMD_output(L"CON: COLS=%1!u! LINES=%2!u! CP=%3!u!\r\n", info.dwSize.X, info.dwSize.Y, GetConsoleOutputCP());
+        return errorlevel = NO_ERROR;
+    }
+    size.X = columns ? min(columns, 32766) : info.dwSize.X;
+    size.Y = lines ? min(lines, 32766) : info.dwSize.Y;
+
+    window.Left   = window.Top = 0;
+    window.Right  = min(info.srWindow.Right - info.srWindow.Left + 1, size.X) - 1;
+    window.Bottom = min(info.srWindow.Bottom - info.srWindow.Top + 1, size.Y) - 1;
+    SetConsoleWindowInfo(out, TRUE, &window);
+    if (!SetConsoleScreenBufferSize(out, size)) return errorlevel = ERROR_INVALID_FUNCTION;
+    if (columns) window.Right = min(size.X, info.dwMaximumWindowSize.X) - 1;
+    if (lines) window.Bottom = min(size.Y, info.dwMaximumWindowSize.Y) - 1;
+    SetConsoleWindowInfo(out, TRUE, &window);
+    FillConsoleOutputCharacterW(out, ' ', size.X * size.Y, start, &written);
+    FillConsoleOutputAttribute(out, info.wAttributes, size.X * size.Y, start, &written);
+    SetConsoleCursorPosition(out, start);
+    return errorlevel = NO_ERROR;
 }
 
 /* We cannot use SetVolumeMountPoint(), because that function forbids setting

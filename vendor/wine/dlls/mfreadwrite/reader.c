@@ -1267,6 +1267,19 @@ static struct stream_response * media_stream_detach_response(struct source_reade
     return response;
 }
 
+static BOOL sample_is_dxgi(IMFSample *sample)
+{
+    IMFMediaBuffer *buffer;
+    IUnknown *dxgi = NULL;
+
+    if (FAILED(IMFSample_GetBufferByIndex(sample, 0, &buffer)))
+        return FALSE;
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&dxgi)))
+        IUnknown_Release(dxgi);
+    IMFMediaBuffer_Release(buffer);
+    return !!dxgi;
+}
+
 static struct stream_response *media_stream_pop_response(struct source_reader *reader, struct media_stream *stream)
 {
     struct stream_response *response;
@@ -1281,7 +1294,7 @@ static struct stream_response *media_stream_pop_response(struct source_reader *r
         if (!stream && response->stream_index < reader->stream_count)
             stream = &reader->streams[response->stream_index];
 
-        if (response->sample && stream->allocator)
+        if (response->sample && stream->allocator && !sample_is_dxgi(response->sample))
         {
             /* Return allocation error to the caller, while keeping original response sample in for later. */
             if (SUCCEEDED(hr = IMFVideoSampleAllocatorEx_AllocateSample(stream->allocator, &sample)))

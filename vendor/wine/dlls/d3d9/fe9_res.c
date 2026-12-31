@@ -1036,6 +1036,84 @@ static IDirect3DSurface9 *fe9_surface_create_level( struct fe9_common *texture, 
     return &s->iface;
 }
 
+struct fe9_chain
+{
+    IDirect3DSwapChain9Ex iface;
+    struct fe9_common     c;
+    struct fe9_chain_info info;
+    IDirect3DSurface9    *back[30];
+};
+
+static struct fe9_chain *chain_from( IDirect3DSwapChain9 *iface )
+{
+    return CONTAINING_RECORD( (IDirect3DSwapChain9Ex *)iface, struct fe9_chain, iface );
+}
+
+static void chain_destroy( struct fe9_common *c )
+{
+    struct fe9_chain *chain = CONTAINING_RECORD( c, struct fe9_chain, c );
+    struct fe9_device *device = c->device;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(chain->back); i++)
+        if (chain->back[i]) surf_destroy( &surf_from( chain->back[i] )->c );
+    fe9_common_fini( c );
+    fe9_chain_ended( device );
+    free( chain );
+}
+
+IDirect3DSwapChain9Ex *fe9_chain_create( struct fe9_device *device, uint64_t native, const void *vtbl )
+{
+    struct fe9_chain *chain = calloc( 1, sizeof(*chain) );
+
+    if (!chain) return NULL;
+    chain->iface.lpVtbl = vtbl;
+    fe9_common_init( &chain->c, device, native, chain_destroy );
+    chain->info.native = native;
+    chain->info.device = device;
+    return &chain->iface;
+}
+
+struct fe9_chain_info *fe9_chain_info( IDirect3DSwapChain9 *iface )
+{
+    return &chain_from( iface )->info;
+}
+
+ULONG fe9_chain_addref( IDirect3DSwapChain9 *iface )
+{
+    return fe9_common_addref( &chain_from( iface )->c );
+}
+
+ULONG fe9_chain_release( IDirect3DSwapChain9 *iface )
+{
+    return fe9_common_release( &chain_from( iface )->c );
+}
+
+HRESULT fe9_chain_back_buffer( IDirect3DSwapChain9 *iface, UINT index, IDirect3DSurface9 **out )
+{
+    struct fe9_chain *chain = chain_from( iface );
+    uint64_t native = 0;
+    HRESULT hr;
+
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = NULL;
+    if (index >= ARRAY_SIZE(chain->back)) return D3DERR_INVALIDCALL;
+    if (!chain->back[index])
+    {
+        hr = FE9_SCALAR_RET( chain->c.native, FE9_OP_SC_GET_BACK_BUFFER, &native, index );
+        if (FAILED(hr) || !native) return FAILED(hr) ? hr : D3DERR_INVALIDCALL;
+        if (!(chain->back[index] = fe9_surface_create_level( &chain->c, (IUnknown *)iface, native, 0, 0 )))
+        {
+            fe9_release_native( native );
+            return E_OUTOFMEMORY;
+        }
+        surf_from( chain->back[index] )->tex_native = 0;
+    }
+    IDirect3DSurface9_AddRef( chain->back[index] );
+    *out = chain->back[index];
+    return D3D_OK;
+}
+
 void fe9_surface_set_container( IDirect3DSurface9 *iface, IUnknown *container )
 {
     surf_from( iface )->container = container;

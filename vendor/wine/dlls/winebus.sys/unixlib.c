@@ -43,6 +43,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include "igamecx_pad_shm.h"
 #include "wine/igamecx_shared_map.h"
@@ -125,10 +127,29 @@ static const struct device_desc mouse_device_desc =
     .serialnumber = {'0','0','0','0',0},
 };
 
+struct gamepad_effect
+{
+    BOOL running;
+    ULONGLONG start_ms;
+    ULONGLONG end_ms;
+};
+
 struct gamepad_device
 {
     struct unix_device unix_device;
+    unsigned int slot;
+    BOOL physical;
+    BOOL actuators_off;
+    BOOL paused;
+    BYTE gain;
+    unsigned int sent;
+    struct gamepad_effect effects[128];
 };
+
+static inline struct gamepad_device *gamepad_from_unix_device(struct unix_device *iface)
+{
+    return CONTAINING_RECORD(iface, struct gamepad_device, unix_device);
+}
 
 static void gamepad_destroy(struct unix_device *iface)
 {
@@ -139,42 +160,171 @@ static NTSTATUS gamepad_start(struct unix_device *iface)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS gamepad_rumble(struct gamepad_device *impl, UINT duration_ms, USHORT low, USHORT high)
+{
+    int (*rumble)(unsigned int, unsigned int, unsigned short, unsigned short);
+
+    rumble = (int (*)(unsigned int, unsigned int, unsigned short, unsigned short))dlsym(RTLD_DEFAULT, "igamecx_ios_rumble_pad");
+    if (!rumble || !rumble(impl->slot, duration_ms, low, high)) return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
 static void gamepad_stop(struct unix_device *iface)
 {
+    struct gamepad_device *impl = gamepad_from_unix_device(iface);
+
+    if (impl->sent) gamepad_rumble(impl, 0, 0, 0);
+    impl->sent = 0;
 }
 
 static NTSTATUS gamepad_haptics_start(struct unix_device *iface, UINT duration_ms,
                                       USHORT rumble_intensity, USHORT buzz_intensity,
                                       USHORT left_intensity, USHORT right_intensity)
 {
-    return STATUS_NOT_SUPPORTED;
+    return gamepad_rumble(gamepad_from_unix_device(iface), duration_ms,
+                          max(rumble_intensity, left_intensity), max(buzz_intensity, right_intensity));
 }
 
 static NTSTATUS gamepad_haptics_stop(struct unix_device *iface)
 {
-    return STATUS_NOT_SUPPORTED;
+    return gamepad_rumble(gamepad_from_unix_device(iface), 0, 0, 0);
+}
+
+static ULONGLONG gamepad_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static unsigned int gamepad_effect_strength(const struct effect_params *params)
+{
+    unsigned int level;
+
+    switch (params->effect_type)
+    {
+    case PID_USAGE_ET_SINE:
+    case PID_USAGE_ET_SQUARE:
+    case PID_USAGE_ET_TRIANGLE:
+    case PID_USAGE_ET_SAWTOOTH_UP:
+    case PID_USAGE_ET_SAWTOOTH_DOWN:
+        level = abs((int)(INT16)params->periodic.magnitude);
+        break;
+    case PID_USAGE_ET_CONSTANT_FORCE:
+        level = abs(params->constant_force.magnitude);
+        break;
+    case PID_USAGE_ET_RAMP:
+        level = max(abs(params->ramp_force.ramp_start), abs(params->ramp_force.ramp_end));
+        break;
+    default:
+        return 0;
+    }
+    level = min(level, 0x7fff) * 2;
+    return level * min(params->gain_percent, 100) / 100;
+}
+
+static void gamepad_update_effects(struct gamepad_device *impl)
+{
+    struct hid_physical *physical = &impl->unix_device.hid_physical;
+    ULONGLONG now = gamepad_now_ms();
+    unsigned int i, level = 0;
+
+    for (i = 0; i < ARRAY_SIZE(impl->effects); i++)
+    {
+        struct gamepad_effect *effect = impl->effects + i;
+
+        if (!effect->running) continue;
+        if (effect->end_ms <= now) effect->running = FALSE;
+        else if (effect->start_ms <= now) level = max(level, gamepad_effect_strength(physical->effect_params + i));
+    }
+    level = level * impl->gain / 100;
+    if (impl->actuators_off || impl->paused) level = 0;
+    if (level == impl->sent) return;
+    impl->sent = level;
+    gamepad_rumble(impl, 0, level, level);
+}
+
+static void gamepad_stop_effects(struct gamepad_device *impl)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(impl->effects); i++) impl->effects[i].running = FALSE;
 }
 
 static NTSTATUS gamepad_physical_device_control(struct unix_device *iface, USAGE control)
 {
-    return STATUS_NOT_SUPPORTED;
+    struct gamepad_device *impl = gamepad_from_unix_device(iface);
+
+    if (!impl->physical) return STATUS_NOT_SUPPORTED;
+    switch (control)
+    {
+    case PID_USAGE_DC_ENABLE_ACTUATORS: impl->actuators_off = FALSE; break;
+    case PID_USAGE_DC_DISABLE_ACTUATORS: impl->actuators_off = TRUE; break;
+    case PID_USAGE_DC_STOP_ALL_EFFECTS:
+    case PID_USAGE_DC_DEVICE_RESET:
+        gamepad_stop_effects(impl);
+        impl->paused = FALSE;
+        break;
+    case PID_USAGE_DC_DEVICE_PAUSE: impl->paused = TRUE; break;
+    case PID_USAGE_DC_DEVICE_CONTINUE: impl->paused = FALSE; break;
+    default: return STATUS_NOT_SUPPORTED;
+    }
+    gamepad_update_effects(impl);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS gamepad_physical_device_set_gain(struct unix_device *iface, BYTE percent)
 {
-    return STATUS_NOT_SUPPORTED;
+    struct gamepad_device *impl = gamepad_from_unix_device(iface);
+
+    if (!impl->physical) return STATUS_NOT_SUPPORTED;
+    impl->gain = min(percent, 100);
+    gamepad_update_effects(impl);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS gamepad_physical_effect_control(struct unix_device *iface, BYTE index,
                                                 USAGE control, BYTE iterations)
 {
-    return STATUS_NOT_SUPPORTED;
+    struct gamepad_device *impl = gamepad_from_unix_device(iface);
+    const struct effect_params *params;
+    struct gamepad_effect *effect;
+
+    if (!impl->physical) return STATUS_NOT_SUPPORTED;
+    if (index >= ARRAY_SIZE(impl->effects)) return STATUS_INVALID_PARAMETER;
+    effect = impl->effects + index;
+    params = iface->hid_physical.effect_params + index;
+
+    switch (control)
+    {
+    case PID_USAGE_OP_EFFECT_START_SOLO:
+        gamepad_stop_effects(impl);
+    case PID_USAGE_OP_EFFECT_START:
+        effect->running = TRUE;
+        effect->start_ms = gamepad_now_ms() + params->start_delay;
+        if (params->duration == 0xffff || !params->duration || iterations == 0xff) effect->end_ms = ~(ULONGLONG)0;
+        else effect->end_ms = effect->start_ms + (ULONGLONG)params->duration * max(iterations, 1);
+        break;
+    case PID_USAGE_OP_EFFECT_STOP:
+        effect->running = FALSE;
+        break;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+    gamepad_update_effects(impl);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS gamepad_physical_effect_update(struct unix_device *iface, BYTE index,
                                                struct effect_params *params)
 {
-    return STATUS_NOT_SUPPORTED;
+    struct gamepad_device *impl = gamepad_from_unix_device(iface);
+
+    if (!impl->physical) return STATUS_NOT_SUPPORTED;
+    if (params->effect_type == PID_USAGE_UNDEFINED) return STATUS_SUCCESS;
+    gamepad_update_effects(impl);
+    return STATUS_SUCCESS;
 }
 
 static const struct hid_device_vtbl gamepad_vtbl =
@@ -204,20 +354,37 @@ static const struct device_desc gamepad_device_desc =
 
 static NTSTATUS gamepad_device_create(void *args)
 {
+    static USAGE effects[] = {PID_USAGE_ET_SINE, PID_USAGE_ET_SQUARE, PID_USAGE_ET_TRIANGLE,
+                              PID_USAGE_ET_SAWTOOTH_UP, PID_USAGE_ET_SAWTOOTH_DOWN,
+                              PID_USAGE_ET_CONSTANT_FORCE, PID_USAGE_ET_RAMP};
     const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
     struct device_create_params *params = args;
+    unsigned int slot = params->desc.index;
+    struct gamepad_device *impl;
     struct unix_device *iface;
 
+    if (slot >= IGX_PAD_COUNT) return STATUS_INVALID_PARAMETER;
     if (!(iface = hid_device_create(&gamepad_vtbl, sizeof(struct gamepad_device))))
         return STATUS_NO_MEMORY;
+    impl = gamepad_from_unix_device(iface);
+    impl->slot = slot;
+    impl->gain = 100;
+    impl->physical = !params->desc.is_gamepad;
     if (!hid_device_begin_report_descriptor(iface, &device_usage))
         return STATUS_NO_MEMORY;
     if (!hid_device_add_gamepad(iface))
+        return STATUS_NO_MEMORY;
+    if (!hid_device_add_haptics(iface))
+        return STATUS_NO_MEMORY;
+    if (impl->physical && !hid_device_add_physical(iface, effects, ARRAY_SIZE(effects), 2))
         return STATUS_NO_MEMORY;
     if (!hid_device_end_report_descriptor(iface))
         return STATUS_NO_MEMORY;
 
     params->desc = gamepad_device_desc;
+    params->desc.is_gamepad = !impl->physical;
+    params->desc.index = slot;
+    params->desc.serialnumber[3] = '0' + slot;
     params->device = (UINT_PTR)iface;
     return STATUS_SUCCESS;
 }
@@ -414,7 +581,7 @@ static NTSTATUS unix_device_set_feature_report(void *args)
 
 
 static struct igamecx_pad_state *igx_pad_shm;
-static UINT32 igx_pad_last_seq;
+static UINT32 igx_pad_last_seq[IGX_PAD_COUNT];
 static int igx_pad_attach_failed;
 
 static void igx_pad_shm_attach(void)
@@ -423,7 +590,7 @@ static void igx_pad_shm_attach(void)
 
     if (igx_pad_shm || igx_pad_attach_failed) return;
     p = igamecx_shared_map_impl(IGX_PAD_SHM_NAME, IGX_PAD_SHM_LEAF,
-                               sizeof(struct igamecx_pad_state), NULL);
+                               IGX_PAD_SHM_SIZE, NULL);
 
     if (p == MAP_FAILED || !p)
     {
@@ -455,24 +622,43 @@ static void igx_pad_apply( struct unix_device *iface, const struct igamecx_pad_s
         hid_device_set_button( iface, 14 + i, (st->vendor_buttons >> i) & 1 );
 }
 
+static BOOL gamepad_wants_dinput(void)
+{
+    static int forced = -1;
+
+    if (forced < 0)
+    {
+        const char *api = getenv("IGAMECX_PAD_API");
+        forced = api && !strcmp(api, "dinput");
+    }
+    if (forced) return TRUE;
+    igx_pad_shm_attach();
+    return igx_pad_shm && igx_pad_shm->magic == IGX_PAD_SHM_MAGIC && igx_pad_shm->dinput;
+}
+
 static NTSTATUS gamepad_poll_state(void *args)
 {
     struct gamepad_poll_params *params = args;
     struct unix_device *iface = (struct unix_device *)(UINT_PTR)params->device;
+    const struct igamecx_pad_state *shared;
     struct igamecx_pad_state snapshot;
+    unsigned int slot = params->slot;
     UINT32 seq;
 
     params->changed = 0;
     params->report_len = 0;
+    params->connected = !slot;
+    params->dinput = gamepad_wants_dinput();
 
-    if (!iface) return STATUS_INVALID_PARAMETER;
+    if (slot >= IGX_PAD_COUNT) return STATUS_INVALID_PARAMETER;
+    if (iface && gamepad_from_unix_device(iface)->physical) gamepad_update_effects(gamepad_from_unix_device(iface));
 
     igx_pad_shm_attach();
     if (!igx_pad_shm) return STATUS_DEVICE_NOT_READY;
+    shared = igx_pad_shm + slot;
 
-    if (igx_pad_shm->magic != IGX_PAD_SHM_MAGIC) return STATUS_SUCCESS;
-    if (igx_pad_shm->version != IGX_PAD_SHM_VERSION ||
-        igx_pad_shm->size != sizeof(struct igamecx_pad_state))
+    if (shared->magic != IGX_PAD_SHM_MAGIC) return STATUS_SUCCESS;
+    if (shared->version != IGX_PAD_SHM_VERSION || shared->size != sizeof(*shared))
     {
         static int warned;
         if (!warned)
@@ -481,17 +667,19 @@ static NTSTATUS gamepad_poll_state(void *args)
             ERR( "iGameCX virtual pad: shared state layout mismatch -- writer says "
                  "version %u size %u, this build expects version %u size %u. REFUSING to "
                  "read it; a guess here shows up as the wrong axis moving.\n",
-                 (unsigned)igx_pad_shm->version, (unsigned)igx_pad_shm->size,
-                 (unsigned)IGX_PAD_SHM_VERSION, (unsigned)sizeof(struct igamecx_pad_state) );
+                 (unsigned)shared->version, (unsigned)shared->size,
+                 (unsigned)IGX_PAD_SHM_VERSION, (unsigned)sizeof(*shared) );
         }
         return STATUS_REVISION_MISMATCH;
     }
+    if (slot) params->connected = shared->connected != 0;
+    if (!iface) return STATUS_SUCCESS;
 
-    seq = igx_pad_shm->seq;
-    if (seq == igx_pad_last_seq) return STATUS_SUCCESS;
+    seq = shared->seq;
+    if (seq == igx_pad_last_seq[slot]) return STATUS_SUCCESS;
 
-    memcpy( &snapshot, (const void *)igx_pad_shm, sizeof(snapshot) );
-    if (igx_pad_shm->seq != seq) return STATUS_SUCCESS;
+    memcpy( &snapshot, (const void *)shared, sizeof(snapshot) );
+    if (shared->seq != seq) return STATUS_SUCCESS;
 
     if (!iface->hid_device_state.report_buf || !iface->hid_device_state.report_len)
     {
@@ -508,7 +696,7 @@ static NTSTATUS gamepad_poll_state(void *args)
         return STATUS_DEVICE_NOT_READY;
     }
 
-    igx_pad_last_seq = seq;
+    igx_pad_last_seq[slot] = seq;
     igx_pad_apply( iface, &snapshot );
 
     if (iface->hid_device_state.report_len > sizeof(params->report))

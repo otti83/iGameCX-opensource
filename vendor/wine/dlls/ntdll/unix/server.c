@@ -471,7 +471,12 @@ void mutex_unlock( pthread_mutex_t *mutex )
     if (!igx_exit_without_locks()) pthread_mutex_unlock( mutex );
 }
 
-static int igx_release_held_sections_above( int keep )
+int igx_held_sections(void)
+{
+    return igx_held_n;
+}
+
+int igx_release_held_sections_above( int keep )
 {
     int n = igx_held_n;
     while (n > keep)
@@ -524,7 +529,9 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
     for (;;)
     {
         int ret;
+        igx_safe_wait_begin();
         ret = read( wait_fd[0], &reply, sizeof(reply) );
+        igx_safe_wait_end();
         if (ret == sizeof(reply))
         {
             if (!reply.cookie) abort_thread( reply.signaled );  /* thread got killed */
@@ -1100,6 +1107,12 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             ULONG prot;
             result->virtual_protect.status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_protect.prot, &prot );
+            if (!result->virtual_protect.status &&
+                (call->virtual_protect.prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            {
+                extern void igamecx_smc_open_range( void *base, SIZE_T size );
+                igamecx_smc_open_range( addr, size );
+            }
             result->virtual_protect.addr = wine_server_client_ptr( addr );
             result->virtual_protect.size = size;
             result->virtual_protect.prot = prot;
@@ -2819,6 +2832,28 @@ typedef struct {
 static igamecx_sysc_ent_t g_sysc_ring[IGAMECX_SYSC_RING_SZ];
 static unsigned int g_sysc_ring_count;
 
+static BOOL igamecx_sysc_records_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        static const char * const names[] = { "IGAMECX_SYSCALL_RING", "IGAMECX_SYSCALL_POST_LOG", "IGAMECX_P463R_VERBOSE",
+                                              "IGAMECX_P463R_MALLOC_LOG", "IGAMECX_THREAD_LOCAL_API_RING", "IGAMECX_STAGEB_CAPTURE_V2",
+                                              "IGAMECX_TRACE_EXIT", "IGAMECX_TERMINATE_TRACE_MIN", "IGAMECX_SIM_WILDS_SMC_FULL" };
+        int found = 0;
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(names); i++)
+        {
+            const char *e = getenv( names[i] );
+            if (e && *e && *e != '0') found = 1;
+        }
+        on = found;
+    }
+    return on;
+}
+
 typedef struct { uint64_t sn; const char *name; } igamecx_sn_name_ent_t;
 #define SYSCALL_ENTRY(id, name, args) { (uint64_t)(id), #name },
 static const igamecx_sn_name_ent_t igamecx_sn_ntdll_names[] = {
@@ -3293,8 +3328,8 @@ void igamecx_dump_syscall_ring( const char *tag )
     unsigned int total = g_sysc_ring_count;
     unsigned int n = total < IGAMECX_SYSC_RING_SZ ? total : IGAMECX_SYSC_RING_SZ;
     fprintf( stderr,
-             "[iGameCX P4-6.3R RING] tag=%s total_syscalls=%u dumping_last=%u\n",
-             tag ? tag : "?", total, n );
+             "[iGameCX P4-6.3R RING] tag=%s total_syscalls=%u dumping_last=%u%s\n",
+             tag ? tag : "?", total, n, igamecx_sysc_records_on() ? "" : " (not kept in this run: IGAMECX_SYSCALL_RING=1)" );
     unsigned int start = total - n;
     for (unsigned int i = 0; i < n; ++i) {
         const igamecx_sysc_ent_t *e = &g_sysc_ring[ (start + i) % IGAMECX_SYSC_RING_SZ ];
@@ -3339,9 +3374,13 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
 {
     (void)user;
     uint64_t sn = req->rax;
+    const BOOL records = igamecx_sysc_records_on();
 
-    g_igx_last_syscall_rip = req->rip;
-    g_igx_last_syscall_rsp = req->guest_gregs[IGX_REG_RSP];
+    if (records)
+    {
+        g_igx_last_syscall_rip = req->rip;
+        g_igx_last_syscall_rsp = req->guest_gregs[IGX_REG_RSP];
+    }
 
     igamecx_replay_deferred_suspend();
 
@@ -3360,9 +3399,10 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
         uint64_t r_ptr = args[0];
         uint32_t r_len = (uint32_t)args[1];
         uint32_t st    = (uint32_t)args[2];
-        fprintf( stderr,
-                 "[iGameCX FEX] NtCallbackReturn: ret_ptr=0x%llx ret_len=%u status=0x%x → siglongjmp\n",
-                 (unsigned long long)r_ptr, r_len, st );
+        if (records)
+            fprintf( stderr,
+                     "[iGameCX FEX] NtCallbackReturn: ret_ptr=0x%llx ret_len=%u status=0x%x → siglongjmp\n",
+                     (unsigned long long)r_ptr, r_len, st );
         { struct thread_data *cbd = get_thread_data(); if (cbd) cbd->igx_hook_zone = NULL; }
         g_igx_fex_finish_cb_fn( r_ptr, r_len, st );
         return 0;
@@ -3445,8 +3485,9 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
         }
     }
 
-    static unsigned int syscall_count;
-    syscall_count++;
+    static unsigned int syscall_total;
+    unsigned int syscall_count = 201;
+    if (records || syscall_total < 200) syscall_count = ++syscall_total;
     if (syscall_count <= 200) {
         fprintf( stderr,
                  "[iGameCX FEX] svc#%u sn=0x%llx argbytes=%u fn=%p args=%llx,%llx,%llx,%llx,%llx,%llx rip=0x%llx\n",
@@ -3459,7 +3500,7 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
 
     igamecx_wait_obj_trace( sn, args, req->rip );
 
-    igamecx_stageb_v2_detect( sn, args, guest_rsp );
+    if (records) igamecx_stageb_v2_detect( sn, args, guest_rsp );
 
     {
         static int igx_wct = -1;
@@ -3504,7 +3545,9 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
 
     if (sn == 0x34 ) {
         static unsigned long igx_delay_count;
-        if ((igx_delay_count++ & 0x1ff) == 0) {
+        static int igx_delay_trace = -1;
+        if (igx_delay_trace < 0) { const char *e = getenv("IGAMECX_SLEEP_CALLER_TRACE"); igx_delay_trace = e && *e && *e != '0'; }
+        if (igx_delay_trace && (igx_delay_count++ & 0x1ff) == 0) {
             long long interval = 0;
 #ifdef __APPLE__
             uint64_t interval_bits = 0;
@@ -3641,12 +3684,14 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
             igamecx_hid_poll_caller_trace( opname, (unsigned long long)args[0], guest_rsp );
         }
     }
-    if (ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_RAISE_EXCEPTION ) &&
+    const BOOL special = !tbl_idx && ntdll_syscall_is_special( (const void *)(uintptr_t)fn );
+
+    if (special && ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_RAISE_EXCEPTION ) &&
         main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)
         return (UINT)igx_raise_exception_amd64( (const void *)(uintptr_t)args[0],
                                               (const void *)(uintptr_t)args[1], !!args[2] );
 
-    if ((ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_CONTINUE ) ||
+    if (special && (ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_CONTINUE ) ||
          (ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_CONTINUE_EX ) &&
           igx_user_apc_enabled())) &&
         g_igx_fex_apply_ctx_fn) {
@@ -3676,9 +3721,12 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
                         (const void *)pCtx, igx_have_ymm ? igx_ymm : NULL, &igx_apc, igx_st );
                 }
             }
-            fprintf( stderr, "[iGameCX FEX] NtContinue%s: applying AMD64 CONTEXT at 0x%llx (alert=%llu)\n",
+            static unsigned int continue_lines;
+            const BOOL say = records || continue_lines < 40;
+            if (say) continue_lines++;
+            if (say) fprintf( stderr, "[iGameCX FEX] NtContinue%s: applying AMD64 CONTEXT at 0x%llx (alert=%llu)\n",
                      is_continue_ex ? "Ex" : "", (unsigned long long)pCtx, (unsigned long long)args[1] );
-            if (pLdrSystemDllInitBlock && pLdrSystemDllInitBlock->ntdll_handle) {
+            if (say && pLdrSystemDllInitBlock && pLdrSystemDllInitBlock->ntdll_handle) {
                 uint64_t pbtit_addr = (uint64_t)(uintptr_t)pLdrSystemDllInitBlock->ntdll_handle + 0x99200;
                 uint64_t pbtit_val = *(volatile uint64_t *)(uintptr_t)pbtit_addr;
                 fprintf( stderr, "[iGameCX FEX] pBaseThreadInitThunk @0x%llx = 0x%llx\n",
@@ -3693,7 +3741,24 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
         return 0xC0000005ULL;
     }
 
-    if ((ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_GET_CONTEXT_THREAD ) ||
+    if (special && ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_SET_CONTEXT_THREAD ) &&
+        main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+        args[1] >= 0x10000000ULL && args[1] < 0x800000000000ULL)
+    {
+        const AMD64_CONTEXT *ctx = (const AMD64_CONTEXT *)(uintptr_t)args[1];
+        if ((ctx->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
+        {
+            if (ctx->Dr7 & 0xff)
+            {
+                ERR( "iGameCX: hardware breakpoints are not supported (Dr7 %llx)\n", (unsigned long long)ctx->Dr7 );
+                return (uint64_t)(uint32_t)STATUS_NOT_SUPPORTED;
+            }
+            if ((HANDLE)(uintptr_t)args[0] == GetCurrentThread() &&
+                !(ctx->ContextFlags & ~CONTEXT_AMD64_DEBUG_REGISTERS)) return STATUS_SUCCESS;
+        }
+    }
+
+    if (special && (ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_GET_CONTEXT_THREAD ) ||
          ntdll_syscall_is( (const void *)(uintptr_t)fn, NTDLL_SYSCALL_NT_SET_CONTEXT_THREAD )) &&
         main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64) {
         HANDLE hthread = (HANDLE)(uintptr_t)args[0];
@@ -3732,7 +3797,7 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
         }
     }
 
-    igamecx_sysc_inflight_set( syscall_count - 1, sn, args, req->rip );
+    if (records) igamecx_sysc_inflight_set( syscall_count - 1, sn, args, req->rip );
     {
         extern NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE, PVOID *, ULONG_PTR, SIZE_T *, ULONG, ULONG );
         extern NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE, PVOID *, SIZE_T *, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG );
@@ -3742,7 +3807,7 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
     }
     uint64_t status;
 
-    if (ntdll_syscall_is( (const void *)(uintptr_t)fn,
+    if (special && ntdll_syscall_is( (const void *)(uintptr_t)fn,
                           NTDLL_SYSCALL_NT_CREATE_NAMED_PIPE_FILE )) {
         status = (uint64_t)(uint32_t)NtCreateNamedPipeFile(
             (HANDLE *)         (uintptr_t)args[0],
@@ -3838,7 +3903,7 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
             fn == (sysfn16_t)(uintptr_t)NtAllocateVirtualMemoryEx)
             g_igx_guest_valloc_active--;
     }
-    igamecx_sysc_inflight_clear();
+    if (records) igamecx_sysc_inflight_clear();
     if (sn == 0x1332) {
         static int igx_callhwnd_checked, igx_callhwnd_on;
         if (!igx_callhwnd_checked) {
@@ -3867,7 +3932,7 @@ static uint64_t igamecx_x64_syscall_hook_impl( void *user,
                      (unsigned)status );
     }
 
-    {
+    if (records) {
         uint32_t post = syscall_count - 1;
         igamecx_sysc_ring_push( post, sn, args, req->rip, status );
         igamecx_tl_ring_push( sn, args, req->rip, (uint32_t)status );
@@ -4094,7 +4159,7 @@ static uint64_t igamecx_x64_syscall_hook( void *user, const igamecx_fex_syscall_
         struct igx_hook_zone zone;
         struct igx_hook_zone *outer = data->igx_hook_zone;
         void *outer_jmp = data->jmp_buf;
-        const int held = igx_held_n;
+        const int held = igx_held_n, valloc = g_igx_guest_valloc_active;
         int status;
 
         if (!(status = _setjmp( zone.jb )))
@@ -4108,6 +4173,7 @@ static uint64_t igamecx_x64_syscall_hook( void *user, const igamecx_fex_syscall_
             static unsigned int seen;
             data->igx_hook_zone = outer;
             data->jmp_buf = outer_jmp;
+            g_igx_guest_valloc_active = valloc;
             if (igx_release_held_sections_above( held ) == 0)
                 pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
             ret = (uint32_t)status;
@@ -4473,6 +4539,14 @@ void igamecx_dispatch_x64_main_via_fex( void *entry )
             void (*set_code_fetch_query)( UINT32 (*)(UINT64) ) =
                 dlsym( h, "igx_code_fetch_set_wine_query" );
             if (set_code_fetch_query) set_code_fetch_query( igamecx_query_code_fetch_authority );
+        }
+        {
+            extern int igamecx_query_code_writable( UINT64 guest_ea );
+            extern int igamecx_take_code_guard( UINT64 guest_ea );
+            void (*set_writable)( int (*)(UINT64) ) = dlsym( h, "igx_code_fetch_set_wine_writable_query" );
+            void (*set_guard)( int (*)(UINT64) ) = dlsym( h, "igx_code_fetch_set_wine_guard" );
+            if (set_writable) set_writable( igamecx_query_code_writable );
+            if (set_guard) set_guard( igamecx_take_code_guard );
         }
         g_igx_softmmu_scatter_fn = dlsym( h, "igx_softmmu_scatter_relocate" );
         g_igx_softmmu_enabled_fn = (int (*)(void))dlsym( h, "igx_softmmu_enabled" );

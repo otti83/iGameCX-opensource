@@ -231,8 +231,14 @@ static HRESULT video_renderer_get_current_image(struct video_window *iface, LONG
 
     EnterCriticalSection(&filter->renderer.filter.stream_cs);
 
+    if (!filter->renderer.sink.pin.peer)
+    {
+        LeaveCriticalSection(&filter->renderer.filter.stream_cs);
+        return VFW_E_NOT_CONNECTED;
+    }
+
     bih = get_bitmap_header(&filter->renderer.sink.pin.mt);
-    image_size = bih->biWidth * bih->biHeight * bih->biBitCount / 8;
+    image_size = bih->biWidth * abs(bih->biHeight) * bih->biBitCount / 8;
 
     if (!image)
     {

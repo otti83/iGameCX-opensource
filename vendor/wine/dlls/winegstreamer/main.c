@@ -888,6 +888,35 @@ bool wg_video_format_is_rgb(enum wg_video_format format)
     return false;
 }
 
+static UINT64 dxva_open_handles[32];
+
+static BOOL dxva_swap(UINT64 old, UINT64 value)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    BOOL found = FALSE;
+    unsigned int i;
+
+    AcquireSRWLockExclusive(&lock);
+    for (i = 0; i < ARRAY_SIZE(dxva_open_handles) && !found; ++i)
+        if (dxva_open_handles[i] == old)
+        {
+            dxva_open_handles[i] = value;
+            found = TRUE;
+        }
+    ReleaseSRWLockExclusive(&lock);
+    return found;
+}
+
+static void dxva_close_all(void)
+{
+    struct wg_dxva_close_params params;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(dxva_open_handles); ++i)
+        if ((params.handle = dxva_open_handles[i]))
+            WINE_UNIX_CALL(unix_wg_dxva_close, &params);
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
 {
     if (reason == DLL_PROCESS_ATTACH)
@@ -895,6 +924,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
         DisableThreadLibraryCalls(instance);
         __wine_init_unix_call();
     }
+    else if (reason == DLL_PROCESS_DETACH)
+        dxva_close_all();
     return TRUE;
 }
 
@@ -1034,6 +1065,43 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)
     }
 
     return IClassFactory_QueryInterface(&factory->IClassFactory_iface, iid, out);
+}
+
+NTSTATUS WINAPI winegstreamer_dxva(unsigned int code, void *params)
+{
+    NTSTATUS status;
+
+    if (code < unix_wg_dxva_open || code > unix_wg_dxva_close || !init_gstreamer())
+        return STATUS_NOT_SUPPORTED;
+    if (code == unix_wg_dxva_close)
+    {
+        struct wg_dxva_close_params *close = params;
+
+        if (!close->handle || !dxva_swap(close->handle, 0))
+            return STATUS_INVALID_HANDLE;
+        return WINE_UNIX_CALL(code, params);
+    }
+    status = WINE_UNIX_CALL(code, params);
+    if (code == unix_wg_dxva_open && !status)
+    {
+        struct wg_dxva_open_params *open = params;
+
+        if (!dxva_swap(0, open->handle))
+        {
+            WARN("Too many decoders.\n");
+            WINE_UNIX_CALL(unix_wg_dxva_close, &open->handle);
+            open->handle = 0;
+            status = STATUS_NO_MEMORY;
+        }
+    }
+    return status;
+}
+
+NTSTATUS WINAPI winegstreamer_vfw(unsigned int code, void *params)
+{
+    if (code < unix_wg_vfw_open || code > unix_wg_vfw_close || !init_gstreamer())
+        return STATUS_NOT_SUPPORTED;
+    return WINE_UNIX_CALL(code, params);
 }
 
 static BOOL CALLBACK init_gstreamer_proc(INIT_ONCE *once, void *param, void **ctx)

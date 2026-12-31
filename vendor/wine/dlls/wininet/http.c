@@ -5134,10 +5134,10 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                                 INTERNET_STATUS_RECEIVING_RESPONSE, NULL, 0);
 
-            if (HTTP_GetResponseHeaders(request, &responseLen))
+            if ((res = HTTP_GetResponseHeaders(request, &responseLen)))
             {
                 http_release_netconn(request, FALSE);
-                res = ERROR_INTERNET_CONNECTION_ABORTED;
+                if (res != ERROR_INTERNET_TIMEOUT) res = ERROR_INTERNET_CONNECTION_ABORTED;
                 goto lend;
             }
             /* FIXME: We should know that connection is closed before sending
@@ -5420,7 +5420,13 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                   INTERNET_STATUS_RECEIVING_RESPONSE, NULL, 0);
 
-    if (HTTP_GetResponseHeaders(request, &responseLen) || !responseLen)
+    if ((res = HTTP_GetResponseHeaders(request, &responseLen)) == ERROR_INTERNET_TIMEOUT)
+    {
+        http_release_netconn(request, FALSE);
+        send_request_complete(request, 0, res);
+        return res;
+    }
+    if (res || !responseLen)
         res = ERROR_HTTP_HEADER_NOT_FOUND;
 
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,

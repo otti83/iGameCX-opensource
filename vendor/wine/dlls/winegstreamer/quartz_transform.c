@@ -116,6 +116,7 @@ static HRESULT transform_init_stream(struct strmbase_filter *iface)
                 &attrs, &filter->transform)))
         {
             wg_sample_queue_destroy(filter->sample_queue);
+            filter->sample_queue = NULL;
             return hr;
         }
 
@@ -131,13 +132,15 @@ static HRESULT transform_cleanup_stream(struct strmbase_filter *iface)
 {
     struct transform *filter = impl_from_strmbase_filter(iface);
 
-    if (filter->source.pin.peer)
+    if (filter->source.pin.peer && filter->sample_queue)
     {
         IMemAllocator_Decommit(filter->source.pAllocator);
 
         EnterCriticalSection(&filter->filter.stream_cs);
         wg_transform_destroy(filter->transform);
         wg_sample_queue_destroy(filter->sample_queue);
+        filter->sample_queue = NULL;
+        filter->transform = 0;
         LeaveCriticalSection(&filter->filter.stream_cs);
         FreeMediaType(&filter->source_mt);
     }

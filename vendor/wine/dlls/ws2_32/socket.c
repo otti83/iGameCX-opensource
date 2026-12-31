@@ -724,10 +724,18 @@ static HANDLE get_sync_event(void)
 
 static DWORD wait_event_alertable( HANDLE event )
 {
+    struct per_thread_data *data = get_per_thread_data();
+    BOOL shared = data && data->sync_event == event;
     DWORD ret;
 
+    if (shared) data->sync_event = NULL;
     while ((ret = WaitForSingleObjectEx( event, INFINITE, TRUE )) == WAIT_IO_COMPLETION)
         ;
+    if (shared)
+    {
+        if (data->sync_event) CloseHandle( data->sync_event );
+        data->sync_event = event;
+    }
     return ret;
 }
 

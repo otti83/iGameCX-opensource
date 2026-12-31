@@ -98,7 +98,7 @@ static LRESULT IYUV_DecompressQuery(const BITMAPINFOHEADER *in, const BITMAPINFO
         if (out->biCompression != BI_RGB)
             return ICERR_BADFORMAT;
 
-        if (out->biBitCount != 24 && out->biBitCount != 16 && out->biBitCount != 8)
+        if (out->biBitCount != 32 && out->biBitCount != 24 && out->biBitCount != 16 && out->biBitCount != 8)
             return ICERR_BADFORMAT;
 
         if (in->biWidth != out->biWidth || in->biHeight != out->biHeight)
@@ -146,7 +146,9 @@ static LRESULT IYUV_DecompressBegin(IMFTransform *transform, const BITMAPINFOHEA
     if (out->biCompression != BI_RGB)
         return ICERR_BADFORMAT;
 
-    if (out->biBitCount == 24)
+    if (out->biBitCount == 32)
+        output_subtype = &MFVideoFormat_RGB32;
+    else if (out->biBitCount == 24)
         output_subtype = &MFVideoFormat_RGB24;
     else if (out->biBitCount == 16)
         output_subtype = &MFVideoFormat_RGB555;

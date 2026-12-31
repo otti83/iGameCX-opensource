@@ -3469,6 +3469,9 @@ static BOOL wined3d_adapter_init_gl_caps(struct wined3d_adapter_gl *adapter_gl,
     if (gl_info->supported[EXT_BLEND_MINMAX] || gl_info->supported[EXT_BLEND_SUBTRACT])
         gl_info->supported[WINED3D_GL_BLEND_EQUATION] = TRUE;
 
+    if (strstr(gl_version_str, "iGameCX (OpenGL ES"))
+        gl_info->supported[ARB_VERTEX_ARRAY_BGRA] = FALSE;
+
     if (gl_version >= MAKEDWORD_VERSION(2, 0))
     {
         gl_info->supported[WINED3D_GL_VERSION_2_0] = TRUE;

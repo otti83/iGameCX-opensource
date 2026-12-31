@@ -41,7 +41,14 @@ struct console_window
 {
     HDC               mem_dc;          /* memory DC holding the bitmap below */
     HBITMAP           bitmap;          /* bitmap of display window content */
-    HFONT             font;            /* font used for rendering, usually fixed */
+    HBITMAP           no_bitmap;
+    HFONT             fonts[4];
+    SIZE              cell;
+    int               ascent;
+    BOOL              new_font;
+    BYTE             *known;
+    BOOL              own_size;
+    BOOL              shown;
     HMENU             popup_menu;      /* popup menu triggered by right mouse click */
     HBITMAP           cursor_bitmap;   /* bitmap used for the caret */
     BOOL              in_selection;    /* an area is being selected */
@@ -49,7 +56,6 @@ struct console_window
     COORD             selection_end;
     unsigned int      ui_charset;      /* default UI charset */
     WCHAR            *config_key;      /* config registry key name */
-    LONG              ext_leading;     /* external leading for font */
 
     BOOL              quick_edit;      /* whether mouse ops are sent to app or used for content selection */
     unsigned int      menu_mask;       /* MK_CONTROL MK_SHIFT mask to drive submenu opening */
@@ -62,6 +68,10 @@ struct console_window
     unsigned int      sb_height;       /* active screen buffer height */
     COORD             cursor_pos;      /* cursor position */
     unsigned int      close_on_exit;   /* whether conhost closes when all children have terminated */
+    BOOL              written;
+    int               show_cmd;
+    unsigned int      waits;
+    BOOL              own_change;
 
     RECT              update;          /* screen buffer update rect */
     enum update_state update_state;    /* update state */
@@ -122,20 +132,6 @@ static const char *debugstr_logfont( const LOGFONTW *lf, unsigned int ft )
                              lf->lfHeight, lf->lfWidth, lf->lfEscapement, lf->lfOrientation,
                              lf->lfWeight, lf->lfItalic, lf->lfUnderline, lf->lfStrikeOut,
                              lf->lfCharSet,  lf->lfPitchAndFamily, wine_dbgstr_w( lf->lfFaceName ));
-}
-
-static const char *debugstr_textmetric( const TEXTMETRICW *tm, unsigned int ft )
-{
-        return wine_dbg_sprintf( "%s%s%s%s tmHeight=%ld tmAscent=%ld tmDescent=%ld "
-                                 "tmAveCharWidth=%ld tmMaxCharWidth=%ld tmWeight=%ld "
-                                 "tmPitchAndFamily=%u tmCharSet=%u",
-                                 (ft & RASTER_FONTTYPE) ? "raster" : "",
-                                 (ft & TRUETYPE_FONTTYPE) ? "truetype" : "",
-                                 ((ft & (RASTER_FONTTYPE|TRUETYPE_FONTTYPE)) == 0) ? "vector" : "",
-                                 (ft & DEVICE_FONTTYPE) ? "|device" : "",
-                                 tm->tmHeight, tm->tmAscent, tm->tmDescent, tm->tmAveCharWidth,
-                                 tm->tmMaxCharWidth, tm->tmWeight, tm->tmPitchAndFamily,
-                                 tm->tmCharSet );
 }
 
 /* read the basic configuration from any console key or subkey */
@@ -238,10 +234,10 @@ static void load_config( const WCHAR *key_name, struct console_config *config )
 {
     static const COLORREF color_map[] =
     {
-        RGB(0x00, 0x00, 0x00), RGB(0x00, 0x00, 0x80), RGB(0x00, 0x80, 0x00), RGB(0x00, 0x80, 0x80),
-        RGB(0x80, 0x00, 0x00), RGB(0x80, 0x00, 0x80), RGB(0x80, 0x80, 0x00), RGB(0xC0, 0xC0, 0xC0),
-        RGB(0x80, 0x80, 0x80), RGB(0x00, 0x00, 0xFF), RGB(0x00, 0xFF, 0x00), RGB(0x00, 0xFF, 0xFF),
-        RGB(0xFF, 0x00, 0x00), RGB(0xFF, 0x00, 0xFF), RGB(0xFF, 0xFF, 0x00), RGB(0xFF, 0xFF, 0xFF)
+        RGB(0x0c, 0x0c, 0x0c), RGB(0x00, 0x37, 0xda), RGB(0x13, 0xa1, 0x0e), RGB(0x3a, 0x96, 0xdd),
+        RGB(0xc5, 0x0f, 0x1f), RGB(0x88, 0x17, 0x98), RGB(0xc1, 0x9c, 0x00), RGB(0xcc, 0xcc, 0xcc),
+        RGB(0x76, 0x76, 0x76), RGB(0x3b, 0x78, 0xff), RGB(0x16, 0xc6, 0x0c), RGB(0x61, 0xd6, 0xd6),
+        RGB(0xe7, 0x48, 0x56), RGB(0xb4, 0x00, 0x9e), RGB(0xf9, 0xf1, 0xa5), RGB(0xf2, 0xf2, 0xf2)
     };
 
     HKEY key, app_key;
@@ -250,6 +246,14 @@ static void load_config( const WCHAR *key_name, struct console_config *config )
 
     memcpy( config->color_map, color_map, sizeof(color_map) );
     memset( config->face_name, 0, sizeof(config->face_name) );
+    switch (GetACP())
+    {
+    case 932: wcscpy( config->face_name, L"MS Gothic" ); break;
+    case 936: wcscpy( config->face_name, L"NSimSun" ); break;
+    case 949: wcscpy( config->face_name, L"GulimChe" ); break;
+    case 950: wcscpy( config->face_name, L"MingLiU" ); break;
+    default:  wcscpy( config->face_name, L"Consolas" ); break;
+    }
     config->cursor_size       = 25;
     config->cursor_visible    = 1;
     config->font_pitch_family = FIXED_PITCH | FF_DONTCARE;
@@ -263,11 +267,11 @@ static void load_config( const WCHAR *key_name, struct console_config *config )
     config->menu_mask    = 0;
     config->popup_attr   = 0xF5;
     config->quick_edit   = 0;
-    config->sb_height    = 150;
-    config->sb_width     = 80;
-    config->attr         = 0x000F;
-    config->win_height   = 25;
-    config->win_width    = 80;
+    config->sb_height    = 300;
+    config->sb_width     = 120;
+    config->attr         = 0x0007;
+    config->win_height   = 30;
+    config->win_width    = 120;
     config->win_pos.X    = 0;
     config->win_pos.Y    = 0;
     config->edition_mode = 0;
@@ -448,56 +452,207 @@ static void save_config( const WCHAR *key_name, const struct console_config *con
     RegCloseKey(key);
 }
 
-/* fill memory DC with current cells values */
-static void fill_mem_dc( struct console *console, const RECT *update )
+enum cell_font
 {
-    unsigned int i, j, k;
-    unsigned int attr;
-    char_info_t *cell;
-    HFONT old_font;
-    HBRUSH brush;
-    WCHAR *line;
-    INT *dx;
-    RECT r;
+    FONT_MAIN,
+    FONT_SYMBOLS,
+    FONT_EAST_ASIAN,
+    FONT_LAST,
+};
 
-    if (!console->window->font || !console->window->bitmap)
-        return;
-
-    if (!(line = malloc( (update->right - update->left + 1) * sizeof(WCHAR))) ) return;
-    dx = malloc( (update->right - update->left + 1) * sizeof(*dx) );
-
-    old_font = SelectObject( console->window->mem_dc, console->window->font );
-    for (j = update->top; j <= update->bottom; j++)
+static const WCHAR *east_asian_face( struct console *console )
+{
+    switch (console->output_cp == CP_UTF8 ? GetACP() : console->output_cp)
     {
-        cell = &console->active->data[j * console->active->width];
-        for (i = update->left; i <= update->right; i++)
+    case 932: return L"MS Gothic";
+    case 949: return L"GulimChe";
+    case 950: return L"MingLiU";
+    default:  return L"NSimSun";
+    }
+}
+
+static void fill_logfont( LOGFONTW *lf, const WCHAR *face_name, size_t face_name_size, int width, int height, unsigned int weight )
+{
+    memset( lf, 0, sizeof(*lf) );
+    lf->lfHeight         = height;
+    lf->lfWidth          = width;
+    lf->lfWeight         = weight;
+    lf->lfCharSet        = DEFAULT_CHARSET;
+    lf->lfOutPrecision   = OUT_DEFAULT_PRECIS;
+    lf->lfClipPrecision  = CLIP_DEFAULT_PRECIS;
+    lf->lfQuality        = DEFAULT_QUALITY;
+    lf->lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    face_name_size = min( face_name_size, sizeof(lf->lfFaceName) - sizeof(WCHAR) );
+    memcpy( lf->lfFaceName, face_name, face_name_size );
+    lf->lfFaceName[face_name_size / sizeof(WCHAR)] = 0;
+}
+
+static void create_fonts( struct console *console )
+{
+    const struct font_info *info = &console->active->font;
+    const SIZE *cell = &console->window->cell;
+    const WCHAR *face;
+    TEXTMETRICW tm;
+    LOGFONTW lf;
+    int i;
+
+    SelectObject( console->window->mem_dc, GetStockObject( SYSTEM_FONT ));
+    for (i = 0; i < ARRAY_SIZE(console->window->fonts); i++)
+        if (console->window->fonts[i]) DeleteObject( console->window->fonts[i] );
+
+    fill_logfont( &lf, info->face_name, info->face_len * sizeof(WCHAR), cell->cx, cell->cy, info->weight );
+    console->window->fonts[FONT_MAIN] = CreateFontIndirectW( &lf );
+
+    fill_logfont( &lf, L"DejaVu Sans", sizeof(L"DejaVu Sans"), 0, -min( cell->cy * 4 / 5, cell->cx * 5 / 4 ), info->weight );
+    lf.lfPitchAndFamily = 0;
+    console->window->fonts[FONT_SYMBOLS] = CreateFontIndirectW( &lf );
+    face = east_asian_face( console );
+    fill_logfont( &lf, face, (wcslen( face ) + 1) * sizeof(WCHAR), 0, -min( cell->cy * 9 / 10, cell->cx * 2 ), info->weight );
+    console->window->fonts[FONT_EAST_ASIAN] = CreateFontIndirectW( &lf );
+    wcscpy( lf.lfFaceName, L"NSimSun" );
+    console->window->fonts[FONT_LAST] = CreateFontIndirectW( &lf );
+
+    SelectObject( console->window->mem_dc, console->window->fonts[FONT_MAIN] );
+    SetTextAlign( console->window->mem_dc, TA_LEFT | TA_BASELINE );
+    GetTextMetricsW( console->window->mem_dc, &tm );
+    console->window->ascent = tm.tmAscent;
+    free( console->window->known );
+    console->window->known = NULL;
+}
+
+static BOOL has_glyph( struct console *console, enum cell_font font, WCHAR ch )
+{
+    WORD index;
+
+    SelectObject( console->window->mem_dc, console->window->fonts[font] );
+    return GetGlyphIndicesW( console->window->mem_dc, &ch, 1, &index, GGI_MARK_NONEXISTING_GLYPHS ) == 1 && index != 0xffff;
+}
+
+static enum cell_font font_of( struct console *console, const struct cell *cell )
+{
+    static const enum cell_font orders[2][4] =
+    {
+        { FONT_MAIN, FONT_SYMBOLS, FONT_EAST_ASIAN, FONT_LAST },
+        { FONT_EAST_ASIAN, FONT_LAST, FONT_MAIN, FONT_SYMBOLS },
+    };
+    const BOOL wide = (cell->attr & (COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE)) != 0;
+    BYTE *known;
+    unsigned int i;
+
+    if (cell->ch < 0x7f) return FONT_MAIN;
+    if (!console->window->known && !(console->window->known = calloc( 0x20000, 1 ))) return FONT_MAIN;
+    known = &console->window->known[cell->ch + wide * 0x10000];
+    for (i = 0; i < ARRAY_SIZE(orders[wide]) && !*known; i++)
+        if (has_glyph( console, orders[wide][i], cell->ch )) *known = orders[wide][i] + 1;
+    if (!*known) *known = FONT_MAIN + 1;
+    return *known - 1;
+}
+
+static BOOL is_block( WCHAR ch )
+{
+    return ch == 0x2580 || ch == 0x2584 || ch == 0x2588 || ch == 0x258c || ch == 0x2590;
+}
+
+static void fill_part( HDC dc, const RECT *rect, COLORREF color )
+{
+    SetBkColor( dc, color );
+    ExtTextOutW( dc, 0, 0, ETO_OPAQUE, rect, NULL, 0, NULL );
+}
+
+static void draw_cells( struct console *console, const RECT *update )
+{
+    const struct screen_buffer *screen_buffer = console->active;
+    const RECT *win = &screen_buffer->win;
+    const SIZE size = console->window->cell;
+    int left = max( update->left, win->left ), right = min( update->right, win->right );
+    int top = max( update->top, win->top ), bottom = min( update->bottom, win->bottom );
+    HDC dc = console->window->mem_dc;
+    const struct cell *row, *first;
+    unsigned int attr, count;
+    enum cell_font font;
+    COLORREF fg, bg;
+    int x, y, next;
+    BOOL blank;
+    RECT rect;
+    WCHAR *text;
+    INT *dx;
+
+    if (!console->window->bitmap || !console->window->fonts[FONT_MAIN] || left > right || top > bottom) return;
+    if (!(text = malloc( (right - left + 2) * (sizeof(*text) + sizeof(*dx)) ))) return;
+    dx = (INT *)text;
+    text = (WCHAR *)(dx + right - left + 2);
+
+    for (y = top; y <= bottom; y++)
+    {
+        row = &screen_buffer->data[y * screen_buffer->width];
+        x = left;
+        if ((row[x].attr & COMMON_LVB_TRAILING_BYTE) && x > win->left) x--;
+        while (x <= right)
         {
-            attr = cell[i].attr;
-            SetBkColor( console->window->mem_dc, console->active->color_map[(attr >> 4) & 0x0F] );
-            SetTextColor( console->window->mem_dc, console->active->color_map[attr & 0x0F] );
-            for (k = i; k <= update->right && cell[k].attr == attr; k++)
+            first = &row[x];
+            attr = first->attr & ~(COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE);
+            font = font_of( console, first );
+            blank = TRUE;
+            count = 0;
+            for (next = x; next <= right; next += dx[count++] / size.cx)
             {
-                line[k - i] = cell[k].ch;
-                dx[k - i] = console->active->font.width;
+                const struct cell *cell = &row[next];
+                if ((cell->attr & ~(COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE)) != attr) break;
+                if (cell->fg != first->fg || cell->bg != first->bg) break;
+                if (cell->ch != first->ch)
+                {
+                    if (is_block( first->ch ) || is_block( cell->ch )) break;
+                    if (cell->ch != ' ' && font_of( console, cell ) != font) break;
+                }
+                text[count] = cell->ch ? cell->ch : ' ';
+                if (text[count] != ' ' && text[count] != 0x3000) blank = FALSE;
+                dx[count] = (cell->attr & COMMON_LVB_LEADING_BYTE) && next < screen_buffer->width - 1 ? 2 * size.cx : size.cx;
             }
-            ExtTextOutW( console->window->mem_dc, i * console->active->font.width,
-                         j * console->active->font.height, 0, NULL, line, k - i, dx );
-            if (console->window->ext_leading &&
-                (brush = CreateSolidBrush( console->active->color_map[(attr >> 4) & 0x0F] )))
+
+            fg = first->fg != CLR_INVALID ? first->fg : screen_buffer->color_map[attr & 0xf];
+            bg = first->bg != CLR_INVALID ? first->bg : screen_buffer->color_map[(attr >> 4) & 0xf];
+            if (attr & COMMON_LVB_REVERSE_VIDEO)
             {
-                r.left   = i * console->active->font.width;
-                r.top    = (j + 1) * console->active->font.height - console->window->ext_leading;
-                r.right  = k * console->active->font.width;
-                r.bottom = (j + 1) * console->active->font.height;
-                FillRect( console->window->mem_dc, &r, brush );
-                DeleteObject( brush );
+                COLORREF swap = fg;
+                fg = bg;
+                bg = swap;
             }
-            i = k - 1;
+            SetRect( &rect, (x - win->left) * size.cx, (y - win->top) * size.cy,
+                     (next - win->left) * size.cx, (y - win->top + 1) * size.cy );
+
+            if (blank) fill_part( dc, &rect, bg );
+            else if (is_block( first->ch ))
+            {
+                RECT part = rect;
+
+                if (first->ch != 0x2588) fill_part( dc, &rect, bg );
+                if (first->ch == 0x2580) part.bottom -= size.cy / 2;
+                if (first->ch == 0x2584) part.top += (size.cy + 1) / 2;
+                if (first->ch != 0x258c && first->ch != 0x2590) fill_part( dc, &part, fg );
+                else for (; part.left < rect.right; part.left += size.cx)
+                {
+                    RECT half = part;
+                    if (first->ch == 0x2590) half.left += size.cx / 2;
+                    half.right = half.left + (size.cx + 1) / 2;
+                    fill_part( dc, &half, fg );
+                }
+            }
+            else
+            {
+                SelectObject( dc, console->window->fonts[font] );
+                SetBkColor( dc, bg );
+                SetTextColor( dc, fg );
+                ExtTextOutW( dc, rect.left, rect.top + console->window->ascent, ETO_OPAQUE | ETO_CLIPPED, &rect, text, count, dx );
+            }
+            if (attr & COMMON_LVB_UNDERSCORE)
+            {
+                rect.top = rect.bottom - max( size.cy / 16, 1 );
+                fill_part( dc, &rect, fg );
+            }
+            x = next;
         }
     }
-    SelectObject( console->window->mem_dc, old_font );
     free( dx );
-    free( line );
 }
 
 /* set a new position for the cursor */
@@ -505,8 +660,8 @@ static void update_window_cursor( struct console *console )
 {
     if (!console->active->cursor_visible || console->win != GetFocus()) return;
 
-    SetCaretPos( (get_bounded_cursor_x( console->active ) - console->active->win.left) * console->active->font.width,
-                 (console->active->cursor_y - console->active->win.top)  * console->active->font.height );
+    SetCaretPos( (get_bounded_cursor_x( console->active ) - (int)console->active->win.left) * console->window->cell.cx,
+                 ((int)console->active->cursor_y - (int)console->active->win.top) * console->window->cell.cy );
     ShowCaret( console->win );
 }
 
@@ -526,138 +681,148 @@ static void shape_cursor( struct console *console )
         int i, j, nbl;
         BYTE *ptr;
 
-        w16b = ((console->active->font.width + 15) & ~15) / 8;
-        ptr = calloc( w16b, console->active->font.height );
+        w16b = ((console->window->cell.cx + 15) & ~15) / 8;
+        ptr = calloc( w16b, console->window->cell.cy );
         if (!ptr) return;
-        nbl = max( (console->active->font.height * size) / 100, 1 );
-        for (j = console->active->font.height - nbl; j < console->active->font.height; j++)
+        nbl = max( (console->window->cell.cy * size) / 100, 1 );
+        for (j = console->window->cell.cy - nbl; j < console->window->cell.cy; j++)
         {
-            for (i = 0; i < console->active->font.width; i++)
+            for (i = 0; i < console->window->cell.cx; i++)
             {
                 ptr[w16b * j + (i / 8)] |= 0x80 >> (i & 7);
             }
         }
-        console->window->cursor_bitmap = CreateBitmap( console->active->font.width,
-                                                       console->active->font.height, 1, 1, ptr );
+        console->window->cursor_bitmap = CreateBitmap( console->window->cell.cx,
+                                                       console->window->cell.cy, 1, 1, ptr );
         free(ptr);
     }
+}
+
+static void choose_cell( struct console *console, unsigned int columns, unsigned int rows )
+{
+    const struct font_info *font = &console->active->font;
+    int width = max( font->width, 1 ), height = max( font->height, 1 );
+    RECT work, frame;
+    SIZE room, cell;
+
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
+    SetRectEmpty( &frame );
+    AdjustWindowRect( &frame, GetWindowLongW( console->win, GWL_STYLE ), FALSE );
+    room.cx = work.right - work.left - (frame.right - frame.left);
+    room.cy = work.bottom - work.top - (frame.bottom - frame.top);
+
+    console->active->max_width  = max( room.cx, 1920 ) / width;
+    console->active->max_height = max( room.cy, 1050 ) / height;
+
+    if (console->active->height > rows) room.cx -= GetSystemMetrics( SM_CXVSCROLL );
+    if (console->active->width > columns) room.cy -= GetSystemMetrics( SM_CYHSCROLL );
+
+    if (console->window->own_size)
+    {
+        cell.cx = width;
+        cell.cy = height;
+    }
+    else if ((LONGLONG)room.cx * rows * height < (LONGLONG)room.cy * columns * width)
+    {
+        cell.cx = room.cx / columns;
+        cell.cy = MulDiv( room.cx, height, columns * width );
+    }
+    else
+    {
+        cell.cy = room.cy / rows;
+        cell.cx = MulDiv( room.cy, width, rows * height );
+    }
+    cell.cx = max( min( cell.cx, room.cx / columns ), 1 );
+    cell.cy = max( min( cell.cy, room.cy / rows ), 1 );
+
+    if (cell.cx == console->window->cell.cx && cell.cy == console->window->cell.cy &&
+        console->window->fonts[FONT_MAIN] && !console->window->new_font) return;
+    console->window->cell = cell;
+    console->window->new_font = FALSE;
+    create_fonts( console );
 }
 
 static void update_window( struct console *console )
 {
     unsigned int win_width, win_height;
+    const RECT *win = &console->active->win;
     BOOL update_all = FALSE;
     int dx, dy;
     RECT r;
 
+    if (console->window->update_state == UPDATE_BUSY) return;
     console->window->update_state = UPDATE_BUSY;
 
-    if (console->window->sb_width != console->active->width ||
-        console->window->sb_height != console->active->height ||
-        (!console->window->bitmap && IsWindowVisible( console->win )))
+    win_width  = win->right - win->left + 1;
+    win_height = win->bottom - win->top + 1;
+
+    if (console->window->sb_width != console->active->width || console->window->sb_height != console->active->height ||
+        win_width != console->window->win_width || win_height != console->window->win_height || console->window->new_font)
     {
-        console->window->sb_width  = console->active->width;
-        console->window->sb_height = console->active->height;
-
-        if (console->active->width && console->active->height && console->window->font)
-        {
-            HBITMAP bitmap;
-            HDC dc;
-            RECT r;
-
-            if (!(dc = GetDC( console->win ))) return;
-
-            bitmap = CreateCompatibleBitmap( dc,
-                                             console->active->width  * console->active->font.width,
-                                             console->active->height * console->active->font.height );
-            ReleaseDC( console->win, dc );
-            SelectObject( console->window->mem_dc, bitmap );
-
-            if (console->window->bitmap) DeleteObject( console->window->bitmap );
-            console->window->bitmap = bitmap;
-            SetRect( &r, 0, 0, console->active->width - 1, console->active->height - 1 );
-            fill_mem_dc( console, &r );
-        }
-
-        empty_update_rect( console->active, &console->window->update );
-        update_all = TRUE;
-    }
-
-    /* compute window size from desired client size */
-    win_width  = console->active->win.right - console->active->win.left + 1;
-    win_height = console->active->win.bottom - console->active->win.top + 1;
-
-    if (update_all || win_width != console->window->win_width ||
-        win_height != console->window->win_height)
-    {
+        console->window->sb_width   = console->active->width;
+        console->window->sb_height  = console->active->height;
         console->window->win_width  = win_width;
         console->window->win_height = win_height;
+        choose_cell( console, win_width, win_height );
 
-        r.left   = r.top = 0;
-        r.right  = win_width  * console->active->font.width;
-        r.bottom = win_height * console->active->font.height;
+        SetRect( &r, 0, 0, win_width * console->window->cell.cx, win_height * console->window->cell.cy );
         AdjustWindowRect( &r, GetWindowLongW( console->win, GWL_STYLE ), FALSE );
-
-        dx = dy = 0;
+        dx = r.right - r.left;
+        dy = r.bottom - r.top;
         if (console->active->width > win_width)
         {
-            dy = GetSystemMetrics( SM_CYHSCROLL );
+            dy += GetSystemMetrics( SM_CYHSCROLL );
             SetScrollRange( console->win, SB_HORZ, 0, console->active->width - win_width, FALSE );
-            SetScrollPos( console->win, SB_VERT, console->active->win.top, FALSE );
-            ShowScrollBar( console->win, SB_HORZ, TRUE );
+            SetScrollPos( console->win, SB_HORZ, win->left, FALSE );
         }
-        else
-        {
-            ShowScrollBar( console->win, SB_HORZ, FALSE );
-        }
-
+        ShowScrollBar( console->win, SB_HORZ, console->active->width > win_width );
         if (console->active->height > win_height)
         {
-            dx = GetSystemMetrics( SM_CXVSCROLL );
+            dx += GetSystemMetrics( SM_CXVSCROLL );
             SetScrollRange( console->win, SB_VERT, 0, console->active->height - win_height, FALSE );
-            SetScrollPos( console->win, SB_VERT, console->active->win.top, FALSE );
-            ShowScrollBar( console->win, SB_VERT, TRUE );
+            SetScrollPos( console->win, SB_VERT, win->top, FALSE );
         }
-        else
-            ShowScrollBar( console->win, SB_VERT, FALSE );
-
-        dx += r.right - r.left;
-        dy += r.bottom - r.top;
+        ShowScrollBar( console->win, SB_VERT, console->active->height > win_height );
         SetWindowPos( console->win, 0, 0, 0, dx, dy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
 
-        SystemParametersInfoW( SPI_GETWORKAREA, 0, &r, 0 );
-        console->active->max_width  = (r.right - r.left) / console->active->font.width;
-        console->active->max_height = (r.bottom - r.top - GetSystemMetrics( SM_CYCAPTION )) /
-            console->active->font.height;
-
-        InvalidateRect( console->win, NULL, FALSE );
-        UpdateWindow( console->win );
+        if (console->window->bitmap)
+        {
+            DeleteObject( SelectObject( console->window->mem_dc, console->window->no_bitmap ));
+            console->window->bitmap = NULL;
+        }
         update_all = TRUE;
     }
-    else if (console->active->win.left != console->window->win_pos.X ||
-             console->active->win.top  != console->window->win_pos.Y)
+    else if (win->left != console->window->win_pos.X || win->top != console->window->win_pos.Y)
     {
-        ScrollWindow( console->win,
-                      (console->window->win_pos.X - console->active->win.left) * console->active->font.width,
-                      (console->window->win_pos.Y - console->active->win.top)  * console->active->font.height,
-                      NULL, NULL );
-        SetScrollPos( console->win, SB_HORZ, console->active->win.left, TRUE );
-        SetScrollPos( console->win, SB_VERT, console->active->win.top, TRUE );
-        InvalidateRect( console->win, NULL, FALSE );
+        SetScrollPos( console->win, SB_HORZ, win->left, TRUE );
+        SetScrollPos( console->win, SB_VERT, win->top, TRUE );
+        update_all = TRUE;
+    }
+    console->window->win_pos.X = win->left;
+    console->window->win_pos.Y = win->top;
+
+    if (console->window->shown && !console->window->bitmap)
+    {
+        HDC dc = GetDC( console->win );
+        console->window->bitmap = CreateCompatibleBitmap( dc, win_width * console->window->cell.cx, win_height * console->window->cell.cy );
+        ReleaseDC( console->win, dc );
+        if (console->window->bitmap)
+        {
+            HBITMAP old = SelectObject( console->window->mem_dc, console->window->bitmap );
+            if (!console->window->no_bitmap) console->window->no_bitmap = old;
+        }
+        update_all = TRUE;
     }
 
-    console->window->win_pos.X = console->active->win.left;
-    console->window->win_pos.Y = console->active->win.top;
-
-    if (console->window->update.top  <= console->window->update.bottom &&
-        console->window->update.left <= console->window->update.right)
+    if (update_all) console->window->update = *win;
+    if (console->window->update.top <= console->window->update.bottom && console->window->update.left <= console->window->update.right)
     {
-        RECT *update = &console->window->update;
-        r.left   = (update->left   - console->active->win.left)     * console->active->font.width;
-        r.right  = (update->right  - console->active->win.left + 1) * console->active->font.width;
-        r.top    = (update->top    - console->active->win.top)      * console->active->font.height;
-        r.bottom = (update->bottom - console->active->win.top + 1)  * console->active->font.height;
-        fill_mem_dc( console, update );
+        const RECT *update = &console->window->update;
+        r.left   = (update->left   - win->left)     * console->window->cell.cx;
+        r.right  = (update->right  - win->left + 1) * console->window->cell.cx;
+        r.top    = (update->top    - win->top)      * console->window->cell.cy;
+        r.bottom = (update->bottom - win->top + 1)  * console->window->cell.cy;
+        draw_cells( console, update );
         empty_update_rect( console->active, &console->window->update );
         InvalidateRect( console->win, &r, FALSE );
         UpdateWindow( console->win );
@@ -677,7 +842,7 @@ static void update_window( struct console *console )
             if (console->window->cursor_visible)
             {
                 CreateCaret( console->win, console->window->cursor_bitmap,
-                             console->active->font.width, console->active->font.height );
+                             console->window->cell.cx, console->window->cell.cy );
                 update_window_cursor( console );
             }
             else
@@ -729,94 +894,6 @@ static HFONT select_font_config( struct console_config *config, unsigned int cp,
     return font;
 }
 
-static void fill_logfont( LOGFONTW *lf, const WCHAR *face_name, size_t face_name_size,
-                          unsigned int height, unsigned int weight )
-{
-    lf->lfHeight         = height;
-    lf->lfWidth          = 0;
-    lf->lfEscapement     = 0;
-    lf->lfOrientation    = 0;
-    lf->lfWeight         = weight;
-    lf->lfItalic         = FALSE;
-    lf->lfUnderline      = FALSE;
-    lf->lfStrikeOut      = FALSE;
-    lf->lfCharSet        = DEFAULT_CHARSET;
-    lf->lfOutPrecision   = OUT_DEFAULT_PRECIS;
-    lf->lfClipPrecision  = CLIP_DEFAULT_PRECIS;
-    lf->lfQuality        = DEFAULT_QUALITY;
-    lf->lfPitchAndFamily = FIXED_PITCH | FF_DONTCARE;
-    face_name_size = min( face_name_size, sizeof(lf->lfFaceName) - sizeof(WCHAR) );
-    memcpy( lf->lfFaceName, face_name, face_name_size );
-    lf->lfFaceName[face_name_size / sizeof(WCHAR)] = 0;
-}
-
-static BOOL set_console_font( struct console *console, const LOGFONTW *logfont )
-{
-    struct font_info *font_info = &console->active->font;
-    HFONT font, old_font;
-    TEXTMETRICW tm;
-    WCHAR face_name[LF_FACESIZE];
-    CPINFO cpinfo;
-    HDC dc;
-
-    TRACE( "%s\n", debugstr_logfont( logfont, 0 ));
-
-    if (console->window->font && logfont->lfHeight == console->active->font.height &&
-        logfont->lfWeight == console->active->font.weight &&
-        !logfont->lfItalic && !logfont->lfUnderline && !logfont->lfStrikeOut &&
-        console->active->font.face_len == wcslen( logfont->lfFaceName ) &&
-        !memcmp( logfont->lfFaceName, console->active->font.face_name,
-                 console->active->font.face_len * sizeof(WCHAR) ))
-    {
-        TRACE( "equal to current\n" );
-        return TRUE;
-    }
-
-    if (!(dc = GetDC( console->win ))) return FALSE;
-    if (!(font = CreateFontIndirectW( logfont )))
-    {
-        ReleaseDC( console->win, dc );
-        return FALSE;
-    }
-
-    old_font = SelectObject( dc, font );
-    GetTextMetricsW( dc, &tm );
-    font_info->face_len = GetTextFaceW( dc, ARRAY_SIZE(face_name), face_name ) - 1;
-    SelectObject( dc, old_font );
-    ReleaseDC( console->win, dc );
-
-    font_info->width  = tm.tmAveCharWidth;
-    font_info->height = tm.tmHeight + tm.tmExternalLeading;
-    font_info->pitch_family = tm.tmPitchAndFamily;
-    font_info->weight = tm.tmWeight;
-
-    free( font_info->face_name );
-    font_info->face_name = malloc( font_info->face_len * sizeof(WCHAR) );
-    memcpy( font_info->face_name, face_name, font_info->face_len * sizeof(WCHAR) );
-
-    /* FIXME: use maximum width for DBCS codepages since some chars take two cells */
-    if (GetCPInfo( console->output_cp, &cpinfo ) && cpinfo.MaxCharSize == 2)
-        font_info->width  = tm.tmMaxCharWidth;
-
-    if (console->window->font) DeleteObject( console->window->font );
-    console->window->font = font;
-    console->window->ext_leading = tm.tmExternalLeading;
-
-    if (console->window->bitmap)
-    {
-        DeleteObject(console->window->bitmap);
-        console->window->bitmap = NULL;
-    }
-    return TRUE;
-}
-
-struct font_chooser
-{
-    struct console *console;
-    unsigned int    weight;
-    LOGFONTW        lf;
-};
-
 /* check if the font family described in lf and tm is usable as a font for the renderer */
 static BOOL validate_font( struct console *console, const LOGFONTW *lf,
                            const TEXTMETRICW *tm, DWORD type, int *weight )
@@ -846,77 +923,53 @@ static BOOL validate_font( struct console *console, const LOGFONTW *lf,
     return w == 0x3f;
 }
 
-static int CALLBACK enum_first_font_proc( const LOGFONTW *lf, const TEXTMETRICW *tm,
-                                          DWORD font_type, LPARAM lparam )
-{
-    struct font_chooser *fc = (struct font_chooser *)lparam;
-    int weight;
-    BOOL ret;
-
-    TRACE( "%s\n", debugstr_logfont( lf, font_type ));
-    TRACE( "%s\n", debugstr_textmetric( tm, font_type ));
-
-    ret = validate_font( fc->console, lf, tm, font_type, &weight );
-    if (weight > fc->weight)
-    {
-        fc->weight = weight;
-        fc->lf = *lf;
-    }
-    return !ret;
-}
-
-static void set_first_font( struct console *console, struct console_config *config )
-{
-    LOGFONTW lf;
-    struct font_chooser fc;
-
-    TRACE("Looking for a suitable console font\n");
-
-    memset( &lf, 0, sizeof(lf) );
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-
-    memset( &fc, 0, sizeof(fc) );
-    fc.console = console;
-
-    EnumFontFamiliesExW( console->window->mem_dc, &lf, enum_first_font_proc, (LPARAM)&fc, 0);
-
-    fc.lf.lfHeight = config->cell_height;
-    fc.lf.lfWidth = config->cell_width;
-    if (!fc.weight || !set_console_font( console, &fc.lf ))
-        ERR("Unable to find a valid console font\n");
-
-    /* Update active configuration */
-    config->cell_width  = console->active->font.width;
-    config->cell_height = console->active->font.height;
-    config->font_pitch_family = console->active->font.pitch_family;
-    memcpy( config->face_name, console->active->font.face_name,
-            console->active->font.face_len * sizeof(WCHAR) );
-    config->face_name[console->active->font.face_len] = 0;
-
-    /* Save default console configuration to the registry */
-    save_config( NULL, config );
-}
-
-/* Sets the font specified in the LOGFONT as the new console font */
 void update_console_font( struct console *console, const WCHAR *face_name, size_t face_name_size,
-                          unsigned int height, unsigned int weight )
+                          unsigned int width, unsigned int height, unsigned int weight )
 {
+    struct font_info *info = &console->active->font;
+    HFONT font, old_font;
+    TEXTMETRICW tm;
     LOGFONTW lf;
+    WCHAR *name;
+    HDC dc;
 
     if (!console->window) return;
 
-    fill_logfont( &lf, face_name, face_name_size, height, weight );
+    fill_logfont( &lf, face_name, face_name_size, 0, height, weight );
+    if (!lf.lfFaceName[0] || !wcsicmp( lf.lfFaceName, L"Terminal" ) || !wcsicmp( lf.lfFaceName, L"Raster Fonts" ))
+        wcscpy( lf.lfFaceName, L"Consolas" );
 
-    set_console_font( console, &lf );
+    if (!(dc = GetDC( console->win ))) return;
+    if (!(font = CreateFontIndirectW( &lf )))
+    {
+        ReleaseDC( console->win, dc );
+        return;
+    }
+    old_font = SelectObject( dc, font );
+    GetTextMetricsW( dc, &tm );
+    SelectObject( dc, old_font );
+    DeleteObject( font );
+    ReleaseDC( console->win, dc );
+
+    if (!(name = wcsdup( lf.lfFaceName ))) return;
+    free( info->face_name );
+    info->face_name    = name;
+    info->face_len     = wcslen( name );
+    info->width        = width ? width : max( tm.tmAveCharWidth, 1 );
+    info->height       = height;
+    info->weight       = weight;
+    info->pitch_family = tm.tmPitchAndFamily;
+    console->window->new_font = TRUE;
 }
 
 /* get a cell from a relative coordinate in window (takes into account the scrolling) */
 static COORD get_cell( struct console *console, LPARAM lparam )
 {
     COORD c;
-    c.X = console->active->win.left + (short)LOWORD(lparam) / console->active->font.width;
-    c.Y = console->active->win.top + (short)HIWORD(lparam) / console->active->font.height;
+    c.X = console->active->win.left + (short)LOWORD(lparam) / max( console->window->cell.cx, 1 );
+    c.Y = console->active->win.top + (short)HIWORD(lparam) / max( console->window->cell.cy, 1 );
+    c.X = max( console->active->win.left, min( c.X, console->active->win.right ));
+    c.Y = max( console->active->win.top, min( c.Y, console->active->win.bottom ));
     return c;
 }
 
@@ -942,13 +995,13 @@ static DWORD get_ctrl_state( BYTE *key_state)
 static void get_selection_rect( struct console *console, RECT *r )
 {
     r->left   = (min(console->window->selection_start.X, console->window->selection_end.X) -
-                 console->active->win.left) * console->active->font.width;
+                 console->active->win.left) * console->window->cell.cx;
     r->top    = (min(console->window->selection_start.Y, console->window->selection_end.Y) -
-                 console->active->win.top) * console->active->font.height;
+                 console->active->win.top) * console->window->cell.cy;
     r->right  = (max(console->window->selection_start.X, console->window->selection_end.X) + 1 -
-                 console->active->win.left) * console->active->font.width;
+                 console->active->win.left) * console->window->cell.cx;
     r->bottom = (max(console->window->selection_start.Y, console->window->selection_end.Y) + 1 -
-                 console->active->win.top) * console->active->font.height;
+                 console->active->win.top) * console->window->cell.cy;
 }
 
 static void update_selection( struct console *console, HDC ref_dc )
@@ -1189,7 +1242,13 @@ static void record_key_input( struct console *console, BOOL down, WPARAM wparam,
     ir.Event.KeyEvent.dwControlKeyState = get_ctrl_state( key_state );
     if (lparam & (1u << 24)) ir.Event.KeyEvent.dwControlKeyState |= ENHANCED_KEY;
 
-    if (down)
+    if (LOWORD(wparam) == VK_PACKET)
+    {
+        ir.Event.KeyEvent.wVirtualScanCode  = 0;
+        ir.Event.KeyEvent.dwControlKeyState = 0;
+        last = HIWORD(lparam);
+    }
+    else if (down)
     {
         switch (ToUnicode(wparam, HIWORD(lparam), key_state, buf, 2, 0))
         {
@@ -1207,6 +1266,12 @@ static void record_key_input( struct console *console, BOOL down, WPARAM wparam,
     ir.Event.KeyEvent.uChar.UnicodeChar = last;
     if (!down) last = 0; /* FIXME: buggy HACK  */
 
+    if (console->mode & ENABLE_VIRTUAL_TERMINAL_INPUT)
+    {
+        if (down && vt_key( console, LOWORD(wparam), ir.Event.KeyEvent.dwControlKeyState )) return;
+        if (!down && !ir.Event.KeyEvent.uChar.UnicodeChar) return;
+    }
+
     write_console_input( console, &ir, 1, TRUE );
 }
 
@@ -1216,10 +1281,10 @@ static void record_char_input( struct console *console, WCHAR ch, LPARAM lparam 
     INPUT_RECORD ir;
     SHORT sh = VkKeyScanW( ch );
 
-    if (sh == ~0) return;
+    if (sh == -1) sh = 0;
     ir.EventType = KEY_EVENT;
     ir.Event.KeyEvent.bKeyDown          = TRUE;
-    ir.Event.KeyEvent.wRepeatCount      = 0;
+    ir.Event.KeyEvent.wRepeatCount      = 1;
     ir.Event.KeyEvent.wVirtualKeyCode   = LOBYTE(sh);
     ir.Event.KeyEvent.wVirtualScanCode  = MapVirtualKeyW( LOBYTE(sh), 0 );
     ir.Event.KeyEvent.uChar.UnicodeChar = ch;
@@ -1243,8 +1308,6 @@ static void record_mouse_input( struct console *console, COORD c, WPARAM wparam,
     if (wparam & MK_LBUTTON) ir.Event.MouseEvent.dwButtonState |= FROM_LEFT_1ST_BUTTON_PRESSED;
     if (wparam & MK_MBUTTON) ir.Event.MouseEvent.dwButtonState |= FROM_LEFT_2ND_BUTTON_PRESSED;
     if (wparam & MK_RBUTTON) ir.Event.MouseEvent.dwButtonState |= RIGHTMOST_BUTTON_PRESSED;
-    if (wparam & MK_CONTROL) ir.Event.MouseEvent.dwButtonState |= LEFT_CTRL_PRESSED;
-    if (wparam & MK_SHIFT)   ir.Event.MouseEvent.dwButtonState |= SHIFT_PRESSED;
     if (event == MOUSE_WHEELED) ir.Event.MouseEvent.dwButtonState |= wparam & 0xFFFF0000;
     ir.Event.MouseEvent.dwControlKeyState = get_ctrl_state( key_state );
     ir.Event.MouseEvent.dwEventFlags = event;
@@ -1525,7 +1588,7 @@ static BOOL select_font( struct dialog_info *di )
     SendDlgItemMessageW( di->dialog, IDC_FNT_LIST_SIZE, LB_GETTEXT, size_idx, (LPARAM)&height_buf );
     font_height = _wtoi( height_buf );
 
-    fill_logfont( &lf, face_name, len * sizeof(WCHAR), font_height, FW_NORMAL );
+    fill_logfont( &lf, face_name, len * sizeof(WCHAR), 0, font_height, FW_NORMAL );
     font = select_font_config( &di->config, di->console->output_cp, di->console->win, &lf );
     if (!font) return FALSE;
 
@@ -1803,7 +1866,8 @@ static void apply_config( struct console *console, const struct console_config *
 
     console->active->cursor_size = config->cursor_size;
     console->active->cursor_visible = config->cursor_visible;
-    console->active->attr = config->attr;
+    if (!console->default_attr) console->default_attr = config->attr;
+    if (console->active->attr != config->attr) vt_set_attr( console->active, config->attr );
     console->active->popup_attr = config->popup_attr;
     console->active->win.left   = config->win_pos.X;
     console->active->win.top    = config->win_pos.Y;
@@ -1820,7 +1884,7 @@ static void apply_config( struct console *console, const struct console_config *
                 console->active->font.face_len * sizeof(WCHAR) ))
     {
         update_console_font( console, config->face_name, wcslen(config->face_name) * sizeof(WCHAR),
-                             config->cell_height, config->font_weight );
+                             config->cell_width, config->cell_height, config->font_weight );
     }
 
     update_window( console );
@@ -2057,6 +2121,75 @@ static LRESULT window_create( HWND hwnd, const CREATESTRUCTW *create )
     return 0;
 }
 
+#define SHOW_TIMER     2
+#define SHOW_INTERVAL  250
+
+struct program_windows
+{
+    RECT console;
+    BOOL found;
+    BOOL large;
+};
+
+static BOOL CALLBACK find_program_window( HWND hwnd, LPARAM param )
+{
+    struct program_windows *seen = (struct program_windows *)param;
+    WCHAR class[32];
+    RECT rect, both;
+    DWORD pid;
+
+    GetWindowThreadProcessId( hwnd, &pid );
+    if (pid == GetCurrentProcessId() || !IsWindowVisible( hwnd ) || IsIconic( hwnd )) return TRUE;
+    if (!GetWindowRect( hwnd, &rect ) || rect.right - rect.left < 2 || rect.bottom - rect.top < 2) return TRUE;
+    if (!GetClassNameW( hwnd, class, ARRAY_SIZE(class) )) class[0] = 0;
+    if (!wcscmp( class, L"WineConsoleClass" )) return TRUE;
+    seen->found = TRUE;
+    if (!IntersectRect( &both, &rect, &seen->console ) || !EqualRect( &both, &rect ) ||
+        (wcscmp( class, L"#32770" ) && 4 * (rect.right - rect.left) * (rect.bottom - rect.top) >=
+         (seen->console.right - seen->console.left) * (seen->console.bottom - seen->console.top)))
+        seen->large = TRUE;
+    return !seen->large;
+}
+
+static void change_visibility( struct console *console, int cmd )
+{
+    console->window->waits = 0;
+    console->window->own_change = TRUE;
+    ShowWindow( console->win, cmd );
+    if (cmd != SW_HIDE) SetForegroundWindow( console->win );
+    console->window->own_change = FALSE;
+}
+
+static void show_when_needed( struct console *console )
+{
+    struct program_windows seen = { 0 };
+    unsigned int ticks;
+
+    GetWindowRect( console->win, &seen.console );
+    EnumWindows( find_program_window, (LPARAM)&seen );
+
+    if (console->window->shown)
+    {
+        if (!seen.large || IsIconic( console->win )) console->window->waits = 0;
+        else if (++console->window->waits > 1) change_visibility( console, SW_HIDE );
+        return;
+    }
+
+    if (console->pending_read) ticks = 1;
+    else if (console->window->written) ticks = 4;
+    else ticks = 20;
+
+    if (seen.found) console->window->waits = 0;
+    else if (++console->window->waits > ticks) change_visibility( console, console->window->show_cmd );
+}
+
+void show_window( struct console *console, int cmd )
+{
+    if (cmd == SW_HIDE) return;
+    console->window->show_cmd = cmd;
+    SetTimer( console->win, SHOW_TIMER, SHOW_INTERVAL, NULL );
+}
+
 static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
     struct console *console = (struct console *)GetWindowLongPtrW( hwnd, 0 );
@@ -2072,6 +2205,12 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         break;
 
     case WM_TIMER:
+        if (wparam == SHOW_TIMER)
+        {
+            if (console->window) show_when_needed( console );
+            break;
+        }
+        /* fall through */
     case WM_UPDATE_CONFIG:
         if (console->window && console->window->update_state == UPDATE_PENDING)
             update_window( console );
@@ -2084,13 +2223,9 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
             if (!console->window) break;
 
             BeginPaint( console->win, &ps );
-            BitBlt( ps.hdc, 0, 0,
-                    (console->active->win.right - console->active->win.left + 1) * console->active->font.width,
-                    (console->active->win.bottom - console->active->win.top + 1) * console->active->font.height,
-                    console->window->mem_dc,
-                    console->active->win.left * console->active->font.width,
-                    console->active->win.top  * console->active->font.height,
-                    SRCCOPY );
+            if (console->window->bitmap)
+                BitBlt( ps.hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+                        ps.rcPaint.bottom - ps.rcPaint.top, console->window->mem_dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY );
             if (console->window->in_selection) update_selection( console, ps.hdc );
             EndPaint( console->win, &ps );
             break;
@@ -2098,14 +2233,40 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
 
     case WM_SHOWWINDOW:
         if (!console->window) break;
-        if (wparam)
-            update_window( console );
-        else
+        if (!console->window->own_change) KillTimer( hwnd, SHOW_TIMER );
+        console->window->shown = !!wparam;
+        if (wparam) update_window( console );
+        else if (console->window->bitmap)
         {
-            if (console->window->bitmap) DeleteObject( console->window->bitmap );
+            DeleteObject( SelectObject( console->window->mem_dc, console->window->no_bitmap ));
             console->window->bitmap = NULL;
         }
         break;
+
+    case WM_WINDOWPOSCHANGING:
+        {
+            WINDOWPOS *pos = (WINDOWPOS *)lparam;
+            RECT work, rect;
+
+            if (!console->window || IsIconic( hwnd ) || IsZoomed( hwnd )) break;
+            if ((pos->flags & SWP_NOMOVE) && (pos->flags & SWP_NOSIZE)) break;
+            SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
+            GetWindowRect( hwnd, &rect );
+            if (pos->flags & SWP_NOMOVE)
+            {
+                pos->x = rect.left;
+                pos->y = rect.top;
+            }
+            if (pos->flags & SWP_NOSIZE)
+            {
+                pos->cx = rect.right - rect.left;
+                pos->cy = rect.bottom - rect.top;
+            }
+            pos->x = max( work.left, min( pos->x, work.right - pos->cx ));
+            pos->y = max( work.top, min( pos->y, work.bottom - pos->cy ));
+            if (pos->x != rect.left || pos->y != rect.top) pos->flags &= ~SWP_NOMOVE;
+            break;
+        }
 
     case WM_KEYDOWN:
     case WM_KEYUP:
@@ -2219,7 +2380,7 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         if (console->window && console->active->cursor_visible)
         {
             CreateCaret( console->win, console->window->cursor_bitmap,
-                         console->active->font.width, console->active->font.height );
+                         console->window->cell.cx, console->window->cell.cy );
             update_window_cursor( console );
         }
         break;
@@ -2230,10 +2391,14 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         break;
 
     case WM_SIZE:
-        if (console->window && console->window->update_state != UPDATE_BUSY)
-            resize_window( console,
-                           max( LOWORD(lparam) / console->active->font.width, 20 ),
-                           max( HIWORD(lparam) / console->active->font.height, 20 ));
+        if (console->window && console->window->update_state != UPDATE_BUSY && wparam != SIZE_MINIMIZED && console->window->cell.cx)
+        {
+            if (LOWORD(lparam) == console->window->win_width * console->window->cell.cx &&
+                HIWORD(lparam) == console->window->win_height * console->window->cell.cy) break;
+            console->window->own_size = TRUE;
+            resize_window( console, max( LOWORD(lparam) / max( console->active->font.width, 1 ), 20 ),
+                           max( HIWORD(lparam) / max( console->active->font.height, 1 ), 5 ));
+        }
         break;
 
     case WM_HSCROLL:
@@ -2377,7 +2542,7 @@ static LRESULT WINAPI window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
 
 void update_window_config( struct console *console, BOOL delay )
 {
-    const int delay_timeout = 50;
+    const int delay_timeout = 15;
 
     if (!console->window || console->window->update_state != UPDATE_NONE) return;
     console->window->update_state = UPDATE_PENDING;
@@ -2390,9 +2555,10 @@ void update_window_config( struct console *console, BOOL delay )
 void update_window_region( struct console *console, const RECT *update )
 {
     RECT *window_rect = &console->window->update;
-    window_rect->left   = min( window_rect->left,   update->left );
+    console->window->written = TRUE;
+    window_rect->left   = min( window_rect->left,   max( update->left - 1, 0 ));
     window_rect->top    = min( window_rect->top,    update->top );
-    window_rect->right  = max( window_rect->right,  update->right );
+    window_rect->right  = max( window_rect->right,  min( update->right + 1, (int)console->active->width - 1 ));
     window_rect->bottom = max( window_rect->bottom, update->bottom );
     update_window_config( console, TRUE );
 }
@@ -2449,9 +2615,6 @@ BOOL init_window( struct console *console )
                         WS_MAXIMIZEBOX|WS_HSCROLL|WS_VSCROLL, CW_USEDEFAULT, CW_USEDEFAULT,
                         0, 0, 0, 0, wndclass.hInstance, console ))
         return FALSE;
-
-    if (!config.face_name[0])
-        set_first_font( console, &config );
 
     apply_config( console, &config );
     return TRUE;

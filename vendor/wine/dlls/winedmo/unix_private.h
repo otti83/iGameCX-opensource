@@ -36,6 +36,18 @@ typedef struct AVRational AVRational;
 #endif /* HAVE_FFMPEG */
 
 #include "unixlib.h"
+#include "wine/igamecx_guest_ptr.h"
+
+static inline void *client_to_host( UINT64 address )
+{
+    return igamecx_winevulkan_client_handle_to_host( address );
+}
+
+static inline UINT64 host_to_client( const void *ptr )
+{
+    UINT64 base = igamecx_guest_base32(), address = (UINT_PTR)ptr;
+    return base && address - base <= 0xffffffffull ? address - base : address;
+}
 #include "wine/debug.h"
 
 /* unixlib.c */

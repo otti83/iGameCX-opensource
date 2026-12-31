@@ -1508,6 +1508,11 @@ INT WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR* ppfd)
             TRACE( "PFD_SUPPORT_OPENGL required but not found for iPixelFormat=%d\n", i );
             continue;
         }
+        if (format.cRedBits > 8 && ppfd->cRedBits <= 8)
+        {
+            TRACE( "Ignoring iPixelFormat=%d with more than 8 bits a channel\n", i );
+            continue;
+        }
         if (is_memdc && ppfd->cColorBits == 16 && ppfd->cAlphaBits != 1)
         {
             TRACE( "Ignoring iPixelFormat=%d RGB565 format on memory DC\n", i );
@@ -2025,6 +2030,8 @@ static int compare_formats( void *arg, const void *a, const void *b )
 
     if (!fmt_a) return 1;
     if (!fmt_b) return -1;
+
+    if ((fmt_a->pfd.cRedBits > 8) != (fmt_b->pfd.cRedBits > 8)) return fmt_a->pfd.cRedBits > 8 ? 1 : -1;
 
     for (i = 0; i < ctx->num_attribs; ++i)
     {

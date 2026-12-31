@@ -40,6 +40,7 @@
 #include "pidl.h"
 #include "shresdef.h"
 
+#include "wine/igx_ask.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(exec);
@@ -1080,6 +1081,13 @@ static UINT_PTR execute_from_key(LPCWSTR key, LPCWSTR lpFile, WCHAR *env, LPCWST
             if ((param = malloc(resultLen * sizeof(*param))))
                 SHELL_ArgifyW(param, resultLen, cmd, lpFile, psei->lpIDList, szCommandline, &resultLen);
         }
+    }
+
+    if ((wcsstr( param, L"winebrowser.exe" ) || (wcsstr( param, L"notepad.exe" ) && wcsstr( key, L"\\open\\" ))) &&
+        igx_app_opens( lpFile ))
+    {
+        if (param != parambuffer) free(param);
+        return 33;
     }
 
     /* Get the parameters needed by the application

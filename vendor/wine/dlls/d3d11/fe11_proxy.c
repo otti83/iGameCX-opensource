@@ -18,10 +18,12 @@
 #include "dxgi.h"
 
 #include "wine/debug.h"
+#include "fe11_video.h"
 #include "wine/server.h"
 
 #include "fe11_unixlib.h"
 #include "fe11_proxy.h"
+#include "d3d10on11.h"
 #include "fe11_interop.h"
 #include "fe11_viewdesc.h"
 #include "igxmt_bridge.h"
@@ -31,9 +33,11 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 const GUID IID_D12MT_FEQueueAccess = { 0xd12f5001, 0x0c5c, 0x4b11, { 0x9a, 0x11, 0xd1, 0x2f, 0xe0, 0xce, 0x11, 0x5e } };
 const GUID IID_D12MT_FEWrapDevice  = { 0xd12f5002, 0x0c5c, 0x4b11, { 0x9a, 0x11, 0xd1, 0x2f, 0xe0, 0xce, 0x11, 0x5e } };
+const GUID IID_ID3D11On12Device  = { 0x85611e73, 0x70a9, 0x490e, { 0x96, 0x14, 0xa9, 0xe3, 0x02, 0x77, 0x79, 0x04 } };
+const GUID IID_ID3D11On12Device1 = { 0xbdb64df4, 0xea2f, 0x4c70, { 0xb8, 0x61, 0xaa, 0xab, 0x12, 0x58, 0xbb, 0x5d } };
 
 typedef HRESULT (WINAPI *PFN_igamecx_d12mt_get_proxy_bridge)( UINT abi_version, void *out );
-static struct igamecx_d12mt_proxy_bridge_v1 d11thin_bridge;
+static struct igamecx_d12mt_proxy_bridge_v3 d11thin_bridge;
 static LONG d11thin_bridge_state;
 
 static BOOL WINAPI d11thin_bridge_init_once( INIT_ONCE *once, void *param, void **context )
@@ -45,8 +49,8 @@ static BOOL WINAPI d11thin_bridge_init_once( INIT_ONCE *once, void *param, void 
     if (!mod) { ERR( "d11thin: LoadLibrary(d3d12.dll) failed.\n" ); d11thin_bridge_state = -1; return TRUE; }
     get = (void *)GetProcAddress( mod, "igamecx_d12mt_get_proxy_bridge" );
     if (!get) { ERR( "d11thin: d3d12.dll has no igamecx_d12mt_get_proxy_bridge.\n" ); d11thin_bridge_state = -1; return TRUE; }
-    hr = get( IGAMECX_D12MT_BRIDGE_ABI_V1, &d11thin_bridge );
-    if (FAILED(hr) || !d11thin_bridge.box_queue || !d11thin_bridge.unbox_resource)
+    hr = get( IGAMECX_D12MT_BRIDGE_ABI_V3, &d11thin_bridge );
+    if (FAILED(hr) || !d11thin_bridge.v1.box_queue || !d11thin_bridge.v1.unbox_resource)
     {
         ERR( "d11thin: get_proxy_bridge failed hr %#lx.\n", (long)hr );
         d11thin_bridge_state = -1;
@@ -189,8 +193,12 @@ struct d11thin_device
 {
     ID3D11Device ID3D11Device_iface;
     ID3D11FEWrapDevice ID3D11FEWrapDevice_iface;
+    ID3D11On12Device1 ID3D11On12Device1_iface;
+    ID3D12Device *device12;
     IDXGIDevice3 IDXGIDevice_iface;
     ID3D11Multithread ID3D11Multithread_iface;
+    struct d3d10on11_device d3d10;
+    void *video, *video_context;
     LONG refcount;
     UINT64 handle;
     LONG64 shared_device_id;
@@ -208,6 +216,7 @@ struct d11thin_device
 struct d11thin_child
 {
     IUnknown IUnknown_iface;
+    const void *d3d10_vtbl;
     LONG refcount;
     UINT64 handle;
     struct d11thin_device *device;
@@ -485,6 +494,7 @@ D11THIN_CHILD( texture, ID3D11Texture2D,
     void *gdi_bits;
     UINT shared_token;
     UINT shared_misc_flags;
+    BOOL shared_nt;
     obj_handle_t shared_view_handle; )
 D11THIN_CHILD( buffer, ID3D11Buffer )
 D11THIN_CHILD( tex1d, ID3D11Texture1D )
@@ -510,7 +520,7 @@ D11THIN_CHILD( query, ID3D11Query, D3D11_QUERY_DESC desc; D3D11_CONTEXT_TYPE con
 D11THIN_CHILD( predicate, ID3D11Predicate, D3D11_QUERY_DESC desc; )
 D11THIN_CHILD( cmdlist, ID3D11CommandList, UINT context_flags; )
 D11THIN_CHILD( ctxstate, ID3DDeviceContextState )
-D11THIN_CHILD( fence, ID3D11Fence )
+D11THIN_CHILD( fence, ID3D11Fence, BOOL shared; )
 D11THIN_CHILD( linkage, ID3D11ClassLinkage )
 
 static inline struct d11thin_device *impl_from_ID3D11Device( ID3D11Device *iface )
@@ -620,7 +630,7 @@ static UINT d11thin_wire_note( unsigned int site, UINT asked )
                  w->name, asked, w->cap );
         asked = w->cap;
     }
-    if (++total == 1 || total % 65536 == 0) d11thin_p6156_report( total == 1 ? "first" : "periodic" );
+    if (++total == 1 || (total >= 65536 && !(total & (total - 1)))) d11thin_p6156_report( total == 1 ? "first" : "periodic" );
     return asked;
 }
 
@@ -641,13 +651,14 @@ static const ID3D11Query1Vtbl d11thin_query1_vtbl;
 static const ID3DDeviceContextStateVtbl d11thin_ctxstate_vtbl;
 static const ID3D11FenceVtbl d11thin_fence_vtbl;
 static const ID3D11ClassLinkageVtbl d11thin_linkage_vtbl;
-static const IDXGIResourceVtbl d11thin_dxgi_resource_vtbl;
+static const IDXGIResource1Vtbl d11thin_dxgi_resource_vtbl;
 static const IDXGIKeyedMutexVtbl d11thin_keyed_vtbl;
 static const IDXGISurface1Vtbl d11thin_surface_vtbl;
 static HRESULT d11thin_create_shared_texture( ID3D11Device *iface, UINT token,
         UINT format, UINT width, UINT height, UINT misc_flags,
         const D3D11_SUBRESOURCE_DATA *initial_data,
         UINT *created_token, ID3D11Texture2D **texture );
+#define D11THIN_NT_SHARED_MAGIC ((UINT64)0x4e584749u << 32)
 static BOOL d11thin_shared_format( UINT format )
 {
     switch (format)
@@ -660,6 +671,13 @@ static BOOL d11thin_shared_format( UINT format )
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
     case DXGI_FORMAT_R10G10B10A2_UNORM:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8_UNORM:
         return TRUE;
     default: return FALSE;
     }
@@ -702,6 +720,9 @@ static HRESULT STDMETHODCALLTYPE d11thin_context_QueryInterface( ID3D11DeviceCon
             || IsEqualGUID( riid, &IID_ID3D11DeviceChild )
             || IsEqualGUID( riid, &IID_IUnknown ))
         *object = iface;
+    else if ((IsEqualGUID( riid, &IID_ID3D11VideoContext ) || IsEqualGUID( riid, &IID_ID3D11VideoContext1 ))
+            && !ctx->deferred)
+        return d3d11_video_context_query( &ctx->device->video_context, (ID3D11DeviceContext *)iface, riid, object );
     else if (IsEqualGUID( riid, &IID_ID3D11Multithread ) && !ctx->deferred)
         *object = &ctx->ID3D11Multithread_iface;
     else if (IsEqualGUID( riid, &IID_ID3DUserDefinedAnnotation ))
@@ -935,7 +956,7 @@ static HRESULT d11thin_device_ensure_fe_queue( struct d11thin_device *device )
     desc.Priority = params.queue_priority;
     desc.Flags = params.queue_flags;
     desc.NodeMask = params.queue_node_mask;
-    if (FAILED( hr = d11thin_bridge.box_queue( params.queue, &desc, &queue ) ) || !queue)
+    if (FAILED( hr = d11thin_bridge.v1.box_queue( params.queue, &desc, &queue ) ) || !queue)
     {
         ERR( "box_queue failed hr %#lx.\n", (long)hr );
         return FAILED(hr) ? hr : E_FAIL;
@@ -984,10 +1005,18 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_QueryInterface( ID3D11Device *if
         *object = iface;
         return S_OK;
     }
+    if (IsEqualGUID( riid, &IID_ID3D11VideoDevice ) || IsEqualGUID( riid, &IID_ID3D11VideoDevice1 ))
+        return d3d11_video_device_query( &device->video, iface, riid, object );
     if (IsEqualGUID( riid, &IID_ID3D11DeviceContext ))
     {
         ID3D11DeviceContext_AddRef( &device->immediate_context->ID3D11DeviceContext_iface );
         *object = &device->immediate_context->ID3D11DeviceContext_iface;
+        return S_OK;
+    }
+    if (device->d3d10.vtbl && (IsEqualGUID( riid, &IID_ID3D10Device ) || IsEqualGUID( riid, &IID_ID3D10Device1 )))
+    {
+        ID3D11Device_AddRef( iface );
+        *object = &device->d3d10.vtbl;
         return S_OK;
     }
     if (IsEqualGUID( riid, &IID_D12MT_FEQueueAccess ))
@@ -996,6 +1025,14 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_QueryInterface( ID3D11Device *if
         if (FAILED(hr)) { *object = NULL; return hr; }
         ID3D12CommandQueue_AddRef( device->fe_queue );
         *object = device->fe_queue;
+        return S_OK;
+    }
+    if (device->device12 && (IsEqualGUID( riid, &IID_ID3D11On12Device ) || IsEqualGUID( riid, &IID_ID3D11On12Device1 )))
+    {
+        HRESULT hr = d11thin_device_ensure_wrapdev( device );
+        if (FAILED(hr)) { *object = NULL; return hr; }
+        ID3D11Device_AddRef( iface );
+        *object = &device->ID3D11On12Device1_iface;
         return S_OK;
     }
     if (IsEqualGUID( riid, &IID_D12MT_FEWrapDevice ))
@@ -1056,6 +1093,8 @@ static ULONG d11thin_device_release( struct d11thin_device *device )
         }
         d11thin_private_clear( &device->private_data );
         d11thin_context_destroy( device->immediate_context );
+        free( device->video );
+        free( device->video_context );
         if (device->fe_queue)
             ID3D12CommandQueue_Release( device->fe_queue );
         if (device->wrapdev_handle)
@@ -1065,6 +1104,7 @@ static ULONG d11thin_device_release( struct d11thin_device *device )
         if (device->adapter)
             IDXGIAdapter_Release( device->adapter );
         d11thin_release_handle( device->handle );
+        if (device->device12) ID3D12Device_Release( device->device12 );
         free( device );
         d11thin_native_release( 0 );
         d11thin_p6156_report( "device released" );
@@ -1197,6 +1237,17 @@ static HRESULT STDMETHODCALLTYPE d11thin_##tag##_SetPrivateDataInterface( IFACE 
         REFGUID guid, const IUnknown *object )                                             \
 { return d11thin_private_set_interface( &impl_from_##IFACE( iface )->child.private_data, guid, object ); }
 
+static BOOL d11thin_d3d10_query( struct d11thin_child *child, enum d3d10on11_kind kind, REFIID riid, void **object )
+{
+    const void *vtbl;
+
+    if (!child->device->d3d10.vtbl || !(vtbl = d3d10on11_face( kind, riid ))) return FALSE;
+    child->d3d10_vtbl = vtbl;
+    d11thin_child_addref( child );
+    *object = (void *)&child->d3d10_vtbl;
+    return TRUE;
+}
+
 #define D11THIN_CHILD_METHODS( tag, IFACE, BASES )                                          \
 D11THIN_CHILD_COMMON( tag, IFACE )                                                          \
 static HRESULT STDMETHODCALLTYPE d11thin_##tag##_QueryInterface( IFACE *iface,             \
@@ -1210,6 +1261,7 @@ static HRESULT STDMETHODCALLTYPE d11thin_##tag##_QueryInterface( IFACE *iface,  
         *object = iface;                                                                    \
         return S_OK;                                                                        \
     }                                                                                      \
+    if (d11thin_d3d10_query( &impl_from_##IFACE( iface )->child, D3D10ON11_##tag, riid, object )) return S_OK;\
     FIXME( "%p unsupported riid %s.\n", iface, debugstr_guid(riid) );                       \
     *object = NULL;                                                                         \
     return E_NOINTERFACE;                                                                   \
@@ -1271,7 +1323,7 @@ static struct d11thin_texture *d11thin_texture_new( struct d11thin_device *devic
     struct d11thin_texture *tex;
 
     if (!(tex = d11thin_child_new( sizeof(*tex), &d11thin_texture1_vtbl, handle, device, NULL ))) return NULL;
-    tex->IDXGIResource_iface.lpVtbl = &d11thin_dxgi_resource_vtbl;
+    tex->IDXGIResource_iface.lpVtbl = (const IDXGIResourceVtbl *)&d11thin_dxgi_resource_vtbl;
     tex->IDXGIKeyedMutex_iface.lpVtbl = &d11thin_keyed_vtbl;
     tex->IDXGISurface_iface.lpVtbl = &d11thin_surface_vtbl;
     tex->child.destroy = d11thin_texture_destroy;
@@ -1286,13 +1338,15 @@ static HRESULT STDMETHODCALLTYPE d11thin_texture_QueryInterface( ID3D11Texture2D
     TRACE( "iface %p, riid %s, object %p.\n", iface, debugstr_guid(riid), object );
     if (!object) return E_POINTER;
     *object = NULL;
+    if (d11thin_d3d10_query( &tex->child, D3D10ON11_texture, riid, object )) return S_OK;
     if (IsEqualGUID( riid, &IID_ID3D11Texture2D )
             || IsEqualGUID( riid, &IID_ID3D11Texture2D1 )
             || IsEqualGUID( riid, &IID_ID3D11Resource )
             || IsEqualGUID( riid, &IID_ID3D11DeviceChild )
             || IsEqualGUID( riid, &IID_IUnknown ))
         *object = iface;
-    else if (IsEqualGUID( riid, &IID_IDXGIResource ) || IsEqualGUID( riid, &IID_IDXGIDeviceSubObject )
+    else if (IsEqualGUID( riid, &IID_IDXGIResource ) || IsEqualGUID( riid, &IID_IDXGIResource1 )
+            || IsEqualGUID( riid, &IID_IDXGIDeviceSubObject )
             || IsEqualGUID( riid, &IID_IDXGIObject ))
         *object = &tex->IDXGIResource_iface;
     else if (IsEqualGUID( riid, &IID_IDXGIKeyedMutex ))
@@ -1371,7 +1425,8 @@ static HRESULT STDMETHODCALLTYPE d11thin_dxgi_resource_GetSharedHandle( IDXGIRes
     struct d11thin_texture *tex = impl_from_IDXGIResource( iface );
     if (!handle) return E_INVALIDARG;
     *handle = NULL;
-    if (!tex->shared_token) return DXGI_ERROR_NOT_FOUND;
+    if (tex->shared_nt) return E_INVALIDARG;
+    if (!tex->shared_token) return S_OK;
     *handle = (HANDLE)(ULONG_PTR)tex->shared_token;
     return S_OK;
 }
@@ -1411,20 +1466,59 @@ static HRESULT STDMETHODCALLTYPE d11thin_dxgi_resource_GetEvictionPriority( IDXG
     return S_OK;
 }
 
-static const IDXGIResourceVtbl d11thin_dxgi_resource_vtbl =
+static HRESULT STDMETHODCALLTYPE d11thin_dxgi_resource_CreateSubresourceSurface( IDXGIResource1 *iface,
+        UINT index, IDXGISurface2 **surface )
 {
-    d11thin_dxgi_resource_QueryInterface,
-    d11thin_dxgi_resource_AddRef,
-    d11thin_dxgi_resource_Release,
-    d11thin_dxgi_resource_SetPrivateData,
-    d11thin_dxgi_resource_SetPrivateDataInterface,
-    d11thin_dxgi_resource_GetPrivateData,
-    d11thin_dxgi_resource_GetParent,
-    d11thin_dxgi_resource_GetDevice,
-    d11thin_dxgi_resource_GetSharedHandle,
-    d11thin_dxgi_resource_GetUsage,
-    d11thin_dxgi_resource_SetEvictionPriority,
-    d11thin_dxgi_resource_GetEvictionPriority,
+    FIXME( "iface %p, index %u: not supported.\n", iface, index );
+    if (surface) *surface = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_dxgi_resource_CreateSharedHandle( IDXGIResource1 *iface,
+        const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle )
+{
+    struct d11thin_texture *tex = impl_from_IDXGIResource( (IDXGIResource *)iface );
+    UINT64 *data;
+    HANDLE section;
+
+    if (!handle) return E_INVALIDARG;
+    *handle = NULL;
+    if (!tex->shared_token || !tex->shared_nt) return E_INVALIDARG;
+    if (!(section = CreateFileMappingW( INVALID_HANDLE_VALUE, (SECURITY_ATTRIBUTES *)attributes,
+                                        PAGE_READWRITE, 0, sizeof(*data), name )))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    if (name && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle( section );
+        return DXGI_ERROR_NAME_ALREADY_EXISTS;
+    }
+    if (!(data = MapViewOfFile( section, FILE_MAP_WRITE, 0, 0, sizeof(*data) )))
+    {
+        CloseHandle( section );
+        return E_OUTOFMEMORY;
+    }
+    *data = D11THIN_NT_SHARED_MAGIC | tex->shared_token;
+    UnmapViewOfFile( data );
+    *handle = section;
+    return S_OK;
+}
+
+static const IDXGIResource1Vtbl d11thin_dxgi_resource_vtbl =
+{
+    (void *)d11thin_dxgi_resource_QueryInterface,
+    (void *)d11thin_dxgi_resource_AddRef,
+    (void *)d11thin_dxgi_resource_Release,
+    (void *)d11thin_dxgi_resource_SetPrivateData,
+    (void *)d11thin_dxgi_resource_SetPrivateDataInterface,
+    (void *)d11thin_dxgi_resource_GetPrivateData,
+    (void *)d11thin_dxgi_resource_GetParent,
+    (void *)d11thin_dxgi_resource_GetDevice,
+    (void *)d11thin_dxgi_resource_GetSharedHandle,
+    (void *)d11thin_dxgi_resource_GetUsage,
+    (void *)d11thin_dxgi_resource_SetEvictionPriority,
+    (void *)d11thin_dxgi_resource_GetEvictionPriority,
+    d11thin_dxgi_resource_CreateSubresourceSurface,
+    d11thin_dxgi_resource_CreateSharedHandle,
 };
 
 static HRESULT STDMETHODCALLTYPE d11thin_keyed_QueryInterface( IDXGIKeyedMutex *iface,
@@ -2043,7 +2137,7 @@ static void igx_texcensus_note( const D3D11_TEXTURE2D_DESC *desc, struct igx_tex
     if (enabled < 0)
     {
         const char *e = getenv( "IGAMECX_D3D11_TEXCENSUS" );
-        enabled = (e && e[0] == '0') ? 0 : 1;
+        enabled = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
     if (astc6_pref < 0)
     {
@@ -2233,10 +2327,11 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_CreateTexture2D( ID3D11Device *i
                 || !d11thin_shared_format( desc->Format )
                 || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality
                 || desc->Usage != D3D11_USAGE_DEFAULT
-                || desc->BindFlags != (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
+                || !(desc->BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET))
+                || (desc->BindFlags & ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET))
                 || desc->CPUAccessFlags
-                || (desc->MiscFlags != D3D11_RESOURCE_MISC_SHARED
-                    && desc->MiscFlags != D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+                || ((desc->MiscFlags & ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != D3D11_RESOURCE_MISC_SHARED
+                    && (desc->MiscFlags & ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
         {
             return E_NOTIMPL;
         }
@@ -2247,8 +2342,13 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_CreateTexture2D( ID3D11Device *i
             return E_INVALIDARG;
         }
         if (!texture) return S_FALSE;
-        return d11thin_create_shared_texture( iface, 0, desc->Format, desc->Width, desc->Height,
-                                              desc->MiscFlags, initial_data, &token, texture );
+        {
+            HRESULT hr = d11thin_create_shared_texture( iface, 0, desc->Format, desc->Width, desc->Height,
+                                              desc->MiscFlags & ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE, initial_data, &token, texture );
+            if (SUCCEEDED(hr) && (desc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+                impl_from_ID3D11Texture2D( *texture )->shared_nt = TRUE;
+            return hr;
+        }
     }
 
     if ((desc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
@@ -2309,7 +2409,10 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_OpenSharedResource( ID3D11Device
             && !IsEqualGUID( riid, &IID_IDXGIObject )
             && !IsEqualGUID( riid, &IID_IDXGIDeviceSubObject )
             && !IsEqualGUID( riid, &IID_IDXGIResource )
-            && !IsEqualGUID( riid, &IID_IDXGIKeyedMutex )) return E_NOINTERFACE;
+            && !IsEqualGUID( riid, &IID_IDXGIResource1 )
+            && !IsEqualGUID( riid, &IID_IDXGIKeyedMutex )
+            && !(impl_from_ID3D11Device( iface )->d3d10.vtbl
+                 && d3d10on11_face( D3D10ON11_texture, riid ))) return E_NOINTERFACE;
 
     hr = d11thin_create_shared_texture( iface, token, 0, 0, 0, 0, NULL,
                                         &returned_token, &texture );
@@ -2321,6 +2424,41 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_OpenSharedResource( ID3D11Device
     }
     hr = ID3D11Texture2D_QueryInterface( texture, riid, resource );
     ID3D11Texture2D_Release( texture );
+    return hr;
+}
+
+static HRESULT d11thin_open_nt_section( ID3D11Device *iface, HANDLE section, REFIID riid, void **resource )
+{
+    UINT64 *data, value;
+
+    if (!(data = MapViewOfFile( section, FILE_MAP_READ, 0, 0, sizeof(*data) ))) return E_INVALIDARG;
+    value = *data;
+    UnmapViewOfFile( data );
+    if ((value & ~(UINT64)0xffffffffu) != D11THIN_NT_SHARED_MAGIC) return E_INVALIDARG;
+    return d11thin_device_OpenSharedResource( iface, (HANDLE)(ULONG_PTR)(value & 0xffffffffu), riid, resource );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedResource1( ID3D11Device5 *iface,
+        HANDLE handle, REFIID riid, void **resource )
+{
+    if (!resource) return E_INVALIDARG;
+    *resource = NULL;
+    if (!handle || handle == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    return d11thin_open_nt_section( (ID3D11Device *)iface, handle, riid, resource );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedResourceByName( ID3D11Device5 *iface,
+        const WCHAR *name, DWORD access, REFIID riid, void **resource )
+{
+    HANDLE section;
+    HRESULT hr;
+
+    if (!resource) return E_INVALIDARG;
+    *resource = NULL;
+    if (!name) return E_INVALIDARG;
+    if (!(section = OpenFileMappingW( FILE_MAP_READ, FALSE, name ))) return DXGI_ERROR_NOT_FOUND;
+    hr = d11thin_open_nt_section( (ID3D11Device *)iface, section, riid, resource );
+    CloseHandle( section );
     return hr;
 }
 
@@ -2653,7 +2791,7 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_CreateGeometryShaderWithStreamOu
     if (shader) *shader = NULL;
     if (!bytecode || !len || (entry_count && !decl) || (stride_count && !strides)
             || stride_count > 4) return E_INVALIDARG;
-    if (entry_count > 16) return E_NOTIMPL;
+    if (entry_count > FE11_MAX_SO_ENTRIES) return E_NOTIMPL;
     memset( &params, 0, sizeof(params) );
     params.device = device->handle;
     params.bytecode_ptr = (UINT64)(UINT_PTR)bytecode;
@@ -2917,7 +3055,8 @@ static void STDMETHODCALLTYPE d11thin_texture_GetDesc( ID3D11Texture2D *iface, D
 { struct fe11_get_desc_params params; if (!desc) return;
   params.resource = d11thin_handle( iface );
   params.desc_ptr = (UINT64)(UINT_PTR)desc; FE11_CALL( texture2d_get_desc, &params );
-  if (impl_from_ID3D11Texture2D( iface )->gdi_compatible) desc->MiscFlags |= D3D11_RESOURCE_MISC_GDI_COMPATIBLE; }
+  if (impl_from_ID3D11Texture2D( iface )->gdi_compatible) desc->MiscFlags |= D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+  if (impl_from_ID3D11Texture2D( iface )->shared_nt) desc->MiscFlags |= D3D11_RESOURCE_MISC_SHARED_NTHANDLE; }
 static void STDMETHODCALLTYPE d11thin_tex3d_GetDesc( ID3D11Texture3D *iface, D3D11_TEXTURE3D_DESC *desc )
 { struct fe11_get_desc_params params; if (!desc) return;
   params.resource = d11thin_handle( iface );
@@ -3111,7 +3250,8 @@ static void STDMETHODCALLTYPE d11thin_context_RSSetViewports( ID3D11DeviceContex
     UINT i, n = num;
 
     n = d11thin_wire_note( D11W_VP, n );
-    memset( &params, 0, sizeof(params) );
+    if (!vps) memset( params.viewports, 0, sizeof(params.viewports) );
+    params.pad = 0;
     params.context = ctx->handle;
     params.num = n;
     for (i = 0; i < n && vps; i++)
@@ -3145,7 +3285,6 @@ static void STDMETHODCALLTYPE d11thin_context_IASetVertexBuffers( ID3D11DeviceCo
     UINT i, n = num;
 
     n = d11thin_wire_note( D11W_VB, n );
-    memset( &params, 0, sizeof(params) );
     params.context = ctx->handle;
     params.start_slot = start_slot;
     params.num = n;
@@ -3177,7 +3316,6 @@ static void STDMETHODCALLTYPE d11thin_context_VSSetConstantBuffers( ID3D11Device
     UINT i, n = num;
 
     n = d11thin_wire_note( D11W_CB, n );
-    memset( &params, 0, sizeof(params) );
     params.context = ctx->handle;
     params.start_slot = start_slot;
     params.num = n;
@@ -3193,7 +3331,6 @@ static void STDMETHODCALLTYPE d11thin_context_PSSetConstantBuffers( ID3D11Device
     UINT i, n = num;
 
     n = d11thin_wire_note( D11W_CB, n );
-    memset( &params, 0, sizeof(params) );
     params.context = ctx->handle;
     params.start_slot = start_slot;
     params.num = n;
@@ -3256,7 +3393,7 @@ static HRESULT STDMETHODCALLTYPE d11thin_wrapdev_CreateWrappedResource( ID3D11FE
         return E_NOINTERFACE;
     }
     if (!d11thin_bridge_ready()) return E_FAIL;
-    if (FAILED( hr = d11thin_bridge.unbox_resource( resource12, &native_res12 ) ) || !native_res12)
+    if (FAILED( hr = d11thin_bridge.v1.unbox_resource( resource12, &native_res12 ) ) || !native_res12)
     {
         ERR( "CreateWrappedResource: unbox failed hr %#lx.\n", (long)hr );
         return FAILED(hr) ? hr : E_INVALIDARG;
@@ -3335,7 +3472,7 @@ static HRESULT STDMETHODCALLTYPE d11thin_wrapdev_RetargetWrappedResource( ID3D11
 
     if (!wrapped || !new_resource12) return E_INVALIDARG;
     if (!d11thin_bridge_ready()) return E_FAIL;
-    if (FAILED( hr = d11thin_bridge.unbox_resource( new_resource12, &native_new12 ) ) || !native_new12)
+    if (FAILED( hr = d11thin_bridge.v1.unbox_resource( new_resource12, &native_new12 ) ) || !native_new12)
     {
         ERR( "RetargetWrappedResource: unbox failed hr %#lx.\n", (long)hr );
         return FAILED(hr) ? hr : E_INVALIDARG;
@@ -3363,6 +3500,79 @@ static const ID3D11FEWrapDeviceVtbl d11thin_wrapdev_vtbl =
     d11thin_wrapdev_AcquireWrappedResources,
     d11thin_wrapdev_ReleaseWrappedResources,
     d11thin_wrapdev_RetargetWrappedResource,
+};
+
+static inline struct d11thin_device *impl_from_ID3D11On12Device1( ID3D11On12Device1 *iface )
+{
+    return CONTAINING_RECORD( iface, struct d11thin_device, ID3D11On12Device1_iface );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_on12_QueryInterface( ID3D11On12Device1 *iface, REFIID riid, void **object )
+{
+    return ID3D11Device_QueryInterface( &impl_from_ID3D11On12Device1( iface )->ID3D11Device_iface, riid, object );
+}
+
+static ULONG STDMETHODCALLTYPE d11thin_on12_AddRef( ID3D11On12Device1 *iface )
+{
+    return ID3D11Device_AddRef( &impl_from_ID3D11On12Device1( iface )->ID3D11Device_iface );
+}
+
+static ULONG STDMETHODCALLTYPE d11thin_on12_Release( ID3D11On12Device1 *iface )
+{
+    return ID3D11Device_Release( &impl_from_ID3D11On12Device1( iface )->ID3D11Device_iface );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_on12_CreateWrappedResource( ID3D11On12Device1 *iface,
+        IUnknown *resource, const D3D11_RESOURCE_FLAGS *flags, D3D12_RESOURCE_STATES in_state,
+        D3D12_RESOURCE_STATES out_state, REFIID riid, void **wrapped )
+{
+    struct d11thin_device *device = impl_from_ID3D11On12Device1( iface );
+    ID3D12Resource *resource12;
+    ID3D11Texture2D *texture;
+    HRESULT hr;
+
+    if (wrapped) *wrapped = NULL;
+    if (!resource || !wrapped) return E_INVALIDARG;
+    if (FAILED( hr = IUnknown_QueryInterface( resource, &IID_ID3D12Resource, (void **)&resource12 ) )) return hr;
+    hr = d11thin_wrapdev_CreateWrappedResource( &device->ID3D11FEWrapDevice_iface, resource12, flags,
+                                                in_state, out_state, &IID_ID3D11Texture2D, (void **)&texture );
+    ID3D12Resource_Release( resource12 );
+    if (FAILED( hr ))
+    {
+        ERR( "D3D11On12: only plain 2D render target or shader resource textures are wrapped, hr %#lx.\n", (long)hr );
+        return hr;
+    }
+    hr = ID3D11Texture2D_QueryInterface( texture, riid, wrapped );
+    ID3D11Texture2D_Release( texture );
+    return hr;
+}
+
+static void STDMETHODCALLTYPE d11thin_on12_ReleaseWrappedResources( ID3D11On12Device1 *iface,
+        ID3D11Resource *const *resources, UINT count )
+{
+    d11thin_wrap_acquire_release( impl_from_ID3D11On12Device1( iface ), resources, count, FALSE );
+}
+
+static void STDMETHODCALLTYPE d11thin_on12_AcquireWrappedResources( ID3D11On12Device1 *iface,
+        ID3D11Resource *const *resources, UINT count )
+{
+    d11thin_wrap_acquire_release( impl_from_ID3D11On12Device1( iface ), resources, count, TRUE );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_on12_GetD3D12Device( ID3D11On12Device1 *iface, REFIID riid, ID3D12Device **out )
+{
+    return ID3D12Device_QueryInterface( impl_from_ID3D11On12Device1( iface )->device12, riid, (void **)out );
+}
+
+static const ID3D11On12Device1Vtbl d11thin_on12_vtbl =
+{
+    d11thin_on12_QueryInterface,
+    d11thin_on12_AddRef,
+    d11thin_on12_Release,
+    d11thin_on12_CreateWrappedResource,
+    d11thin_on12_ReleaseWrappedResources,
+    d11thin_on12_AcquireWrappedResources,
+    d11thin_on12_GetD3D12Device,
 };
 
 #define FE11_CREATE_STATE( Method, tag, vtbl_tag, IFACE, DESC, op )                         \
@@ -3484,7 +3694,15 @@ static HRESULT STDMETHODCALLTYPE d11thin_device_CheckFormatSupport( ID3D11Device
     params.hr = (UINT32)E_FAIL;
     if ((status = FE11_CALL( device_check_format_support, &params )))
     { ERR( "CheckFormatSupport dispatch failed %#lx.\n", (long)status ); return E_FAIL; }
-    if (support) *support = params.support;
+    if (support)
+    {
+        BOOL output;
+
+        *support = params.support;
+        if (SUCCEEDED( (HRESULT)params.hr ) && d3d11_video_format( format, &output ))
+            *support |= D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT
+                    | (output ? D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT : 0);
+    }
     return (HRESULT)params.hr;
 }
 
@@ -3710,7 +3928,7 @@ static HRESULT STDMETHODCALLTYPE d11thin_dxgidev_QueryInterface( IDXGIDevice3 *i
     if (!object) return E_POINTER;
     if (IsEqualGUID( riid, &IID_IDXGIDevice ) || IsEqualGUID( riid, &IID_IDXGIObject )
             || IsEqualGUID( riid, &IID_IDXGIDevice1 ) || IsEqualGUID( riid, &IID_IDXGIDevice2 )
-            || IsEqualGUID( riid, &IID_IDXGIDevice3 ) || IsEqualGUID( riid, &IID_IUnknown ))
+            || IsEqualGUID( riid, &IID_IDXGIDevice3 ))
     {
         ID3D11Device_AddRef( &device->ID3D11Device_iface );
         *object = iface;
@@ -4193,17 +4411,25 @@ static HRESULT STDMETHODCALLTYPE d11thin_device5_CreateBlendState1( ID3D11Device
         const D3D11_BLEND_DESC1 *desc1, ID3D11BlendState1 **state )
 {
     D3D11_BLEND_DESC desc;
-    UINT i, used;
+    UINT i;
 
     if (state) *state = NULL;
     if (!desc1) return E_INVALIDARG;
-    used = desc1->IndependentBlendEnable ? 8 : 1;
-    for (i = 0; i < used; i++)
-        if (desc1->RenderTarget[i].LogicOpEnable)
-        {
-            FIXME( "%p CreateBlendState1: logic ops are not supported (OutputMergerLogicOp = FALSE).\n", iface );
-            return E_NOTIMPL;
-        }
+    if (desc1->RenderTarget[0].LogicOpEnable)
+    {
+        struct d11thin_device *device = impl_from_ID3D11Device( (ID3D11Device *)iface );
+        struct fe11_create_state_params params = {0};
+        NTSTATUS status;
+        HRESULT hr;
+
+        params.device = device->handle;
+        params.desc_ptr = (UINT64)(UINT_PTR)desc1;
+        params.pad = 1;
+        params.hr = (UINT32)E_FAIL;
+        status = FE11_CALL( device_create_blend_state, &params );
+        if (FAILED( hr = d11thin_created( status, params.hr, params.state, "CreateBlendState1" ) )) return hr;
+        return d11thin_child_return( sizeof(struct d11thin_bs), &d11thin_bs1_vtbl, params.state, device, (void **)state );
+    }
     memset( &desc, 0, sizeof(desc) );
     desc.AlphaToCoverageEnable = desc1->AlphaToCoverageEnable;
     desc.IndependentBlendEnable = desc1->IndependentBlendEnable;
@@ -4229,9 +4455,19 @@ static HRESULT STDMETHODCALLTYPE d11thin_device5_CreateRasterizerState1( ID3D11D
     if (!desc1) return E_INVALIDARG;
     if (desc1->ForcedSampleCount)
     {
-        FIXME( "%p CreateRasterizerState1: ForcedSampleCount %u is not supported.\n", iface,
-               desc1->ForcedSampleCount );
-        return E_NOTIMPL;
+        struct d11thin_device *device = impl_from_ID3D11Device( (ID3D11Device *)iface );
+        struct fe11_create_state_params params = {0};
+        NTSTATUS status;
+        HRESULT hr;
+
+        params.device = device->handle;
+        params.desc_ptr = (UINT64)(UINT_PTR)desc1;
+        params.pad = 1;
+        params.hr = (UINT32)E_FAIL;
+        status = FE11_CALL( device_create_rasterizer, &params );
+        if (FAILED( hr = d11thin_created( status, params.hr, params.state, "CreateRasterizerState1" ) )) return hr;
+        return d11thin_child_return( sizeof(struct d11thin_rs), &d11thin_rs2_vtbl, params.state, device,
+                (void **)state );
     }
     desc.FillMode = desc1->FillMode;
     desc.CullMode = desc1->CullMode;
@@ -4641,6 +4877,9 @@ static HRESULT STDMETHODCALLTYPE d11thin_dxgidev_EnqueueSetEvent( IDXGIDevice3 *
     return event ? d11thin_flush_event( impl_from_IDXGIDevice( iface ), event ) : DXGI_ERROR_INVALID_CALL;
 }
 
+#define D11THIN_FENCE_SHARED (D3D11_FENCE_FLAG_SHARED | D3D11_FENCE_FLAG_SHARED_CROSS_ADAPTER)
+#define D11THIN_FENCE_KNOWN (D11THIN_FENCE_SHARED | D3D11_FENCE_FLAG_NONE | D3D11_FENCE_FLAG_NON_MONITORED)
+
 static HRESULT STDMETHODCALLTYPE d11thin_device5_CreateFence( ID3D11Device5 *iface, UINT64 value,
         D3D11_FENCE_FLAG flags, REFIID riid, void **out )
 {
@@ -4651,8 +4890,10 @@ static HRESULT STDMETHODCALLTYPE d11thin_device5_CreateFence( ID3D11Device5 *ifa
 
     if (out) *out = NULL;
     if (!out || !riid) return E_INVALIDARG;
-    if (!(handle = d11thin_create_fence( device, value, flags, &hr ))) return hr;
+    if (flags & ~D11THIN_FENCE_KNOWN) return E_INVALIDARG;
+    if (!(handle = d11thin_create_fence( device, value, D3D11_FENCE_FLAG_NONE, &hr ))) return hr;
     if (!(object = d11thin_child_new( sizeof(*object), &d11thin_fence_vtbl, handle, device, NULL ))) return E_OUTOFMEMORY;
+    object->shared = !!(flags & D11THIN_FENCE_SHARED);
     hr = ID3D11Fence_QueryInterface( &object->ID3D11Fence_iface, riid, out );
     d11thin_child_release( &object->child );
     return hr;
@@ -4661,8 +4902,42 @@ static HRESULT STDMETHODCALLTYPE d11thin_device5_CreateFence( ID3D11Device5 *ifa
 static HRESULT STDMETHODCALLTYPE d11thin_fence_CreateSharedHandle( ID3D11Fence *iface,
         const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle )
 {
-    if (handle) *handle = NULL;
-    return E_INVALIDARG;
+    struct fe11_shared_fence_params params = {0};
+
+    if (!handle) return E_INVALIDARG;
+    *handle = NULL;
+    if (!CONTAINING_RECORD( iface, struct d11thin_fence, ID3D11Fence_iface )->shared) return E_INVALIDARG;
+    if (!d11thin_bridge_ready()) return E_FAIL;
+    params.fence = d11thin_handle( iface );
+    params.hr = (UINT32)E_FAIL;
+    if (FE11_CALL( shared_fence, &params )) return E_FAIL;
+    if (FAILED( (HRESULT)params.hr )) return (HRESULT)params.hr;
+    return d11thin_bridge.share_fence( params.backend, attributes, name, handle );
+}
+
+static HRESULT STDMETHODCALLTYPE d11thin_device5_OpenSharedFence( ID3D11Device5 *iface, HANDLE handle, REFIID riid, void **out )
+{
+    struct d11thin_device *device = impl_from_ID3D11Device( (ID3D11Device *)iface );
+    struct fe11_shared_fence_params params = {0};
+    struct d11thin_fence *object;
+    ID3D12Fence *source;
+    NTSTATUS status;
+    HRESULT hr;
+
+    if (out) *out = NULL;
+    if (!out || !riid || !handle) return E_INVALIDARG;
+    if (!d11thin_bridge_ready()) return E_FAIL;
+    if (FAILED( hr = d11thin_bridge.open_fence( handle, &source, &params.backend ) )) return hr;
+    params.device = device->handle;
+    params.hr = (UINT32)E_FAIL;
+    status = FE11_CALL( shared_fence, &params );
+    ID3D12Fence_Release( source );
+    if (FAILED( hr = d11thin_created( status, params.hr, params.fence, "OpenSharedFence" ) )) return hr;
+    if (!(object = d11thin_child_new( sizeof(*object), &d11thin_fence_vtbl, params.fence, device, NULL ))) return E_OUTOFMEMORY;
+    object->shared = TRUE;
+    hr = ID3D11Fence_QueryInterface( &object->ID3D11Fence_iface, riid, out );
+    d11thin_child_release( &object->child );
+    return hr;
 }
 
 static UINT64 STDMETHODCALLTYPE d11thin_fence_GetCompletedValue( ID3D11Fence *iface )
@@ -4741,10 +5016,10 @@ static UINT64 d11thin_get_shared_device_id( struct d11thin_device *device )
     return id;
 }
 
-static HRESULT d11thin_create_shared_texture( ID3D11Device *iface,
+static HRESULT d11thin_create_shared_texture_port( ID3D11Device *iface,
         UINT token, UINT format, UINT width, UINT height, UINT misc_flags,
         const D3D11_SUBRESOURCE_DATA *initial_data, UINT *created_token,
-        ID3D11Texture2D **texture )
+        ID3D11Texture2D **texture, UINT *port )
 {
     struct fe11_shared_surface_transfer_params transfer = {0};
     struct fe11_shared_surface_make_texture_flags_params make = {0};
@@ -4815,6 +5090,7 @@ static HRESULT d11thin_create_shared_texture( ID3D11Device *iface,
     transfer.height = server_height;
     transfer.format = server_format;
     transfer.operation = token ? FE11_SHARED_OPEN : FE11_SHARED_CREATE;
+    transfer.keep_port = !!port;
     transfer.hr = (UINT)E_FAIL;
     call_status = FE11_CALL( shared_surface_transfer, &transfer );
     if (call_status || FAILED( (HRESULT)transfer.hr ) || !transfer.resource)
@@ -4891,6 +5167,7 @@ static HRESULT d11thin_create_shared_texture( ID3D11Device *iface,
     object->shared_view_handle = bind.server_handle;
     *created_token = server_token;
     *texture = &object->ID3D11Texture2D_iface;
+    if (port) *port = transfer.port;
     return S_OK;
 
 fail:
@@ -4910,6 +5187,35 @@ fail:
     return hr;
 }
 
+static HRESULT d11thin_create_shared_texture( ID3D11Device *iface,
+        UINT token, UINT format, UINT width, UINT height, UINT misc_flags,
+        const D3D11_SUBRESOURCE_DATA *initial_data, UINT *created_token,
+        ID3D11Texture2D **texture )
+{
+    return d11thin_create_shared_texture_port( iface, token, format, width, height, misc_flags, initial_data,
+            created_token, texture, NULL );
+}
+
+HRESULT WINAPI igamecx_d11_share_surface( ID3D11Device *iface, UINT token, UINT format, UINT width, UINT height,
+        UINT *created_token, ID3D11Texture2D **texture, UINT *port )
+{
+    D3D11_TEXTURE2D_DESC desc;
+    HRESULT hr;
+
+    *port = 0;
+    hr = d11thin_create_shared_texture_port( iface, token, token ? 0 : format, token ? 0 : width,
+            token ? 0 : height, token ? 0 : D3D11_RESOURCE_MISC_SHARED, NULL, created_token, texture, port );
+    if (FAILED(hr)) return hr;
+    ID3D11Texture2D_GetDesc( *texture, &desc );
+    if (!*port || (format && (desc.Format != format || desc.Width != width || desc.Height != height)))
+    {
+        ID3D11Texture2D_Release( *texture );
+        *texture = NULL;
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
+
 HRESULT WINAPI igamecx_d11_shared_surface_texture_probe( ID3D11Device *iface,
         UINT token, UINT width, UINT height, UINT *created_token, ID3D11Texture2D **texture )
 {
@@ -4918,11 +5224,13 @@ HRESULT WINAPI igamecx_d11_shared_surface_texture_probe( ID3D11Device *iface,
                                           NULL, created_token, texture );
 }
 
-BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *caller_adapter, D3D_DRIVER_TYPE driver_type, UINT flags,
+static BOOL d11thin_create_device( IDXGIAdapter *caller_adapter, D3D_DRIVER_TYPE driver_type, UINT flags,
         const D3D_FEATURE_LEVEL *feature_levels, UINT levels,
         ID3D11Device **device_out, D3D_FEATURE_LEVEL *obtained_fl,
-        ID3D11DeviceContext **immediate_context, HRESULT *hr )
+        ID3D11DeviceContext **immediate_context, HRESULT *hr,
+        ID3D12Device *device12, UINT64 native_device12, UINT64 native_queue12 )
 {
+    struct fe11_create_device_on12_params on12;
     struct fe11_create_device_params params;
     struct d11thin_device *device;
     struct d11thin_context *ctx;
@@ -4975,7 +5283,16 @@ BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *caller_adapter, D3D_DRIVER
         }
     }
 
-    if ((status = FE11_CALL( create_device, &params )))
+    if (device12)
+    {
+        on12.create = params;
+        on12.device12 = native_device12;
+        on12.queue12 = native_queue12;
+        status = FE11_CALL( create_device_on12, &on12 );
+        params = on12.create;
+    }
+    else status = FE11_CALL( create_device, &params );
+    if (status)
     {
         ERR( "create_device dispatch failed, status %#lx.\n", (long)status );
         *hr = E_FAIL;
@@ -5002,6 +5319,9 @@ BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *caller_adapter, D3D_DRIVER
 
     device->ID3D11Device_iface.lpVtbl = (const ID3D11DeviceVtbl *)&d11thin_device5_vtbl;
     device->ID3D11FEWrapDevice_iface.lpVtbl = &d11thin_wrapdev_vtbl;
+    device->ID3D11On12Device1_iface.lpVtbl = &d11thin_on12_vtbl;
+    device->device12 = device12;
+    if (device12) ID3D12Device_AddRef( device12 );
     device->IDXGIDevice_iface.lpVtbl = &d11thin_dxgidev_vtbl;
     device->ID3D11Multithread_iface.lpVtbl = &d11thin_device_multithread_vtbl;
     device->refcount = 1;
@@ -5058,5 +5378,83 @@ BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *caller_adapter, D3D_DRIVER
     }
 
     *hr = S_OK;
+    return TRUE;
+}
+
+BOOL igamecx_d11thin_try_create_device( IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, UINT flags,
+        const D3D_FEATURE_LEVEL *feature_levels, UINT levels, ID3D11Device **device_out,
+        D3D_FEATURE_LEVEL *obtained_fl, ID3D11DeviceContext **immediate_context, HRESULT *hr )
+{
+    return d11thin_create_device( adapter, driver_type, flags, feature_levels, levels, device_out, obtained_fl,
+                                  immediate_context, hr, NULL, 0, 0 );
+}
+
+BOOL igamecx_d3d11on12_create_device( IUnknown *device, UINT flags, const D3D_FEATURE_LEVEL *feature_levels,
+        UINT levels, IUnknown *const *queues, UINT queue_count, UINT node_mask, ID3D11Device **device_out,
+        ID3D11DeviceContext **immediate_context, D3D_FEATURE_LEVEL *obtained_fl, HRESULT *hr )
+{
+    UINT64 native_device = 0, native_queue = 0;
+    ID3D12CommandQueue *queue = NULL;
+    ID3D12Device *device12 = NULL;
+
+    if (!d11thin_backend_requested()) return FALSE;
+
+    if (device_out) *device_out = NULL;
+    if (immediate_context) *immediate_context = NULL;
+    if (!device || !queues || queue_count != 1 || !queues[0] || node_mask > 1)
+    {
+        *hr = E_INVALIDARG;
+        return TRUE;
+    }
+    if (!d11thin_bridge_ready())
+    {
+        *hr = E_FAIL;
+        return TRUE;
+    }
+    if (SUCCEEDED( *hr = IUnknown_QueryInterface( device, &IID_ID3D12Device, (void **)&device12 ) )
+            && SUCCEEDED( *hr = IUnknown_QueryInterface( queues[0], &IID_ID3D12CommandQueue, (void **)&queue ) )
+            && SUCCEEDED( *hr = d11thin_bridge.unbox_device( device12, &native_device ) )
+            && SUCCEEDED( *hr = d11thin_bridge.unbox_queue( queue, device12, &native_queue ) ))
+    {
+        d11thin_create_device( NULL, D3D_DRIVER_TYPE_HARDWARE, flags, feature_levels, levels, device_out,
+                               obtained_fl, immediate_context, hr, device12, native_device, native_queue );
+    }
+    if (queue) ID3D12CommandQueue_Release( queue );
+    if (device12) ID3D12Device_Release( device12 );
+    return TRUE;
+}
+
+BOOL WINAPI igamecx_d3d10_create_device( IDXGIAdapter *adapter, UINT flags, D3D_FEATURE_LEVEL level,
+        ID3D10Device1 **device_out, HRESULT *hr )
+{
+    static const UINT known = D3D10_CREATE_DEVICE_SINGLETHREADED | D3D10_CREATE_DEVICE_DEBUG
+            | D3D10_CREATE_DEVICE_SWITCH_TO_REF | D3D10_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+            | D3D10_CREATE_DEVICE_ALLOW_NULL_FROM_MAP | D3D10_CREATE_DEVICE_BGRA_SUPPORT
+            | D3D10_CREATE_DEVICE_PREVENT_ALTERING_LAYER_SETTINGS_FROM_REGISTRY
+            | D3D10_CREATE_DEVICE_STRICT_VALIDATION | D3D10_CREATE_DEVICE_DEBUGGABLE;
+    static const UINT shared = D3D10_CREATE_DEVICE_SINGLETHREADED | D3D10_CREATE_DEVICE_DEBUG
+            | D3D10_CREATE_DEVICE_SWITCH_TO_REF | D3D10_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+            | D3D10_CREATE_DEVICE_BGRA_SUPPORT;
+    struct d11thin_device *device;
+    ID3D11Device *d3d11 = NULL;
+
+    if (!d11thin_backend_requested()) return FALSE;
+
+    *device_out = NULL;
+    if ((flags & ~known) || (level > D3D_FEATURE_LEVEL_10_1))
+    {
+        *hr = E_INVALIDARG;
+        return TRUE;
+    }
+    igamecx_d11thin_try_create_device( adapter, D3D_DRIVER_TYPE_UNKNOWN, flags & shared, &level, 1,
+            &d3d11, NULL, NULL, hr );
+    if (FAILED(*hr)) return TRUE;
+
+    device = impl_from_ID3D11Device( d3d11 );
+    d3d10on11_device_init( &device->d3d10, d3d11, &device->immediate_context->ID3D11DeviceContext_iface,
+            &device->ID3D11Multithread_iface, flags, (D3D10_FEATURE_LEVEL1)level );
+    if (!(flags & D3D10_CREATE_DEVICE_SINGLETHREADED))
+        ID3D11Multithread_SetMultithreadProtected( &device->ID3D11Multithread_iface, TRUE );
+    *device_out = (ID3D10Device1 *)&device->d3d10.vtbl;
     return TRUE;
 }

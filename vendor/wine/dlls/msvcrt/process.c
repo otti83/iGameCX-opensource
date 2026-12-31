@@ -33,6 +33,7 @@
 #include <stdarg.h>
 
 #include "msvcrt.h"
+#include "wincon.h"
 #include <winnls.h>
 #include "mtdll.h"
 #include "wine/debug.h"
@@ -1243,6 +1244,53 @@ int CDECL _pclose(FILE* file)
   return i;
 }
 
+static BOOL console_command(const wchar_t *cmd, int *ret)
+{
+  const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  const COORD origin = {0, 0};
+  CONSOLE_SCREEN_BUFFER_INFO info;
+  const wchar_t *args;
+  unsigned int color;
+  DWORD cells, written;
+  wchar_t *end;
+  size_t len;
+
+  while (*cmd == ' ' || *cmd == '\t' || *cmd == '@') cmd++;
+  if (wcspbrk(cmd, L"&|<>^%\"()")) return FALSE;
+  len = wcscspn(cmd, L" \t");
+  args = cmd + len + wcsspn(cmd + len, L" \t");
+  if (!GetConsoleScreenBufferInfo(out, &info)) return FALSE;
+  cells = info.dwSize.X * info.dwSize.Y;
+  *ret = 0;
+
+  if (len == 3 && !_wcsnicmp(cmd, L"cls", len) && !*args)
+  {
+    FillConsoleOutputCharacterW(out, ' ', cells, origin, &written);
+    FillConsoleOutputAttribute(out, info.wAttributes, cells, origin, &written);
+    SetConsoleCursorPosition(out, origin);
+    return TRUE;
+  }
+  if (len == 5 && !_wcsnicmp(cmd, L"color", len) && *args)
+  {
+    color = wcstoul(args, &end, 16);
+    if (end - args > 2 || end[wcsspn(end, L" \t")]) return FALSE;
+    if ((color >> 4) == (color & 0xf))
+    {
+      *ret = 1;
+      return TRUE;
+    }
+    FillConsoleOutputAttribute(out, color, cells, origin, &written);
+    SetConsoleTextAttribute(out, color);
+    return TRUE;
+  }
+  if (len == 5 && !_wcsnicmp(cmd, L"title", len))
+  {
+    SetConsoleTitleW(args);
+    return TRUE;
+  }
+  return FALSE;
+}
+
 /*********************************************************************
  *      _wsystem (MSVCRT.@)
  *
@@ -1269,6 +1317,12 @@ int CDECL _wsystem(const wchar_t* cmd)
 
   if (comspec == NULL)
     return -1;
+
+  if (console_command(cmd, &res))
+  {
+    HeapFree(GetProcessHeap(), 0, comspec);
+    return res;
+  }
 
   len = wcslen(comspec) + wcslen(cmd) + 5;
 

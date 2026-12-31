@@ -40,6 +40,7 @@
 #include "wine/unixlib.h"
 
 #include "unixlib.h"
+#include "igamecx_pad_shm.h"
 
 #include "initguid.h"
 DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
@@ -57,7 +58,7 @@ extern void wine_igamecx_module_trace( const char *, const char * );
 static DRIVER_OBJECT *driver_obj;
 
 static DEVICE_OBJECT *mouse_obj;
-static DEVICE_OBJECT *gamepad_obj;
+static DEVICE_OBJECT *gamepad_objs[IGX_PAD_COUNT];
 static void igx_gamepad_feed_start(void);
 static DEVICE_OBJECT *keyboard_obj;
 
@@ -896,11 +897,51 @@ static void mouse_device_create(void)
     IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 }
 
-static void gamepad_device_create(void)
+static BOOL gamepad_dinput[IGX_PAD_COUNT];
+
+static void gamepad_device_add( unsigned int slot, BOOL dinput )
 {
     struct device_create_params params = {{0}};
-    const char *arm = getenv( "IGAMECX_VIRTUAL_PAD" );
+    DEVICE_OBJECT *device;
     NTSTATUS igx_st;
+
+    params.desc.index = slot;
+    params.desc.is_gamepad = !dinput;
+    if ((igx_st = winebus_call(gamepad_create, &params)))
+    {
+        ERR( "iGameCX virtual pad %u: winebus_call(gamepad_create) failed %#lx -- "
+             "no controller will appear\n", slot, (unsigned long)igx_st );
+        return;
+    }
+    if (!(device = bus_create_hid_device(&params.desc, params.device)))
+    {
+        struct device_remove_params remove = {.device = params.device};
+        ERR( "iGameCX virtual pad %u: bus_create_hid_device returned NULL -- "
+             "the PDO was not created\n", slot );
+        winebus_call(device_remove, &remove);
+        return;
+    }
+    gamepad_objs[slot] = device;
+    gamepad_dinput[slot] = dinput;
+    ERR( "iGameCX virtual pad %u: HID gamepad PDO created (%p), is_gamepad=%d\n", slot, device, params.desc.is_gamepad );
+    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
+}
+
+static void gamepad_device_remove( unsigned int slot )
+{
+    DEVICE_OBJECT *device = gamepad_objs[slot];
+
+    ERR( "iGameCX virtual pad %u: unplugged\n", slot );
+    RtlEnterCriticalSection( &device_list_cs );
+    gamepad_objs[slot] = NULL;
+    bus_unlink_hid_device( device );
+    RtlLeaveCriticalSection( &device_list_cs );
+    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
+}
+
+static void gamepad_device_create(void)
+{
+    const char *arm = getenv( "IGAMECX_VIRTUAL_PAD" );
 
     if (!arm || strcmp( arm, "1" ))
     {
@@ -908,21 +949,11 @@ static void gamepad_device_create(void)
                            "(IGAMECX_VIRTUAL_PAD != 1)\n" );
         return;
     }
-    IGX_WINEBUS_TRACE( "[winebus-trace] gamepad_device_create: enter\n" );
-    if ((igx_st = winebus_call(gamepad_create, &params)))
     {
-        ERR( "iGameCX virtual pad: winebus_call(gamepad_create) failed %#lx -- "
-             "no controller will appear\n", (unsigned long)igx_st );
-        return;
+        struct gamepad_poll_params params = {0};
+        winebus_call( gamepad_poll, &params );
+        gamepad_device_add( 0, !!params.dinput );
     }
-    gamepad_obj = bus_create_hid_device(&params.desc, params.device);
-    if (!gamepad_obj)
-        ERR( "iGameCX virtual pad: bus_create_hid_device returned NULL -- "
-             "the PDO was not created\n" );
-    else
-        ERR( "iGameCX virtual pad: HID gamepad PDO created (%p), is_gamepad=%d. "
-             "The feed thread starts next; its first report says so.\n", gamepad_obj, params.desc.is_gamepad );
-    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
 
     igx_gamepad_feed_start();
 }
@@ -933,7 +964,8 @@ static BOOL gamepad_feed_stop;
 static DWORD CALLBACK gamepad_feed_proc(void *arg)
 {
     struct gamepad_poll_params params;
-    unsigned int reported = 0, refused = 0, said_device = 0;
+    unsigned int reported = 0, refused = 0, slot;
+    ULONGLONG added_at = 0;
     NTSTATUS status;
 
     IGX_WINEBUS_TRACE( "[winebus-trace] gamepad feed: thread up (8ms poll)\n" );
@@ -941,40 +973,51 @@ static DWORD CALLBACK gamepad_feed_proc(void *arg)
     while (!gamepad_feed_stop)
     {
         Sleep( 8 );
-        if (!gamepad_obj) continue;
 
-        memset( &params, 0, sizeof(params) );
-        params.device = (UINT_PTR)((struct device_extension *)gamepad_obj->DeviceExtension)->unix_device;
-        if (!said_device)
+        for (slot = 0; slot < IGX_PAD_COUNT; slot++)
         {
-            said_device = 1;
-            ERR( "iGameCX virtual pad: feed targets PDO %p unix_device %#I64x\n",
-                 gamepad_obj,
-                 ((struct device_extension *)gamepad_obj->DeviceExtension)->unix_device );
-        }
-        status = winebus_call( gamepad_poll, &params );
-        if (status)
-        {
-            if (status != STATUS_DEVICE_NOT_READY && !refused)
+            DEVICE_OBJECT *device = gamepad_objs[slot];
+
+            memset( &params, 0, sizeof(params) );
+            params.slot = slot;
+            if (device && ((struct device_extension *)device->DeviceExtension)->state == DEVICE_STATE_STARTED)
+                params.device = (UINT_PTR)((struct device_extension *)device->DeviceExtension)->unix_device;
+            status = winebus_call( gamepad_poll, &params );
+            if (status)
             {
-                refused = 1;
-                ERR( "iGameCX virtual pad: gamepad_poll returned %#lx -- the pad will "
-                     "not report until this is fixed\n", (unsigned long)status );
+                if (status != STATUS_DEVICE_NOT_READY && !refused)
+                {
+                    refused = 1;
+                    ERR( "iGameCX virtual pad: gamepad_poll returned %#lx -- the pad will "
+                         "not report until this is fixed\n", (unsigned long)status );
+                }
+                continue;
             }
-            continue;
-        }
-        if (!params.changed) continue;
+            if (device && gamepad_dinput[slot] != !!params.dinput)
+            {
+                gamepad_device_remove( slot );
+                added_at = GetTickCount64();
+                continue;
+            }
+            if (!device && params.connected && GetTickCount64() - added_at >= 500)
+            {
+                gamepad_device_add( slot, !!params.dinput );
+                added_at = GetTickCount64();
+            }
+            else if (device && !params.connected) gamepad_device_remove( slot );
+            if (!params.device || !params.changed) continue;
 
-        RtlEnterCriticalSection( &device_list_cs );
-        if (gamepad_obj) process_hid_report( gamepad_obj, params.report, params.report_len );
-        RtlLeaveCriticalSection( &device_list_cs );
+            RtlEnterCriticalSection( &device_list_cs );
+            if (gamepad_objs[slot] == device) process_hid_report( device, params.report, params.report_len );
+            RtlLeaveCriticalSection( &device_list_cs );
 
-        if (!reported)
-        {
-            reported = 1;
-            ERR( "iGameCX virtual pad: FIRST input report delivered (%u bytes). The pad "
-                 "is now feeding; whether the TITLE reacts is a separate question.\n",
-                 (unsigned)params.report_len );
+            if (!reported)
+            {
+                reported = 1;
+                ERR( "iGameCX virtual pad: FIRST input report delivered (%u bytes). The pad "
+                     "is now feeding; whether the TITLE reacts is a separate question.\n",
+                     (unsigned)params.report_len );
+            }
         }
     }
     return 0;
@@ -982,7 +1025,7 @@ static DWORD CALLBACK gamepad_feed_proc(void *arg)
 
 static void igx_gamepad_feed_start(void)
 {
-    if (!gamepad_obj || gamepad_feed_thread) return;
+    if (!gamepad_objs[0] || gamepad_feed_thread) return;
     gamepad_feed_thread = CreateThread( NULL, 0, gamepad_feed_proc, NULL, 0, NULL );
     if (!gamepad_feed_thread)
         ERR( "iGameCX virtual pad: CreateThread(feed) failed -- the device exists "

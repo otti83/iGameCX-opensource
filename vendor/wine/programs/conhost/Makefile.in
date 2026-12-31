@@ -1,7 +1,7 @@
 MODULE    = conhost.exe
 IMPORTS   = user32 gdi32 advapi32
 DELAYIMPORTS = comctl32 winmm
-ENABLE_ARCHS = $(HOST_ARCH)
+ENABLE_ARCHS = $(HOST_ARCH) x86_64 i386
 
 EXTRADLLFLAGS = -mwindows -municode
 
@@ -10,4 +10,5 @@ VER_PRODUCTVERSION = 6,1,7601,22045
 SOURCES = \
 	conhost.c \
 	conhost.rc \
+	vt.c \
 	window.c

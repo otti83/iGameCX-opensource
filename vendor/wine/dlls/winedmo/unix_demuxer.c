@@ -316,7 +316,7 @@ NTSTATUS demuxer_read( void *arg )
     sample->dts = get_stream_time( stream, packet->dts );
     sample->duration = get_stream_time( stream, packet->duration );
     if (packet->flags & AV_PKT_FLAG_KEY) sample->flags |= SAMPLE_FLAG_SYNC_POINT;
-    memcpy( (void *)(UINT_PTR)sample->data, packet->data, packet->size );
+    memcpy( client_to_host( sample->data ), packet->data, packet->size );
     params->stream = packet->stream_index;
     av_packet_free( &packet );
     demuxer->last_packet = NULL;
@@ -393,7 +393,13 @@ NTSTATUS demuxer_stream_type( void *arg )
     TRACE( "demuxer %p, stream %u, stream %p, index %u\n", demuxer, params->stream, stream, stream->index );
 
     if (!sar.den || !sar.num) sar = stream->codecpar->sample_aspect_ratio;
-    return media_type_from_codec_params( par, &sar, &stream->avg_frame_rate, 0, &params->media_type );
+    params->media_type.format = client_to_host( (UINT_PTR)params->media_type.format );
+    {
+        void *format = params->media_type.format;
+        NTSTATUS status = media_type_from_codec_params( par, &sar, &stream->avg_frame_rate, 0, &params->media_type );
+        params->media_type.__pad = format ? host_to_client( format ) : 0;
+        return status;
+    }
 }
 
 #endif /* HAVE_FFMPEG */

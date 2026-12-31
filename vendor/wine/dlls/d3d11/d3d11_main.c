@@ -117,6 +117,10 @@ HRESULT WINAPI D3D11CoreCreateDevice(IDXGIFactory *factory, IDXGIAdapter *adapte
     TRACE("factory %p, adapter %p, flags %#x, feature_levels %p, levels %u, device %p.\n",
             factory, adapter, flags, feature_levels, levels, device);
 
+    if (igamecx_d11thin_try_create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, flags, feature_levels, levels,
+            device, NULL, NULL, &hr))
+        return hr;
+
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const WCHAR *)D3D11CoreCreateDevice, &d3d11);
     hr = DXGID3D10CreateDevice(d3d11, factory, adapter, flags, feature_levels, levels, (void **)&dxgi_device);
@@ -402,11 +406,15 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
         ID3D11Device **d3d11_device, ID3D11DeviceContext **d3d11_immediate_context,
         D3D_FEATURE_LEVEL *obtained_feature_level)
 {
-    FIXME("device %p, flags %#x, feature_levels %p, feature_level_count %u, "
-            "queues %p, queue_count %u, node_mask 0x%08x, "
-            "d3d11_device %p, d3d11_immediate_context %p, obtained_feature_level %p stub!\n",
-            device, flags, feature_levels, feature_level_count, queues, queue_count,
-            node_mask, d3d11_device, d3d11_immediate_context, obtained_feature_level);
+    HRESULT hr;
 
+    TRACE("device %p, flags %#x, feature_levels %p, feature_level_count %u, queues %p, queue_count %u, "
+            "node_mask 0x%08x.\n", device, flags, feature_levels, feature_level_count, queues, queue_count, node_mask);
+
+    if (igamecx_d3d11on12_create_device(device, flags, feature_levels, feature_level_count, queues, queue_count,
+            node_mask, d3d11_device, d3d11_immediate_context, obtained_feature_level, &hr))
+        return hr;
+
+    FIXME("D3D11On12 needs the D12MT backend.\n");
     return E_NOTIMPL;
 }

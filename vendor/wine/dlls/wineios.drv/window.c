@@ -53,7 +53,7 @@ extern pthread_mutex_t *igamecx_ios_framebuffer_lock_ptr;
 extern int igamecx_ios_framebuffer_begin_write(void);
 extern void igamecx_ios_framebuffer_end_write(void);
 extern void igamecx_ios_framebuffer_end_write_paint(void);
-extern int igamecx_ios_framebuffer_private_fill(DWORD *fill);
+extern int igamecx_ios_framebuffer_fill(DWORD *fill);
 
 struct ios_win_data
 {
@@ -67,6 +67,7 @@ struct ios_win_data
     int                  top_level;
     int                  has_painted_rect;
     RECT                 painted_rect;
+    uint32_t             stamp;
 };
 
 static struct ios_win_data *g_win_list = NULL;
@@ -79,9 +80,12 @@ static struct ios_win_data *find_win_data( HWND hwnd )
     return NULL;
 }
 
+static uint32_t igx_window_stamp( HWND hwnd );
+
 static void win_list_restack( struct ios_win_data *d, HWND insert_after )
 {
     struct ios_win_data **pp, *after;
+    uint32_t stamp;
 
     for (pp = &g_win_list; *pp; pp = &(*pp)->next)
         if (*pp == d) { *pp = d->next; break; }
@@ -91,6 +95,7 @@ static void win_list_restack( struct ios_win_data *d, HWND insert_after )
     {
         for (pp = &g_win_list; *pp; pp = &(*pp)->next) {}
         *pp = d;
+        d->stamp = 0;
         return;
     }
     if (insert_after && insert_after != (HWND)-1 &&
@@ -99,8 +104,18 @@ static void win_list_restack( struct ios_win_data *d, HWND insert_after )
     {
         d->next = after->next;
         after->next = d;
+        d->stamp = after->stamp;
         return;
     }
+    if (insert_after && insert_after != (HWND)-1 && insert_after != (HWND)-2 && (stamp = igx_window_stamp( insert_after )))
+    {
+        for (pp = &g_win_list; *pp && (*pp)->stamp >= stamp; pp = &(*pp)->next) {}
+        d->stamp = stamp - 1;
+        d->next = *pp;
+        *pp = d;
+        return;
+    }
+    d->stamp = igx_window_stamp( 0 );
     d->next = g_win_list;
     g_win_list = d;
 }
@@ -112,6 +127,7 @@ static struct ios_win_data *alloc_win_data( HWND hwnd )
     d = calloc( 1, sizeof(*d) );
     if (!d) return NULL;
     d->hwnd = hwnd;
+    d->stamp = igx_window_stamp( 0 );
     d->next = g_win_list;
     g_win_list = d;
     return d;
@@ -135,8 +151,15 @@ static int igx_wintrace_level(void);
 static int igx_rect_inside( const RECT *inner, const RECT *outer );
 
 #define IGX_FOCUS_MAGIC   0x69474657u
-#define IGX_FOCUS_VERSION 2u
+#define IGX_FOCUS_VERSION 3u
 #define IGX_FOCUS_ENTRIES 16
+#define IGX_FOCUS_WINDOWS 12
+struct igx_focus_window
+{
+    uint32_t hwnd;
+    uint32_t stamp;
+    int32_t  left, top, right, bottom;
+};
 struct igx_focus_entry
 {
     int32_t  pid;
@@ -144,6 +167,8 @@ struct igx_focus_entry
     int32_t  valid;
     int32_t  x, y, w, h;
     int32_t  left, top, right, bottom;
+    int32_t  windows;
+    struct igx_focus_window window[IGX_FOCUS_WINDOWS];
 };
 struct igx_focus_state
 {
@@ -152,6 +177,7 @@ struct igx_focus_state
     volatile int32_t  shown;
     volatile int32_t  valid;
     volatile int32_t  x, y, w, h;
+    volatile uint32_t stamp;
     char              incarnation[33];
     struct igx_focus_entry entry[IGX_FOCUS_ENTRIES];
 };
@@ -194,7 +220,8 @@ int igamecx_ios_focus_rect( int32_t *x, int32_t *y, int32_t *w, int32_t *h )
         ok = p->magic == IGX_FOCUS_MAGIC && p->version == IGX_FOCUS_VERSION && p->size == sizeof(*p) &&
              !memcmp( p->incarnation, nonce, 33 ) && p->valid;
         rx = p->x; ry = p->y; rw = p->w; rh = p->h;
-        s1 = __atomic_load_n( &p->seq, __ATOMIC_ACQUIRE );
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        s1 = __atomic_load_n( &p->seq, __ATOMIC_RELAXED );
         if (s0 != s1) continue;
         if (!ok || rw <= 0 || rh <= 0) return 0;
         *x = rx; *y = ry; *w = rw; *h = rh;
@@ -202,6 +229,107 @@ int igamecx_ios_focus_rect( int32_t *x, int32_t *y, int32_t *w, int32_t *h )
     }
     return 0;
 }
+
+struct igx_foreign_window
+{
+    HWND     hwnd;
+    uint32_t stamp;
+    RECT     rect;
+};
+#define IGX_FOREIGN_WINDOWS 32
+
+static uint32_t igx_own_id;
+
+static int igx_foreign_windows( struct igx_foreign_window *out )
+{
+    struct igx_focus_state *p = igx_focus_map();
+    const char *nonce = igx_focus_nonce();
+    const int32_t self = (int32_t)getpid();
+    const uint32_t guest = igx_own_id ? igx_own_id : GetCurrentProcessId();
+    int tries, i, k, count;
+
+    if (!p || !nonce) return 0;
+    for (tries = 0; tries < 200; tries++)
+    {
+        const struct timespec pause = {0, 20000};
+        uint32_t seq = __atomic_load_n( &p->seq, __ATOMIC_ACQUIRE );
+        if (tries > 3) nanosleep( &pause, NULL );
+        if (seq & 1) continue;
+        count = 0;
+        if (p->magic == IGX_FOCUS_MAGIC && p->version == IGX_FOCUS_VERSION && p->size == sizeof(*p) &&
+            !memcmp( p->incarnation, nonce, 33 ))
+        {
+            for (i = 0; i < IGX_FOCUS_ENTRIES; i++)
+            {
+                const struct igx_focus_entry *e = &p->entry[i];
+                if (!e->pid || (e->pid == self && e->guest == guest)) continue;
+                for (k = 0; k < e->windows && k < IGX_FOCUS_WINDOWS && count < IGX_FOREIGN_WINDOWS; k++)
+                {
+                    const struct igx_focus_window *w = &e->window[k];
+                    out[count].hwnd = ULongToHandle( w->hwnd );
+                    out[count].stamp = w->stamp;
+                    out[count].rect.left = w->left; out[count].rect.top = w->top;
+                    out[count].rect.right = w->right; out[count].rect.bottom = w->bottom;
+                    count++;
+                }
+            }
+        }
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        if (__atomic_load_n( &p->seq, __ATOMIC_RELAXED ) == seq) return count;
+    }
+    return 0;
+}
+
+static uint32_t igx_window_stamp( HWND hwnd )
+{
+    static uint32_t alone;
+    struct igx_focus_state *p = igx_focus_map();
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    int i;
+    if (!hwnd) return __atomic_add_fetch( p ? &p->stamp : &alone, 2, __ATOMIC_RELAXED );
+    for (i = igx_foreign_windows( foreign ); i-- > 0; ) if (foreign[i].hwnd == hwnd) return foreign[i].stamp;
+    return 0;
+}
+
+static int igx_rects_meet( const RECT *a, const RECT *b )
+{
+    return a->left < b->right && b->left < a->right && a->top < b->bottom && b->top < a->bottom;
+}
+
+static int igx_window_is_there( HWND hwnd )
+{
+    int there;
+    SERVER_START_REQ( get_window_rectangles )
+    {
+        req->handle = wine_server_user_handle( hwnd );
+        req->relative = COORDS_SCREEN;
+        there = !wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return there;
+}
+
+static void igx_uncover( HWND closed, const RECT *area, uint32_t stamp )
+{
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    HWND own[IGX_FOREIGN_WINDOWS];
+    struct ios_win_data *d;
+    int i, n = 0;
+
+    pthread_mutex_lock( &g_win_list_lock );
+    for (d = g_win_list; d && n < IGX_FOREIGN_WINDOWS; d = d->next)
+        if (d->hwnd != closed && d->visible && d->top_level && d->paints && d->stamp <= stamp && igx_rects_meet( &d->rects.visible, area ))
+            own[n++] = d->hwnd;
+    pthread_mutex_unlock( &g_win_list_lock );
+    for (i = 0; i < n; i++) NtUserExposeWindowSurface( own[i], 0, NULL );
+
+    for (i = igx_foreign_windows( foreign ); i-- > 0; )
+        if (foreign[i].stamp <= stamp && igx_rects_meet( &foreign[i].rect, area ))
+            NtUserRedrawWindow( foreign[i].hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+}
+
+static int can_restore_empty_frame(DWORD *fill);
+static void restore_empty_frame(const RECT *old, DWORD fill, const struct igx_foreign_window *foreign, int foreign_count);
 
 static int igx_rect_inside( const RECT *inner, const RECT *outer )
 {
@@ -256,9 +384,46 @@ static int igx_focus_is_ours( const struct igx_focus_state *p, const char *nonce
            !memcmp( p->incarnation, nonce, 33 );
 }
 
+static void igx_focus_elect( struct igx_focus_state *p, int complete )
+{
+    const struct igx_focus_entry *top = NULL;
+    int i;
+    p->shown = 0;
+    for (i = 0; i < IGX_FOCUS_ENTRIES; i++)
+    {
+        const struct igx_focus_entry *e = &p->entry[i];
+        if (!e->pid) continue;
+        p->shown++;
+        if (e->valid && (!top || (int64_t)e->w * e->h > (int64_t)top->w * top->h)) top = e;
+    }
+    p->valid = top && complete;
+    if (top)
+    {
+        const RECT r = { top->x, top->y, top->x + top->w, top->y + top->h };
+        for (i = 0; i < IGX_FOCUS_ENTRIES; i++)
+        {
+            const struct igx_focus_entry *e = &p->entry[i];
+            const RECT o = { e->left, e->top, e->right, e->bottom };
+            if (e->pid && e != top && !igx_rect_inside( &o, &r )) p->valid = 0;
+        }
+        p->x = top->x; p->y = top->y; p->w = top->w; p->h = top->h;
+    }
+}
+
+static void igx_clear_windows( const struct igx_focus_entry *entry, DWORD fill, const struct igx_foreign_window *foreign, int count )
+{
+    int k;
+    for (k = 0; k < entry->windows && k < IGX_FOCUS_WINDOWS; k++)
+    {
+        const struct igx_focus_window *w = &entry->window[k];
+        const RECT rect = { w->left, w->top, w->right, w->bottom };
+        restore_empty_frame( &rect, fill, foreign, count );
+    }
+}
+
 static void igx_focus_commit( struct igx_focus_state *p, const char *nonce, const struct igx_focus_entry *own )
 {
-    struct igx_focus_entry others[IGX_FOCUS_ENTRIES], *mine = NULL, *top = NULL;
+    struct igx_focus_entry others[IGX_FOCUS_ENTRIES], *mine = NULL;
     const int32_t self = (int32_t)getpid();
     const uint32_t guest = GetCurrentProcessId();
     int i, gone_count = 0;
@@ -288,27 +453,21 @@ static void igx_focus_commit( struct igx_focus_state *p, const char *nonce, cons
     }
     for (i = 0; i < IGX_FOCUS_ENTRIES && !mine && own && own->pid; i++) if (!p->entry[i].pid) mine = &p->entry[i];
     if (mine && own) *mine = *own;
-    p->shown = 0;
-    for (i = 0; i < IGX_FOCUS_ENTRIES; i++)
-    {
-        struct igx_focus_entry *e = &p->entry[i];
-        if (!e->pid) continue;
-        p->shown++;
-        if (e->valid && (!top || (int64_t)e->w * e->h > (int64_t)top->w * top->h)) top = e;
-    }
-    p->valid = top && (mine || !own || !own->pid);
-    if (top)
-    {
-        const RECT r = { top->x, top->y, top->x + top->w, top->y + top->h };
-        for (i = 0; i < IGX_FOCUS_ENTRIES; i++)
-        {
-            const struct igx_focus_entry *e = &p->entry[i];
-            const RECT o = { e->left, e->top, e->right, e->bottom };
-            if (e->pid && e != top && !igx_rect_inside( &o, &r )) p->valid = 0;
-        }
-        p->x = top->x; p->y = top->y; p->w = top->w; p->h = top->h;
-    }
+    igx_focus_elect( p, mine || !own || !own->pid );
     __atomic_fetch_add( &p->seq, 1, __ATOMIC_RELEASE );
+
+    if (gone_count)
+    {
+        struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+        int foreign_count = igx_foreign_windows( foreign );
+        DWORD fill;
+        if (can_restore_empty_frame( &fill ))
+        {
+            pthread_mutex_lock( &g_win_list_lock );
+            for (i = 0; i < gone_count; i++) igx_clear_windows( &others[i], fill, foreign, foreign_count );
+            pthread_mutex_unlock( &g_win_list_lock );
+        }
+    }
 
     if (igx_wintrace_level() >= 1 && (own || gone_count))
     {
@@ -336,11 +495,19 @@ static void igx_focus_publish(void)
 
     if (!p || !nonce) return;
 
+    memset( &own, 0, sizeof(own) );
     pthread_mutex_lock( &g_win_list_lock );
     for (d = g_win_list; d; d = d->next)
     {
         LONG cw, ch;
         if (!igx_focus_counts( d )) continue;
+        if (own.windows < IGX_FOCUS_WINDOWS)
+        {
+            struct igx_focus_window *w = &own.window[own.windows++];
+            w->hwnd = HandleToULong( d->hwnd ); w->stamp = d->stamp;
+            w->left = d->rects.visible.left; w->top = d->rects.visible.top;
+            w->right = d->rects.visible.right; w->bottom = d->rects.visible.bottom;
+        }
         if (!count++) all = d->rects.visible;
         else
         {
@@ -391,23 +558,49 @@ static void igx_focus_publish(void)
         }
     }
 
+    if (count) igx_own_id = guest;
     own.pid = count ? self : 0; own.guest = guest; own.valid = valid;
     own.x = crop.left; own.y = crop.top; own.w = crop.right - crop.left; own.h = crop.bottom - crop.top;
     own.left = all.left; own.top = all.top; own.right = all.right; own.bottom = all.bottom;
     igx_focus_commit( p, nonce, &own );
 }
 
-static void igx_focus_recheck(void)
+void igx_windows_ended(void)
+{
+    struct igx_focus_state *p;
+    struct igx_focus_entry entry;
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    const char *nonce = igx_focus_nonce();
+    const int32_t self = (int32_t)getpid();
+    DWORD fill;
+    int i, found = 0;
+
+    if (!igx_own_id || !nonce || !(p = igx_focus_map())) return;
+    g_win_list = NULL;
+    igx_focus_lock( p );
+    for (i = 0; i < IGX_FOCUS_ENTRIES && igx_focus_is_ours( p, nonce ); i++)
+        if (p->entry[i].pid == self && p->entry[i].guest == igx_own_id)
+        {
+            entry = p->entry[i];
+            p->entry[i].pid = 0;
+            found = 1;
+        }
+    if (found) igx_focus_elect( p, 1 );
+    __atomic_fetch_add( &p->seq, 1, __ATOMIC_RELEASE );
+    if (found && can_restore_empty_frame( &fill )) igx_clear_windows( &entry, fill, foreign, igx_foreign_windows( foreign ) );
+}
+
+static void igx_focus_recheck( int ended )
 {
     static uint64_t last;
     struct igx_focus_state *p = igx_focus_map();
     struct timespec ts;
     uint64_t now;
     const char *nonce = igx_focus_nonce();
-    if (!p || !nonce || p->shown < 2) return;
+    if (!p || !nonce || (!ended && p->shown < 2)) return;
     clock_gettime( CLOCK_MONOTONIC, &ts );
     now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-    if (now - __atomic_load_n( &last, __ATOMIC_RELAXED ) < 500) return;
+    if (now - __atomic_load_n( &last, __ATOMIC_RELAXED ) < (ended ? 30 : 500)) return;
     __atomic_store_n( &last, now, __ATOMIC_RELAXED );
     igx_focus_commit( p, nonce, NULL );
 }
@@ -416,15 +609,15 @@ static void igx_focus_recheck(void)
 static int can_restore_empty_frame(DWORD *fill)
 {
     int (*owns_layer)(void);
-    if (!igamecx_ios_framebuffer_private_fill(fill)) return 0;
+    if (!igamecx_ios_framebuffer_fill(fill) && (!igx_focus_map() || !igx_focus_nonce())) return 0;
     owns_layer = (int (*)(void))dlsym(RTLD_DEFAULT, "igamecx_ios_vulkan_owns_layer");
     return owns_layer && !owns_layer();
 }
 
-static void restore_empty_frame(const RECT *old, DWORD fill)
+static void restore_empty_frame(const RECT *old, DWORD fill, const struct igx_foreign_window *foreign, int foreign_count)
 {
     RECT r = *old;
-    int y;
+    int y, i;
     DWORD *base = igamecx_ios_framebuffer_base;
     unsigned int pitch = igamecx_ios_framebuffer_stride / sizeof(DWORD);
     if (!base) return;
@@ -447,12 +640,18 @@ static void restore_empty_frame(const RECT *old, DWORD fill)
                     if (o->visible && o->top_level && y >= o->rects.window.top && y < o->rects.window.bottom &&
                         xs >= o->rects.window.left && xs < o->rects.window.right)
                     { xs = o->rects.window.right; moved = 1; }
+                for (i = 0; i < foreign_count; i++)
+                    if (y >= foreign[i].rect.top && y < foreign[i].rect.bottom && xs >= foreign[i].rect.left && xs < foreign[i].rect.right)
+                    { xs = foreign[i].rect.right; moved = 1; }
             } while (moved);
             if (xs >= r.right) break;
             for (o = g_win_list; o; o = o->next)
                 if (o->visible && o->top_level && y >= o->rects.window.top && y < o->rects.window.bottom &&
                     o->rects.window.left > xs && o->rects.window.left < xe)
                     xe = o->rects.window.left;
+            for (i = 0; i < foreign_count; i++)
+                if (y >= foreign[i].rect.top && y < foreign[i].rect.bottom && foreign[i].rect.left > xs && foreign[i].rect.left < xe)
+                    xe = foreign[i].rect.left;
             while (xs < xe) base[(size_t)y * pitch + xs++] = fill;
         }
     }
@@ -554,12 +753,13 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
 #define MAX_OCCLUDERS 16
     RECT         occ[MAX_OCCLUDERS];
     int          nocc = 0;
-    DWORD        empty_fill;
-    int          private_frame = igamecx_ios_framebuffer_private_fill(&empty_fill);
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    int          nforeign, ended = 0;
     struct ios_win_data *paint_data;
 
     {
-        static unsigned int flushes, shaped, changed;
+        static unsigned int flushes, shaped, changed, every;
+        if (!every) every = getenv( "IGAMECX_PERF_LOG" ) ? 64 : 4096;
         flushes++;
         if (shape_bits)
         {
@@ -568,7 +768,7 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
                 ERR( "iGameCX wineios: layered/shaped window %p supplies per-pixel transparency "
                      "and we DROP it (every pixel composites opaque)\n", ws->hwnd );
         }
-        if (flushes == 1 || flushes % 4096 == 0)
+        if (flushes == 1 || flushes % every == 0)
             ERR( "iGameCX wineios: %u surface flushes, %u carried a window shape we dropped "
                  "(%u of those with shape_changed)\n", flushes, shaped, changed );
     }
@@ -585,11 +785,33 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
     if (get_ios_surface( ws )->clip_failed)
         return igx_flush_declined( "clip region allocation failed" );
 
+    if ((nforeign = igx_foreign_windows( foreign )))
+    {
+        struct ios_win_data *data;
+        uint32_t stamp = 0;
+        RECT area = *dirty;
+        int i, n = 0;
+        pthread_mutex_lock( &g_win_list_lock );
+        if ((data = find_win_data( ws->hwnd )))
+        {
+            stamp = data->stamp;
+            area.left += data->rects.window.left; area.right += data->rects.window.left;
+            area.top += data->rects.window.top; area.bottom += data->rects.window.top;
+        }
+        pthread_mutex_unlock( &g_win_list_lock );
+        for (i = 0; i < nforeign; i++)
+        {
+            if (foreign[i].stamp <= stamp || !igx_rects_meet( &foreign[i].rect, &area )) continue;
+            if (igx_window_is_there( foreign[i].hwnd )) foreign[n++] = foreign[i];
+            else ended = 1;
+        }
+        nforeign = n;
+    }
     pthread_mutex_lock( &g_win_list_lock );
     {
         struct ios_win_data *data = find_win_data( ws->hwnd );
         paint_data = data;
-        if (private_frame && (!data || !data->visible))
+        if (!data || !data->visible)
         {
             pthread_mutex_unlock(&g_win_list_lock);
             return TRUE;
@@ -612,6 +834,11 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
                 if (nocc >= MAX_OCCLUDERS) { dropped++; continue; }
                 occ[nocc++] = o->rects.visible;
             }
+            for (y = 0; y < nforeign; y++)
+            {
+                if (nocc >= MAX_OCCLUDERS) { dropped++; continue; }
+                occ[nocc++] = foreign[y].rect;
+            }
             if (dropped)
             {
                 static unsigned int told;
@@ -622,8 +849,6 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
             }
         }
     }
-    if (!private_frame) pthread_mutex_unlock( &g_win_list_lock );
-
     {
         struct ios_window_surface *ios_s = get_ios_surface( ws );
         const RECT *clips = ios_s->clip_rects;
@@ -633,7 +858,7 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
 
         if (!igamecx_ios_framebuffer_begin_write())
         {
-            if (private_frame) pthread_mutex_unlock(&g_win_list_lock);
+            pthread_mutex_unlock(&g_win_list_lock);
             return igx_flush_declined("shared framebuffer unavailable or poisoned");
         }
 
@@ -657,7 +882,7 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
             if (d.bottom > (int)fb_h) d.bottom = (int)fb_h;
             if (d.left >= d.right || d.top >= d.bottom) continue;
 
-            if (private_frame && paint_data)
+            if (paint_data)
             {
                 if (paint_data->has_painted_rect)
                 {
@@ -707,7 +932,7 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
 
         if (wrote) igamecx_ios_framebuffer_end_write_paint();
         else igamecx_ios_framebuffer_end_write();
-        if (private_frame) pthread_mutex_unlock(&g_win_list_lock);
+        pthread_mutex_unlock(&g_win_list_lock);
 
         d = *dirty;
         d.left += off_x; d.right  += off_x;
@@ -736,7 +961,7 @@ static BOOL ios_surface_flush( struct window_surface *ws, const RECT *rect, cons
 
     TRACE( "hwnd %p rect %s dirty %s -> fb %ux%u\n",
            ws->hwnd, wine_dbgstr_rect( rect ), wine_dbgstr_rect( &d ), fb_w, fb_h );
-    igx_focus_recheck();
+    igx_focus_recheck( ended );
     return TRUE;
 }
 
@@ -768,6 +993,18 @@ static HWND igx_touch_hwnd;
 
 #define IGX_EV_MOUSE_RELATIVE 5
 
+#define IGX_EV_TEXT     6
+#define IGX_EV_TEXT_END 7
+#define IGX_EV_TOUCH    8
+#define IGX_EV_CLIP     9
+#define IGX_CLIP_MAX    (1024 * 1024)
+#define IGX_TEXT_MAX    240
+#define WM_WINE_IOS_TEXT WM_WINE_FIRST_DRIVER_MSG
+#define WM_WINE_IOS_CLIPBOARD (WM_WINE_FIRST_DRIVER_MSG + 1)
+#define IGX_TEXT_FIRST  0x100
+#define IGX_TEXT_LAST   0x200
+#define IGX_TEXT_MARKED 0x400
+
 struct ios_input_event {
     int32_t type;
     int32_t a;
@@ -780,6 +1017,10 @@ struct ios_input_event {
 #include "input_transport.h"
 
 static struct ios_input_shm *g_input_shm = NULL;
+int igamecx_ios_inject_text( const uint16_t *text, int count, int composing, int cursor );
+int igamecx_ios_inject_touch( int32_t x, int32_t y, int32_t contact, int32_t phase );
+int igamecx_ios_inject_mouse_relative( int32_t dx, int32_t dy, uint32_t flags );
+int igamecx_ios_inject_clipboard( int32_t op );
 
 #include <stdio.h>
 extern void *igamecx_shared_map( const char *shm_name, const char *file_leaf,
@@ -873,9 +1114,163 @@ int igamecx_ios_inject_mouse_relative( int32_t dx, int32_t dy, uint32_t flags )
 }
 
 __attribute__((visibility("default")))
+int igamecx_ios_inject_touch( int32_t x, int32_t y, int32_t contact, int32_t phase )
+{
+    if (contact < 0 || contact > 255 || phase < 0 || phase > 2) return 0;
+    return ios_inject_event( IGX_EV_TOUCH, x, y, contact | (phase << 8) );
+}
+
+__attribute__((visibility("default")))
+int igamecx_ios_inject_clipboard( int32_t op )
+{
+    return ios_inject_event( IGX_EV_CLIP, op, 0, 0 );
+}
+
+__attribute__((visibility("default")))
 int igamecx_ios_inject_key( int32_t vk, int32_t scan, uint32_t flags )
 {
     return ios_inject_event( IGX_EV_KEY, vk, scan, (int32_t)flags );
+}
+
+__attribute__((visibility("default")))
+int igamecx_ios_inject_text( const uint16_t *text, int count, int composing, int cursor )
+{
+    int i;
+    if (count < 0 || count > IGX_TEXT_MAX || (count && !text)) return 0;
+    for (i = 0; i < count; i++) if (!ios_inject_event( IGX_EV_TEXT, text[i], 0, 0 )) return 0;
+    return ios_inject_event( IGX_EV_TEXT_END, composing != 0, cursor, count );
+}
+
+static void igx_post_text( const WCHAR *text, int count, int composing, int cursor )
+{
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+    HWND hwnd = 0;
+    int i = 0;
+
+    if (NtUserGetGUIThreadInfo( 0, &info )) hwnd = info.hwndFocus;
+    if (!hwnd) hwnd = NtUserGetForegroundWindow();
+    if (!hwnd)
+    {
+        ERR( "text: no window has the focus, %d character(s) are lost\n", count );
+        return;
+    }
+    do
+    {
+        int n = count - i < 4 ? count - i : 4, j;
+        WPARAM wparam = n | (composing ? IGX_TEXT_MARKED : 0) | (!i ? IGX_TEXT_FIRST : 0) |
+                        (i + n == count ? IGX_TEXT_LAST : 0) | ((WPARAM)(cursor & 0xffff) << 16);
+        ULONGLONG packed = 0;
+        for (j = 0; j < n; j++) packed |= (ULONGLONG)text[i + j] << (16 * j);
+        NtUserPostMessage( hwnd, WM_WINE_IOS_TEXT, wparam, packed );
+        i += n;
+    } while (i < count);
+}
+
+static void igx_send_unicode( const WCHAR *text, int count )
+{
+    INPUT input = {.type = INPUT_KEYBOARD};
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        input.ki.wScan = text[i];
+        input.ki.dwFlags = KEYEVENTF_UNICODE;
+        NtUserSendHardwareInput( 0, 0, &input, 0 );
+        input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        NtUserSendHardwareInput( 0, 0, &input, 0 );
+    }
+}
+
+static void igx_clipboard_set( HWND hwnd )
+{
+    const char *dir = getenv( "IGAMECX_WINE_RUNTIME_DIR" );
+    struct set_clipboard_params params = {0};
+    char path[1024];
+    WCHAR *text;
+    FILE *file;
+    size_t len;
+
+    if (!dir) return;
+    snprintf( path, sizeof(path), "%s/igx-clipboard", dir );
+    if (!(file = fopen( path, "rb" ))) return;
+    if ((text = malloc( (IGX_CLIP_MAX + 1) * sizeof(WCHAR) )))
+    {
+        len = fread( text, sizeof(WCHAR), IGX_CLIP_MAX, file );
+        text[len] = 0;
+        params.data = text;
+        params.size = (len + 1) * sizeof(WCHAR);
+        if (NtUserOpenClipboard( hwnd, 0 ))
+        {
+            NtUserEmptyClipboard();
+            if (NtUserSetClipboardData( CF_UNICODETEXT, 0, &params )) ERR( "clipboard: the text was not taken\n" );
+            NtUserCloseClipboard();
+        }
+        else ERR( "clipboard: another program holds it, the text is not pasted\n" );
+        free( text );
+    }
+    fclose( file );
+    unlink( path );
+}
+
+static void igx_clipboard_get( HWND hwnd )
+{
+    void (*give)( const uint16_t *text, int count ) = dlsym( RTLD_DEFAULT, "igamecx_ios_clipboard_text" );
+    struct get_clipboard_params params = { .data_only = TRUE };
+    WCHAR *text = NULL;
+    ULONG len = 0;
+
+    if (!give) return;
+    if (NtUserOpenClipboard( hwnd, 0 ))
+    {
+        params.size = (IGX_CLIP_MAX + 1) * sizeof(WCHAR);
+        if ((params.data = text = malloc( params.size )))
+        {
+            if (NtUserGetClipboardData( CF_UNICODETEXT, &params )) len = params.size / sizeof(WCHAR);
+            else if (params.data_size && params.data_size <= IGX_CLIP_MAX * sizeof(WCHAR))
+            {
+                params.size = params.data_size;
+                params.data_size = 0;
+                if (NtUserGetClipboardData( CF_UNICODETEXT, &params )) len = params.size / sizeof(WCHAR);
+            }
+        }
+        NtUserCloseClipboard();
+    }
+    { ULONG n = 0; while (n < len && text[n]) n++; len = n; }
+    give( text, len );
+    free( text );
+}
+
+LRESULT IOS_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    static __thread WCHAR text[IGX_TEXT_MAX + 1];
+    static __thread int len;
+    int i, n, composing, cursor;
+
+    if (msg == WM_WINE_IOS_CLIPBOARD)
+    {
+        if (wparam == 1) igx_clipboard_set( hwnd );
+        else igx_clipboard_get( hwnd );
+        return 0;
+    }
+    if (msg != WM_WINE_IOS_TEXT) return 0;
+    if (wparam & IGX_TEXT_FIRST) len = 0;
+    n = wparam & 0xff;
+    for (i = 0; i < n && len < IGX_TEXT_MAX; i++) text[len++] = (WCHAR)((ULONGLONG)lparam >> (16 * i));
+    if (!(wparam & IGX_TEXT_LAST)) return 0;
+    text[len] = 0;
+    composing = (wparam & IGX_TEXT_MARKED) != 0;
+    cursor = (wparam >> 16) & 0xffff;
+    if (cursor > len) cursor = len;
+
+    if (NtUserGetWindowInputContext( hwnd ) && NtUserQueryWindow( hwnd, WindowDefaultImeWindow ))
+    {
+        const WCHAR *strings[2] = { composing && len ? text : NULL, !composing && len ? text : NULL };
+        NtUserMessageCall( hwnd, WINE_IME_POST_UPDATE, composing ? MAKELONG( cursor, cursor ) : -1,
+                           (LPARAM)strings, NULL, NtUserImeDriverCall, FALSE );
+    }
+    else if (!composing) igx_send_unicode( text, len );
+    len = 0;
+    return 0;
 }
 
 __attribute__((visibility("default")))
@@ -1487,6 +1882,77 @@ static void igx_autoinput_try_fire_locked(void)
 
     if (!physical && strstr( spec, "activate" )) NtUserSetForegroundWindow( target );
 
+    if (!strncmp( spec, "text:", 5 ) || !strncmp( spec, "mark:", 5 ))
+    {
+        uint16_t units[IGX_TEXT_MAX];
+        const char *p = spec + 5;
+        int count = 0;
+        char *end;
+
+        while (count < IGX_TEXT_MAX)
+        {
+            unsigned long unit = strtoul( p, &end, 16 );
+            if (end == p) break;
+            units[count++] = unit;
+            if (*end != '.') break;
+            p = end + 1;
+        }
+        igamecx_ios_inject_text( units, count, spec[0] == 'm', count );
+        step_index++;
+        fprintf( stderr, "[iGameCX AUTOINPUT] fired step %d/%d spec='%s' n=%d t=%ldms\n",
+                 step_index, step_count, spec, count, elapsed_ms );
+        return;
+    }
+
+    if (!strncmp( spec, "paste:", 6 ) || !strncmp( spec, "copy", 4 ))
+    {
+        const char *dir = getenv( "IGAMECX_WINE_RUNTIME_DIR" );
+        char path[1024];
+        FILE *file;
+
+        if (spec[0] == 'p' && dir)
+        {
+            const char *p;
+            snprintf( path, sizeof(path), "%s/igx-clipboard", dir );
+            if ((file = fopen( path, "wb" )))
+            {
+                for (p = spec + 6; *p && *p != '@'; p++) { WCHAR c = (unsigned char)*p; fwrite( &c, sizeof(c), 1, file ); }
+                fclose( file );
+            }
+        }
+        igamecx_ios_inject_clipboard( spec[0] == 'p' ? 1 : 2 );
+        step_index++;
+        fprintf( stderr, "[iGameCX AUTOINPUT] fired step %d/%d spec='%s' t=%ldms\n",
+                 step_index, step_count, spec, elapsed_ms );
+        return;
+    }
+
+    if (!strncmp( spec, "mouse:", 6 ))
+    {
+        unsigned int mflags = 0;
+        int data = 0, dx = 0, dy = 0;
+
+        if (sscanf( spec + 6, "%x,%d,%d,%d", &mflags, &data, &dx, &dy ) == 4)
+            igamecx_ios_inject_mouse_relative( dx, dy, (mflags & 0xffff) | ((uint32_t)data << 16) );
+        step_index++;
+        fprintf( stderr, "[iGameCX AUTOINPUT] fired step %d/%d spec='%s' t=%ldms\n",
+                 step_index, step_count, spec, elapsed_ms );
+        return;
+    }
+
+    if (!strncmp( spec, "touch:", 6 ))
+    {
+        char phase = spec[6];
+        int contact = 0, x = 0, y = 0;
+
+        if (sscanf( spec + 7, ",%d,%d,%d", &contact, &x, &y ) == 3)
+            igamecx_ios_inject_touch( x, y, contact, phase == 'd' ? 0 : phase == 'm' ? 1 : 2 );
+        step_index++;
+        fprintf( stderr, "[iGameCX AUTOINPUT] fired step %d/%d spec='%s' t=%ldms\n",
+                 step_index, step_count, spec, elapsed_ms );
+        return;
+    }
+
     memset( in, 0, sizeof(in) );
     if (physical)
     {
@@ -1561,24 +2027,32 @@ static void igx_autoinput_try_fire_locked(void)
         in[1].mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP;
         n = 2;
     }
-    else if (strstr( spec, "pad:" ))
+    else if (strstr( spec, "pad:" ) || strstr( spec, "pad1:" ) || strstr( spec, "pad2:" ) || strstr( spec, "pad3:" ) ||
+             strstr( spec, "padoff" ))
     {
-        static struct igamecx_pad_state *pad;
-        const char *v = strstr( spec, "pad:" ) + 4;
+        static struct igamecx_pad_state *pads;
+        const char *off = strstr( spec, "padoff" );
+        const char *v = off ? off + 6 : strstr( spec, "pad" ) + 3;
+        unsigned int slot = 0;
         char *e;
-        if (!pad)
+
+        if (*v >= '0' && *v < '0' + IGX_PAD_COUNT) slot = *v++ - '0';
+        if (*v == ':') v++;
+        if (!pads)
         {
-            void *m = igamecx_shared_map_impl( IGX_PAD_SHM_NAME, IGX_PAD_SHM_LEAF, sizeof(*pad), NULL );
-            if (m && m != MAP_FAILED) pad = m;
+            void *m = igamecx_shared_map_impl( IGX_PAD_SHM_NAME, IGX_PAD_SHM_LEAF, IGX_PAD_SHM_SIZE, NULL );
+            if (m && m != MAP_FAILED) pads = m;
         }
-        if (pad)
+        if (pads)
         {
-            unsigned long b = strtoul( v, &e, 0 );
+            struct igamecx_pad_state *pad = pads + slot;
+            unsigned long b = off ? 0 : strtoul( v, &e, 0 );
             long lx = 0, ly = 0;
-            if (*e == ',') { lx = strtol( e + 1, &e, 0 ); if (*e == ',') ly = strtol( e + 1, &e, 0 ); }
+            if (!off && *e == ',') { lx = strtol( e + 1, &e, 0 ); if (*e == ',') ly = strtol( e + 1, &e, 0 ); }
             pad->lx = lx; pad->ly = ly; pad->rx = pad->ry = 0; pad->lt = pad->rt = 0;
             pad->hat_x = pad->hat_y = 0;
             pad->buttons = (uint32_t)b; pad->vendor_buttons = 0;
+            pad->connected = !off;
             pad->writer_pid = (uint32_t)getpid();
             pad->version = IGX_PAD_SHM_VERSION; pad->size = sizeof(*pad);
             __sync_synchronize();
@@ -1688,7 +2162,7 @@ RECT igx_pointer_area(void)
             (igx_host_presentation_get_v1_fn)dlsym( RTLD_DEFAULT, "igx_host_presentation_get_v1" );
         const igx_host_presentation_v1 *svc = get ? get() : NULL;
         owns_tried = 1;
-        if (svc && svc->version >= 1 && svc->struct_size >= sizeof(*svc) && igx_self_slot() > 0)
+        if (svc && svc->version >= 1 && svc->struct_size >= IGX_PRESENTATION_BASE_SIZE && igx_self_slot() > 0)
             owns_fn = (ios_owns_layer_fn)svc->presenter_visible;
         else
             owns_fn = (ios_owns_layer_fn)dlsym( RTLD_DEFAULT, "igamecx_ios_vulkan_owns_layer" );
@@ -1735,6 +2209,8 @@ static void igx_pointer_publish(void)
 
 BOOL ios_drain_mouse_events( void )
 {
+    static WCHAR typed[IGX_TEXT_MAX];
+    static int typed_len;
     struct ios_input_event ev;
     BOOL any = FALSE, mouse = FALSE;
     int fd_r;
@@ -1810,8 +2286,40 @@ BOOL ios_drain_mouse_events( void )
             input.mi.dwFlags = (DWORD)ev.c & 0xffff & ~MOUSEEVENTF_ABSOLUTE;
             if (ev.a || ev.b) input.mi.dwFlags |= MOUSEEVENTF_MOVE;
             if (ev.c & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) input.mi.mouseData = (DWORD)(INT)(SHORT)((UINT)ev.c >> 16);
+            if (ev.c & (MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP)) input.mi.mouseData = (UINT)ev.c >> 16;
             if (input.mi.dwFlags) NtUserSendHardwareInput( 0, 0, &input, 0 );
             any = mouse = TRUE;
+        }
+        else if (ev.type == IGX_EV_TOUCH)
+        {
+            INPUT input = {.type = INPUT_HARDWARE};
+            RECT area = igx_pointer_area(), screen = NtUserGetVirtualScreenRect( MDT_RAW_DPI );
+            int phase = (ev.c >> 8) & 0xff, width = screen.right - screen.left, height = screen.bottom - screen.top;
+            LONG x = area.left + (LONG)(((int64_t)ev.a * (area.right - area.left)) >> 16);
+            LONG y = area.top + (LONG)(((int64_t)ev.b * (area.bottom - area.top)) >> 16);
+            UINT flags = POINTER_MESSAGE_FLAG_INRANGE;
+
+            if (width <= 0 || height <= 0) continue;
+            x = max( 0, min( 65535, ((x - screen.left) * 65535 + width - 1) / width ) );
+            y = max( 0, min( 65535, ((y - screen.top) * 65535 + height - 1) / height ) );
+            if (phase != 2) flags |= POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON;
+            if (!phase) flags |= POINTER_MESSAGE_FLAG_NEW;
+            input.hi.uMsg = !phase ? WM_POINTERDOWN : phase == 1 ? WM_POINTERUPDATE : WM_POINTERUP;
+            input.hi.wParamL = (ev.c & 0xff) + 2;
+            input.hi.wParamH = flags;
+            NtUserSendHardwareInput( 0, 0, &input, MAKELPARAM( x, y ) );
+            any = mouse = TRUE;
+        }
+        else if (ev.type == IGX_EV_CLIP)
+        {
+            GUITHREADINFO info = { .cbSize = sizeof(info) };
+            HWND hwnd = 0;
+
+            if (NtUserGetGUIThreadInfo( 0, &info )) hwnd = info.hwndFocus;
+            if (!hwnd) hwnd = NtUserGetForegroundWindow();
+            if (hwnd) NtUserPostMessage( hwnd, WM_WINE_IOS_CLIPBOARD, ev.a, 0 );
+            else ERR( "clipboard: no program window to do it in\n" );
+            any = TRUE;
         }
         else if (ev.type == IGX_EV_KEY)
         {
@@ -1821,10 +2329,29 @@ BOOL ios_drain_mouse_events( void )
             input.ki.wScan   = (WORD)ev.b;
             input.ki.dwFlags = (DWORD)ev.c;
 
+            if (!(ev.c & (KEYEVENTF_UNICODE | KEYEVENTF_EXTENDEDKEY)) && ev.b &&
+                LOWORD(NtUserGetKeyboardLayout( 0 )) == MAKELANGID( LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN ))
+            {
+                UINT vk = NtUserMapVirtualKeyEx( ev.b, MAPVK_VSC_TO_VK, NtUserGetKeyboardLayout( 0 ) );
+                if (vk >= VK_OEM_1 || vk == VK_KANJI || vk == VK_CONVERT || vk == VK_NONCONVERT) input.ki.wVk = vk;
+            }
+
             TRACE( "drain key vk=%#x scan=%#x flags=%#x\n",
                    (unsigned int)ev.a, (unsigned int)ev.b, (unsigned int)ev.c );
 
             NtUserSendHardwareInput( 0, 0, &input, 0 );
+            any = TRUE;
+        }
+        else if (ev.type == IGX_EV_TEXT)
+        {
+            if (typed_len < IGX_TEXT_MAX) typed[typed_len++] = (WCHAR)ev.a;
+            any = TRUE;
+        }
+        else if (ev.type == IGX_EV_TEXT_END)
+        {
+            int count = ev.c >= 0 && ev.c <= typed_len ? ev.c : typed_len;
+            igx_post_text( typed + typed_len - count, count, ev.a, ev.b );
+            typed_len = 0;
             any = TRUE;
         }
         else if (ev.type == IGX_EV_ACTIVATE)
@@ -1873,6 +2400,9 @@ void IOS_DestroyWindow( HWND hwnd )
     int repair = can_restore_empty_frame(&fill);
     RECT painted;
     int had_paint = 0;
+    uint32_t stamp = 0;
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    int nforeign = igx_foreign_windows( foreign );
     struct ios_win_data *data;
     TRACE( "hwnd=%p\n", hwnd );
     if (igx_wintrace_level() >= 2)
@@ -1883,11 +2413,12 @@ void IOS_DestroyWindow( HWND hwnd )
     }
     pthread_mutex_lock( &g_win_list_lock );
     data = find_win_data(hwnd);
-    if (data && data->has_painted_rect) { painted = data->painted_rect; had_paint = 1; }
+    if (data && data->has_painted_rect) { painted = data->painted_rect; stamp = data->stamp; had_paint = 1; }
     free_win_data( hwnd );
-    if (repair && had_paint) restore_empty_frame(&painted, fill);
+    if (repair && had_paint) restore_empty_frame(&painted, fill, foreign, nforeign);
     pthread_mutex_unlock( &g_win_list_lock );
     igx_focus_publish();
+    if (had_paint) igx_uncover( hwnd, &painted, stamp );
 }
 
 void IOS_ActivateWindow( HWND hwnd, HWND previous )
@@ -1946,6 +2477,10 @@ void IOS_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT s
                            const struct window_rects *new_rects, struct window_surface *surface )
 {
     BOOL expose_moved = FALSE;
+    struct igx_foreign_window foreign[IGX_FOREIGN_WINDOWS];
+    int nforeign = 0, uncovered = 0;
+    uint32_t old_stamp = 0;
+    RECT left_behind = {0, 0, 0, 0};
     (void)owner_hint;
     TRACE( "hwnd=%p swp=%#x\n", hwnd, swp_flags );
 
@@ -1977,12 +2512,16 @@ void IOS_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT s
         int repair = can_restore_empty_frame(&fill);
 
         if (top_level && visible) igx_cursor_refresh();
+        if (top_level) nforeign = igx_foreign_windows( foreign );
         pthread_mutex_lock( &g_win_list_lock );
         {
             struct ios_win_data *data = find_win_data( hwnd );
             if (data)
             {
                 const struct window_rects *old = &data->rects;
+                const int was_shown = igx_focus_counts( data );
+                old_stamp = data->stamp;
+                left_behind = data->rects.visible;
                 expose_moved = visible && data->visible && top_level && data->top_level &&
                     surface && surface->funcs == &ios_surface_funcs &&
                     !(swp_flags & (SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_FRAMECHANGED | SWP_STATECHANGED)) &&
@@ -1996,22 +2535,32 @@ void IOS_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT s
                 data->top_level = top_level;
                 if (expose_moved && repair && data->has_painted_rect)
                 {
-                    restore_empty_frame(&data->painted_rect, fill);
+                    restore_empty_frame(&data->painted_rect, fill, foreign, nforeign);
                     data->has_painted_rect = 0;
                 }
                 if (!visible && data->has_painted_rect)
                 {
-                    if (repair) restore_empty_frame(&data->painted_rect, fill);
+                    if (repair) restore_empty_frame(&data->painted_rect, fill, foreign, nforeign);
                     data->has_painted_rect = 0;
                 }
                 data->paints = (surface && visible) ? 1 : 0;
                 if (!(swp_flags & SWP_NOZORDER)) win_list_restack( data, insert_after );
+                uncovered = was_shown && (!visible || data->stamp < old_stamp ||
+                                          !igx_rect_inside( &left_behind, &data->rects.visible ));
+                if (visible && top_level && surface && surface->funcs == &ios_surface_funcs && was_shown && data->stamp > old_stamp)
+                {
+                    const struct ios_win_data *o;
+                    int i;
+                    for (o = g_win_list; o; o = o->next)
+                        if (o != data && o->visible && o->top_level && o->paints && o->stamp >= old_stamp &&
+                            igx_rects_meet( &o->rects.visible, &data->rects.visible )) expose_moved = TRUE;
+                    for (i = 0; i < nforeign; i++)
+                        if (foreign[i].stamp > old_stamp && igx_rects_meet( &foreign[i].rect, &data->rects.visible )) expose_moved = TRUE;
+                }
             }
         }
         pthread_mutex_unlock( &g_win_list_lock );
     }
-
-    if (expose_moved) NtUserExposeWindowSurface(hwnd, 0, NULL);
 
     if (hwnd)
     {
@@ -2062,6 +2611,8 @@ void IOS_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT s
         }
     }
     igx_focus_publish();
+    if (expose_moved) NtUserExposeWindowSurface(hwnd, 0, NULL);
+    if (uncovered) igx_uncover( hwnd, &left_behind, old_stamp );
 }
 
 BOOL IOS_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )

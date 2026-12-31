@@ -68,6 +68,9 @@ struct d3drm_texture
     BOOL transparency;
     D3DVALUE decal_width;
     D3DVALUE decal_height;
+    IDirectDrawSurface *upload;
+    IDirect3DDevice *upload_device;
+    D3DTEXTUREHANDLE handle;
 };
 
 struct d3drm_frame
@@ -91,6 +94,8 @@ struct d3drm_frame
     struct d3drm_matrix transform;
     D3DCOLOR scenebackground;
     DWORD traversal_options;
+    D3DVECTOR velocity, spin_axis;
+    float spin_angle;
 };
 
 struct d3drm_box
@@ -143,6 +148,23 @@ struct d3drm_face
     IDirect3DRMFace2 IDirect3DRMFace2_iface;
     LONG ref;
     D3DCOLOR color;
+    DWORD vertex_count;
+    DWORD corners[32][2];
+    IDirect3DRMTexture3 *texture;
+    struct d3drm_mesh_builder *builder;
+};
+
+struct coords_2d
+{
+    D3DVALUE u;
+    D3DVALUE v;
+};
+
+struct mesh_material
+{
+    D3DCOLOR color;
+    IDirect3DRMMaterial2 *material;
+    IDirect3DRMTexture3 *texture;
 };
 
 struct d3drm_mesh_builder
@@ -170,6 +192,8 @@ struct d3drm_mesh_builder
     struct mesh_material *materials;
     DWORD *material_indices;
     D3DRMRENDERQUALITY quality;
+    struct d3drm_face **faces;
+    SIZE_T nb_added, added_size;
 };
 
 struct mesh_group
@@ -287,6 +311,12 @@ void d3drm_object_cleanup(IDirect3DRMObject *iface, struct d3drm_object *object)
 
 struct d3drm_frame *unsafe_impl_from_IDirect3DRMFrame(IDirect3DRMFrame *iface);
 struct d3drm_frame *unsafe_impl_from_IDirect3DRMFrame3(IDirect3DRMFrame3 *iface);
+struct d3drm_face *unsafe_impl_from_IDirect3DRMFace(IUnknown *iface);
+void d3drm_frame_world(const struct d3drm_frame *frame, struct d3drm_matrix *out);
+void d3drm_matrix_multiply_affine(struct d3drm_matrix *dst,
+        const struct d3drm_matrix *src1, const struct d3drm_matrix *src2);
+HRESULT d3drm_mesh_builder_add_vertex(struct d3drm_mesh_builder *builder, float x, float y, float z, DWORD *index);
+void d3drm_frame_advance(struct d3drm_frame *frame, float delta);
 
 struct d3drm_device *unsafe_impl_from_IDirect3DRMDevice3(IDirect3DRMDevice3 *iface);
 

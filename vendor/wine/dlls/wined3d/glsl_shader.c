@@ -399,6 +399,8 @@ static unsigned int shader_glsl_get_version(const struct wined3d_gl_info *gl_inf
 {
     if (gl_info->glsl_version >= MAKEDWORD_VERSION(4, 40))
         return 440;
+    else if (gl_info->glsl_version >= MAKEDWORD_VERSION(3, 30))
+        return 330;
     else if (gl_info->glsl_version >= MAKEDWORD_VERSION(1, 50))
         return 150;
     else if (gl_info->glsl_version >= MAKEDWORD_VERSION(1, 30))

@@ -206,7 +206,8 @@ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename
         else
         {
             params->ConsoleHandle = NtCurrentTeb()->Peb->ProcessParameters->ConsoleHandle;
-            if (!params->ConsoleHandle) params->ConsoleHandle = CONSOLE_HANDLE_ALLOC;
+            if (!params->ConsoleHandle)
+                params->ConsoleHandle = no_console_window ? CONSOLE_HANDLE_ALLOC_NO_WINDOW : CONSOLE_HANDLE_ALLOC;
         }
     }
 
@@ -398,6 +399,12 @@ static NTSTATUS create_vdm_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBU
     len = (lstrlenW(params->ImagePathName.Buffer) + lstrlenW(params->CommandLine.Buffer) +
            lstrlenW(winevdm) + 16);
 
+    if (GetFileAttributesW( winevdm ) == INVALID_FILE_ATTRIBUTES)
+    {
+        ERR( "16-bit programs are not supported: %s\n", debugstr_w( params->ImagePathName.Buffer ) );
+        return STATUS_INVALID_IMAGE_WIN_16;
+    }
+
     if (!(newcmdline = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
         return STATUS_NO_MEMORY;
 
@@ -527,6 +534,70 @@ done:
     return ret;
 }
 
+static BOOL is_chromium_host( const WCHAR *image )
+{
+    static const WCHAR * const markers[] = { L"nw.dll", L"libcef.dll", L"chrome_100_percent.pak", L"nw_100_percent.pak" };
+    WCHAR path[MAX_PATH], *name;
+    unsigned int i;
+
+    if (wcslen( image ) >= MAX_PATH - 32) return FALSE;
+    wcscpy( path, image );
+    if (!(name = wcsrchr( path, '\\' ))) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(markers); i++)
+    {
+        wcscpy( name + 1, markers[i] );
+        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL current_is_chromium_host(void)
+{
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        WCHAR path[MAX_PATH];
+
+        cached = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) ) < ARRAY_SIZE(path) && is_chromium_host( path );
+    }
+    return cached;
+}
+
+
+static BOOL is_refused_crash_reporter( const WCHAR *image, const WCHAR *cmd_line )
+{
+    if (!wcsstr( cmd_line, L"--type=crashpad-handler" ) || !is_chromium_host( image )) return FALSE;
+    MESSAGE( "iGameCX: %s: the Chromium crash reporter is not started\n", debugstr_w(image) );
+    return TRUE;
+}
+
+static WCHAR *chromium_command_line( const WCHAR *image, const WCHAR *cmd_line )
+{
+    static const WCHAR defaults[] = L"--in-process-gpu --no-sandbox --disable-breakpad --renderer-process-limit=1";
+    static const WCHAR network[] = L" --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2";
+    WCHAR args[1024], *ret;
+    BOOL custom;
+    SIZE_T len;
+
+    if (wcsstr( cmd_line, L"--type=" )) return NULL;
+    SetLastError( ERROR_SUCCESS );
+    custom = GetEnvironmentVariableW( L"IGAMECX_CHROMIUM_ARGS", args, ARRAY_SIZE(args) ) != 0 ||
+             GetLastError() == ERROR_SUCCESS;
+    if (custom && (!args[0] || !wcscmp( args, L"0" ))) return NULL;
+    if (!is_chromium_host( image )) return NULL;
+    if (!custom)
+    {
+        wcscpy( args, defaults );
+        if (!wcsstr( cmd_line, L"--enable-features=" )) wcscat( args, network );
+    }
+    len = wcslen( cmd_line ) + wcslen( args ) + 2;
+    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return NULL;
+    swprintf( ret, len, L"%s %s", cmd_line, args );
+    MESSAGE( "iGameCX: Chromium program %s: added %s\n", debugstr_w(image), debugstr_w(args) );
+    return ret;
+}
+
 /**********************************************************************
  *           CreateProcessInternalW   (kernelbase.@)
  */
@@ -585,6 +656,17 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
 
     info->hThread = info->hProcess = 0;
     info->dwProcessId = info->dwThreadId = 0;
+
+    if (is_refused_crash_reporter( app_name, tidy_cmdline ))
+    {
+        status = STATUS_ACCESS_DENIED;
+        goto done;
+    }
+    if ((p = chromium_command_line( app_name, tidy_cmdline )))
+    {
+        if (tidy_cmdline != cmd_line) RtlFreeHeap( GetProcessHeap(), 0, tidy_cmdline );
+        tidy_cmdline = p;
+    }
 
     if (!(params = create_process_params( app_name, tidy_cmdline, cur_dir, env, flags, startup_info )))
     {

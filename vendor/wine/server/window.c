@@ -163,6 +163,8 @@ static inline struct window *get_window( user_handle_t handle )
     return ret;
 }
 
+static void redraw_window( struct window *win, struct region *region, unsigned int flags, int nested );
+
 /* check if window is the desktop */
 static inline int is_desktop_window( const struct window *win )
 {
@@ -823,7 +825,20 @@ void destroy_thread_windows( struct thread *thread )
     {
         if (win->thread != thread) continue;
         if (is_desktop_window( win )) detach_window_thread( win );
-        else free_window_handle( win );
+        else
+        {
+            struct window *parent = win->parent;
+            struct region *region = NULL;
+
+            if (is_toplevel( win ) && is_window_visible( win ) && (region = create_empty_region()))
+                set_region_rect( region, &win->visible_rect );
+            free_window_handle( win );
+            if (region)
+            {
+                redraw_window( parent, region, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN, 0 );
+                free_region( region );
+            }
+        }
     }
 }
 
@@ -1106,6 +1121,16 @@ user_handle_t shallow_window_from_point( struct desktop *desktop, int x, int y )
         return ptr->handle;
     }
     return desktop->top_window->handle;
+}
+
+user_handle_t deep_window_from_point( struct desktop *desktop, int x, int y )
+{
+    struct window *win = get_user_object( shallow_window_from_point( desktop, x, y ), NTUSER_OBJ_WINDOW );
+
+    if (!win) return 0;
+    map_point_raw_to_virt( win->desktop, &x, &y );
+    screen_to_client( win, &x, &y, 0 );
+    return child_window_from_point( win, x, y )->handle;
 }
 
 /* return thread of top-most window containing point (in absolute raw coords) */

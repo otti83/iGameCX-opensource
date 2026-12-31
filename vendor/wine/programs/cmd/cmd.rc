@@ -307,6 +307,9 @@ CHOICE is mainly used to build a menu selection in a batch file.\n"
 "EXIT terminates the current command session and returns to the operating\n\
 system or shell from which you invoked cmd.\n"
 
+  WCMD_MODE,
+"MODE CON COLS=<columns> LINES=<lines> sets the size of the console.\n"
+
   WCMD_MKLINK,
 "Create a symbolic link.\n\
 \n\

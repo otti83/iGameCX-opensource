@@ -37,7 +37,9 @@ extern void init_global_data(void);
 extern void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params );
 extern void init_locale( HMODULE module );
 extern void init_console(void);
+extern BOOL no_console_window;
 extern BOOL is_console_handle( HANDLE );
+extern BOOL current_is_chromium_host(void);
 
 extern const WCHAR windows_dir[];
 extern const WCHAR system_dir[];

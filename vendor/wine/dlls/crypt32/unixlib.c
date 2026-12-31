@@ -1001,6 +1001,15 @@ static void load_root_certs(void)
     }
 #endif
 
+#ifdef __APPLE__
+    if (list_empty( &root_cert_list ) && getenv( "WINE_NLS_DIR" ))
+    {
+        char path[1024];
+        snprintf( path, sizeof(path), "%s/../certs/cacert.pem", getenv( "WINE_NLS_DIR" ) );
+        import_certs_from_path( path, FALSE );
+    }
+#endif
+
     for (i = 0; i < ARRAY_SIZE(CRYPT_knownLocations) && list_empty(&root_cert_list); i++)
         import_certs_from_path( CRYPT_knownLocations[i], TRUE );
 }
@@ -1061,14 +1070,14 @@ static NTSTATUS wow64_open_cert_store( void *args )
         PTR32 key_count_ret;
     } const *params32 = args;
 
-    const CRYPT_DATA_BLOB32 *pfx32 = ULongToPtr( params32->pfx );
-    CRYPT_DATA_BLOB pfx = { pfx32->cbData, ULongToPtr( pfx32->pbData ) };
+    const CRYPT_DATA_BLOB32 *pfx32 = igamecx_guest_to_host32( params32->pfx );
+    CRYPT_DATA_BLOB pfx = { pfx32->cbData, igamecx_guest_to_host32( pfx32->pbData ) };
     struct open_cert_store_params params =
     {
         &pfx,
-        ULongToPtr( params32->password ),
-        ULongToPtr( params32->data_ret ),
-        ULongToPtr( params32->key_count_ret )
+        igamecx_guest_to_host32( params32->password ),
+        igamecx_guest_to_host32( params32->data_ret ),
+        igamecx_guest_to_host32( params32->key_count_ret )
     };
 
     return open_cert_store( &params );
@@ -1086,8 +1095,8 @@ static NTSTATUS wow64_import_store_key( void *args )
     struct import_store_key_params params =
     {
         params32->data,
-        ULongToPtr( params32->buf ),
-        ULongToPtr( params32->buf_size )
+        igamecx_guest_to_host32( params32->buf ),
+        igamecx_guest_to_host32( params32->buf_size )
     };
 
     return import_store_key( &params );
@@ -1107,8 +1116,8 @@ static NTSTATUS wow64_import_store_cert( void *args )
     {
         params32->data,
         params32->index,
-        ULongToPtr( params32->buf ),
-        ULongToPtr( params32->buf_size )
+        igamecx_guest_to_host32( params32->buf ),
+        igamecx_guest_to_host32( params32->buf_size )
     };
 
     return import_store_cert( &params );
@@ -1148,13 +1157,13 @@ static NTSTATUS wow64_export_cert_store( void *args )
 
     struct export_cert_store_params params =
     {
-        ULongToPtr( params32->cert_data ),
+        igamecx_guest_to_host32( params32->cert_data ),
         params32->cert_size,
-        ULongToPtr( params32->key_blob ),
+        igamecx_guest_to_host32( params32->key_blob ),
         params32->key_blob_size,
-        ULongToPtr( params32->password ),
-        ULongToPtr( params32->pfx_data ),
-        ULongToPtr( params32->pfx_size )
+        igamecx_guest_to_host32( params32->password ),
+        igamecx_guest_to_host32( params32->pfx_data ),
+        igamecx_guest_to_host32( params32->pfx_size )
     };
 
     return export_cert_store( &params );

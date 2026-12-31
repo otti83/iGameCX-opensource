@@ -276,7 +276,13 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_CheckInterfaceSupport(IWineDXGIAda
     }
 
     if (adapter->factory->d12mt_native)
-        return DXGI_ERROR_UNSUPPORTED;
+    {
+        if (IsEqualGUID(guid, &IID_IDXGIDevice))
+            return DXGI_ERROR_UNSUPPORTED;
+        if (umd_version)
+            umd_version->QuadPart = 0;
+        return S_OK;
+    }
 
     adapter_id.driver_size = 0;
     adapter_id.description_size = 0;

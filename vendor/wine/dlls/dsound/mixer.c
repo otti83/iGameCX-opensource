@@ -845,6 +845,21 @@ static void resample(DWORD freq_adjust_num, DWORD freq_adjust_den, DWORD freq_ac
     }
 }
 
+static BOOL cp_buffer_reserve(DirectSoundDevice *device, DWORD len)
+{
+    float *buffer;
+
+    if (device->cp_buffer && len <= device->cp_buffer_len)
+        return TRUE;
+    if (!(buffer = realloc(device->cp_buffer, len))) {
+        ERR("no memory for %lu bytes, had %lu\n", len, device->cp_buffer_len);
+        return FALSE;
+    }
+    device->cp_buffer = buffer;
+    device->cp_buffer_len = len;
+    return TRUE;
+}
+
 static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *mix_buffer,
         UINT count, DWORD *freqAccNum)
 {
@@ -900,12 +915,9 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *
         return max_ipos;
     }
 
-    if (!dsb->device->cp_buffer) {
-        dsb->device->cp_buffer = malloc(len);
-        dsb->device->cp_buffer_len = len;
-    } else if (len > dsb->device->cp_buffer_len) {
-        dsb->device->cp_buffer = realloc(dsb->device->cp_buffer, len);
-        dsb->device->cp_buffer_len = len;
+    if (!cp_buffer_reserve(dsb->device, len)) {
+        dsb->input_tail_valid = FALSE;
+        return max_ipos;
     }
 
     intermediate = dsb->device->cp_buffer;
@@ -984,12 +996,9 @@ static UINT cp_fields_noresample(IDirectSoundBufferImpl *dsb, float *vols, float
         return count;
     }
 
-    if (!dsb->device->cp_buffer) {
-        dsb->device->cp_buffer = malloc(len);
-        dsb->device->cp_buffer_len = len;
-    } else if (len > dsb->device->cp_buffer_len) {
-        dsb->device->cp_buffer = realloc(dsb->device->cp_buffer, len);
-        dsb->device->cp_buffer_len = len;
+    if (!cp_buffer_reserve(dsb->device, len)) {
+        dsb->input_tail_valid = FALSE;
+        return count;
     }
 
     intermediate = dsb->device->cp_buffer;
@@ -1329,8 +1338,10 @@ static void DSOUND_PerformMix(DirectSoundDevice *device)
 DWORD CALLBACK DSOUND_mixthread(void *p)
 {
 	DirectSoundDevice *dev = p;
+	HMODULE module;
 
 	TRACE("(%p)\n", dev);
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)DSOUND_mixthread, &module);
 	SetThreadDescription(GetCurrentThread(), L"wine_dsound_mixer");
         _controlfp_s(NULL, _DN_FLUSH, _MCW_DN);
 
@@ -1348,5 +1359,6 @@ DWORD CALLBACK DSOUND_mixthread(void *p)
             DSOUND_PerformMix(dev);
             ReleaseSRWLockShared(&dev->buffer_list_lock);
         }
-	return 0;
+	SetEvent(dev->thread_done);
+	FreeLibraryAndExitThread(module, 0);
 }

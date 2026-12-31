@@ -36,6 +36,7 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "kbd.h"
+#include <pthread.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 WINE_DECLARE_DEBUG_CHANNEL(keyboard);
@@ -404,6 +405,121 @@ static const KBDTABLES kbdus_tables =
     .pVSCtoVK_E1 = (VSC_VK *)vsc_to_vk_e1,
     .fLocaleFlags = MAKELONG(0, KBD_VERSION),
 };
+
+static const VK_TO_WCHARS2 jp_vk_to_wchars2[] =
+{
+    {.VirtualKey = '1',           .wch = {'1', '!'}},
+    {.VirtualKey = '2',           .wch = {'2', '"'}},
+    {.VirtualKey = '3',           .wch = {'3', '#'}},
+    {.VirtualKey = '4',           .wch = {'4', '$'}},
+    {.VirtualKey = '5',           .wch = {'5', '%'}},
+    {.VirtualKey = '6',           .wch = {'6', '&'}},
+    {.VirtualKey = '7',           .wch = {'7', '\''}},
+    {.VirtualKey = '8',           .wch = {'8', '('}},
+    {.VirtualKey = '9',           .wch = {'9', ')'}},
+    {.VirtualKey = '0',           .wch = {'0', WCH_NONE}},
+    {.VirtualKey = VK_OEM_MINUS,  .wch = {'-', '='}},
+    {.VirtualKey = VK_OEM_PLUS,   .wch = {';', '+'}},
+    {.VirtualKey = VK_OEM_1,      .wch = {':', '*'}},
+    {.VirtualKey = VK_OEM_COMMA,  .wch = {',', '<'}},
+    {.VirtualKey = VK_OEM_PERIOD, .wch = {'.', '>'}},
+    {.VirtualKey = VK_OEM_2,      .wch = {'/', '?'}},
+    {.VirtualKey = VK_DECIMAL,    .wch = {'.', '.'}},
+    {.VirtualKey = VK_TAB,        .wch = {'\t', '\t'}},
+    {.VirtualKey = VK_ADD,        .wch = {'+', '+'}},
+    {.VirtualKey = VK_DIVIDE,     .wch = {'/', '/'}},
+    {.VirtualKey = VK_MULTIPLY,   .wch = {'*', '*'}},
+    {.VirtualKey = 'A',           .wch = {'a', 'A'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'B',           .wch = {'b', 'B'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'C',           .wch = {'c', 'C'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'D',           .wch = {'d', 'D'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'E',           .wch = {'e', 'E'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'F',           .wch = {'f', 'F'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'G',           .wch = {'g', 'G'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'H',           .wch = {'h', 'H'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'I',           .wch = {'i', 'I'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'J',           .wch = {'j', 'J'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'K',           .wch = {'k', 'K'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'L',           .wch = {'l', 'L'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'M',           .wch = {'m', 'M'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'N',           .wch = {'n', 'N'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'O',           .wch = {'o', 'O'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'P',           .wch = {'p', 'P'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'Q',           .wch = {'q', 'Q'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'R',           .wch = {'r', 'R'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'S',           .wch = {'s', 'S'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'T',           .wch = {'t', 'T'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'U',           .wch = {'u', 'U'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'V',           .wch = {'v', 'V'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'W',           .wch = {'w', 'W'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'X',           .wch = {'x', 'X'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'Y',           .wch = {'y', 'Y'}, .Attributes = CAPLOK},
+    {.VirtualKey = 'Z',           .wch = {'z', 'Z'}, .Attributes = CAPLOK},
+    {.VirtualKey = VK_SUBTRACT,   .wch = {'-', '-'}},
+    {0},
+};
+
+static const VK_TO_WCHARS3 jp_vk_to_wchars3[] =
+{
+    {.VirtualKey = VK_OEM_3,   .wch = {'@', '`', '\0'}},
+    {.VirtualKey = VK_OEM_7,   .wch = {'^', '~', '\x001e'}},
+    {.VirtualKey = VK_OEM_4,   .wch = {'[', '{', '\x001b'}},
+    {.VirtualKey = VK_OEM_6,   .wch = {']', '}', '\x001d'}},
+    {.VirtualKey = VK_OEM_5,   .wch = {'\\', '|', '\x001c'}},
+    {.VirtualKey = VK_OEM_102, .wch = {'\\', '_', '\x001c'}},
+    {.VirtualKey = VK_BACK,    .wch = {'\b', '\b', '\x007f'}},
+    {.VirtualKey = VK_ESCAPE,  .wch = {'\x001b', '\x001b', '\x001b'}},
+    {.VirtualKey = VK_RETURN,  .wch = {'\r', '\r', '\n'}},
+    {.VirtualKey = VK_SPACE,   .wch = {' ', ' ', ' '}},
+    {.VirtualKey = VK_CANCEL,  .wch = {'\x0003', '\x0003', '\x0003'}},
+    {0},
+};
+
+static const VK_TO_WCHAR_TABLE jp_vk_to_wchar_table[] =
+{
+    {.pVkToWchars = (VK_TO_WCHARS1 *)jp_vk_to_wchars3, .nModifications = 3, .cbSize = sizeof(jp_vk_to_wchars3[0])},
+    {.pVkToWchars = (VK_TO_WCHARS1 *)jp_vk_to_wchars2, .nModifications = 2, .cbSize = sizeof(jp_vk_to_wchars2[0])},
+    {.pVkToWchars = (VK_TO_WCHARS1 *)vk_to_wchars1, .nModifications = 1, .cbSize = sizeof(vk_to_wchars1[0])},
+    {0},
+};
+
+static USHORT jp_vsc_to_vk[ARRAY_SIZE(vsc_to_vk)];
+static KBDTABLES kbdjp_tables;
+
+static void init_kbdjp_tables(void)
+{
+    memcpy( jp_vsc_to_vk, vsc_to_vk, sizeof(vsc_to_vk) );
+    jp_vsc_to_vk[0x0d] = VK_OEM_7;
+    jp_vsc_to_vk[0x1a] = VK_OEM_3;
+    jp_vsc_to_vk[0x1b] = VK_OEM_4;
+    jp_vsc_to_vk[0x27] = VK_OEM_PLUS;
+    jp_vsc_to_vk[0x28] = VK_OEM_1;
+    jp_vsc_to_vk[0x29] = VK_KANJI;
+    jp_vsc_to_vk[0x2b] = VK_OEM_6;
+    jp_vsc_to_vk[0x70] = VK_DBE_HIRAGANA;
+    jp_vsc_to_vk[0x73] = VK_OEM_102;
+    jp_vsc_to_vk[0x79] = VK_CONVERT;
+    jp_vsc_to_vk[0x7b] = VK_NONCONVERT;
+    jp_vsc_to_vk[0x7d] = VK_OEM_5;
+    kbdjp_tables = kbdus_tables;
+    kbdjp_tables.pVkToWcharTable = (VK_TO_WCHAR_TABLE *)jp_vk_to_wchar_table;
+    kbdjp_tables.pusVSCtoVK = jp_vsc_to_vk;
+}
+
+static const KBDTABLES *default_kbd_tables( HKL layout )
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+    if (LOWORD(layout ? layout : NtUserGetKeyboardLayout( 0 )) != MAKELANGID( LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN ))
+        return &kbdus_tables;
+    pthread_once( &once, init_kbdjp_tables );
+    return &kbdjp_tables;
+}
+
+static BOOL is_default_kbd_tables( const KBDTABLES *tables )
+{
+    return tables == &kbdus_tables || tables == &kbdjp_tables;
+}
 
 static LONG clipping_cursor; /* clipping thread counter */
 static LONG enable_mouse_in_pointer = -1;
@@ -1220,9 +1336,9 @@ WORD WINAPI NtUserVkKeyScanEx( WCHAR chr, HKL layout )
 
     if ((ret = user_driver->pVkKeyScanEx( chr, layout )) != -256) return ret;
 
-    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
+    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = default_kbd_tables( layout );
     ret = kbd_tables_wchar_to_vkey( kbd_tables, chr );
-    if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
+    if (!is_default_kbd_tables( kbd_tables )) user_driver->pReleaseKbdTables( kbd_tables );
 
     TRACE_(keyboard)( "ret %04x\n", ret );
     return ret;
@@ -1243,7 +1359,7 @@ UINT WINAPI NtUserMapVirtualKeyEx( UINT code, UINT type, HKL layout )
 
     if ((ret = user_driver->pMapVirtualKeyEx( code, type, layout )) != -1) return ret;
 
-    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
+    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = default_kbd_tables( layout );
 
     switch (type)
     {
@@ -1307,7 +1423,7 @@ UINT WINAPI NtUserMapVirtualKeyEx( UINT code, UINT type, HKL layout )
         break;
     }
 
-    if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
+    if (!is_default_kbd_tables( kbd_tables )) user_driver->pReleaseKbdTables( kbd_tables );
 
     TRACE_(keyboard)( "returning 0x%04x\n", ret );
     return ret;
@@ -1326,14 +1442,14 @@ USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped )
 
     if ((vkey = user_driver->pMapVirtualKeyEx( scan, MAPVK_VSC_TO_VK_EX, layout )) != -1) goto done;
 
-    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
+    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = default_kbd_tables( layout );
 
     kbd_tables_init_vsc2vk( kbd_tables, vsc2vk );
     if (scan & 0xe000) scan -= 0xdf00;
     if (scan >= ARRAY_SIZE(vsc2vk)) vkey = 0;
     else vkey = vsc2vk[scan];
 
-    if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
+    if (!is_default_kbd_tables( kbd_tables )) user_driver->pReleaseKbdTables( kbd_tables );
 
     /* remap some scancodes as native does */
 done:
@@ -1362,7 +1478,7 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
     if (!buffer || !size) return 0;
     if ((len = user_driver->pGetKeyNameText( lparam, buffer, size )) >= 0) return len;
 
-    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
+    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = default_kbd_tables( layout );
 
     if (lparam & 0x2000000)
     {
@@ -1396,7 +1512,7 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
     }
     buffer[len] = 0;
 
-    if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
+    if (!is_default_kbd_tables( kbd_tables )) user_driver->pReleaseKbdTables( kbd_tables );
 
     TRACE_(keyboard)( "ret %d, str %s.\n", len, debugstr_w(buffer) );
     return len;
@@ -1421,7 +1537,7 @@ INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
         return len;
     }
 
-    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
+    if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = default_kbd_tables( layout );
     if (scan & 0x8000) str[0] = 0; /* key up */
     else str[0] = kbd_tables_vkey_to_wchar( kbd_tables, virt, state );
     if (size > 1) str[1] = 0;
@@ -1429,7 +1545,7 @@ INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
     if (str[0] != WCH_NONE) len = 1;
     else str[0] = len = 0;
 
-    if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
+    if (!is_default_kbd_tables( kbd_tables )) user_driver->pReleaseKbdTables( kbd_tables );
 
     TRACE_(keyboard)( "ret %d, str %s.\n", len, debugstr_wn(str, len) );
     return len;

@@ -24,6 +24,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "mfapi.h"
+#include "mfidl.h"
 #include "mfplay.h"
 #include "mferror.h"
 
@@ -96,6 +97,7 @@ struct media_player
     IMFPMediaItem *item;
     MFP_CREATION_OPTIONS options;
     MFP_MEDIAPLAYER_STATE state;
+    LONGLONG start_position;
     HWND event_window;
     HWND output_window;
     CRITICAL_SECTION cs;
@@ -1005,6 +1007,14 @@ static HRESULT WINAPI media_player_Play(IMFPMediaPlayer *iface)
     TRACE("%p.\n", iface);
 
     pos.vt = VT_EMPTY;
+    EnterCriticalSection(&player->cs);
+    if (player->start_position >= 0)
+    {
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = player->start_position;
+        player->start_position = -1;
+    }
+    LeaveCriticalSection(&player->cs);
     return IMFMediaSession_Start(player->session, &GUID_NULL, &pos);
 }
 
@@ -1035,9 +1045,42 @@ static HRESULT WINAPI media_player_FrameStep(IMFPMediaPlayer *iface)
 
 static HRESULT WINAPI media_player_SetPosition(IMFPMediaPlayer *iface, REFGUID postype, const PROPVARIANT *position)
 {
-    FIXME("%p, %s, %p.\n", iface, debugstr_guid(postype), position);
+    struct media_player *player = impl_from_IMFPMediaPlayer(iface);
+    HRESULT hr = S_OK;
 
-    return E_NOTIMPL;
+    TRACE("%p, %s, %p.\n", iface, debugstr_guid(postype), position);
+
+    if (!position)
+        return E_POINTER;
+    if (!IsEqualGUID(postype, &MFP_POSITIONTYPE_100NS) || (position->vt != VT_I8 && position->vt != VT_UI8)
+            || position->hVal.QuadPart < 0)
+        return E_INVALIDARG;
+
+    EnterCriticalSection(&player->cs);
+    if (player->state == MFP_MEDIAPLAYER_STATE_SHUTDOWN)
+        hr = MF_E_SHUTDOWN;
+    else if (!player->item)
+        hr = MF_E_INVALIDREQUEST;
+    else if (player->state == MFP_MEDIAPLAYER_STATE_STOPPED)
+        player->start_position = position->hVal.QuadPart;
+    else
+    {
+        PROPVARIANT pos;
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = position->hVal.QuadPart;
+        if (SUCCEEDED(hr = IMFMediaSession_Start(player->session, &GUID_NULL, &pos))
+                && player->state == MFP_MEDIAPLAYER_STATE_PAUSED)
+            hr = IMFMediaSession_Pause(player->session);
+    }
+    LeaveCriticalSection(&player->cs);
+
+    return hr;
+}
+
+static HRESULT media_player_get_volume(struct media_player *player, IMFSimpleAudioVolume **volume)
+{
+    return MFGetService((IUnknown *)player->session, &MR_POLICY_VOLUME_SERVICE, &IID_IMFSimpleAudioVolume,
+            (void **)volume);
 }
 
 static HRESULT WINAPI media_player_GetPosition(IMFPMediaPlayer *iface, REFGUID postype, PROPVARIANT *position)
@@ -1515,16 +1558,36 @@ static HRESULT WINAPI media_player_GetMediaItem(IMFPMediaPlayer *iface, IMFPMedi
 
 static HRESULT WINAPI media_player_GetVolume(IMFPMediaPlayer *iface, float *volume)
 {
-    FIXME("%p, %p.\n", iface, volume);
+    struct media_player *player = impl_from_IMFPMediaPlayer(iface);
+    IMFSimpleAudioVolume *service;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", iface);
+
+    if (!volume)
+        return E_POINTER;
+    if (SUCCEEDED(hr = media_player_get_volume(player, &service)))
+    {
+        hr = IMFSimpleAudioVolume_GetMasterVolume(service, volume);
+        IMFSimpleAudioVolume_Release(service);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI media_player_SetVolume(IMFPMediaPlayer *iface, float volume)
 {
-    FIXME("%p, %.8e.\n", iface, volume);
+    struct media_player *player = impl_from_IMFPMediaPlayer(iface);
+    IMFSimpleAudioVolume *service;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", iface);
+
+    if (SUCCEEDED(hr = media_player_get_volume(player, &service)))
+    {
+        hr = IMFSimpleAudioVolume_SetMasterVolume(service, volume);
+        IMFSimpleAudioVolume_Release(service);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI media_player_GetBalance(IMFPMediaPlayer *iface, float *balance)
@@ -1543,16 +1606,36 @@ static HRESULT WINAPI media_player_SetBalance(IMFPMediaPlayer *iface, float bala
 
 static HRESULT WINAPI media_player_GetMute(IMFPMediaPlayer *iface, BOOL *mute)
 {
-    FIXME("%p, %p.\n", iface, mute);
+    struct media_player *player = impl_from_IMFPMediaPlayer(iface);
+    IMFSimpleAudioVolume *service;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", iface);
+
+    if (!mute)
+        return E_POINTER;
+    if (SUCCEEDED(hr = media_player_get_volume(player, &service)))
+    {
+        hr = IMFSimpleAudioVolume_GetMute(service, mute);
+        IMFSimpleAudioVolume_Release(service);
+    }
+    return hr;
 }
 
 static HRESULT WINAPI media_player_SetMute(IMFPMediaPlayer *iface, BOOL mute)
 {
-    FIXME("%p, %d.\n", iface, mute);
+    struct media_player *player = impl_from_IMFPMediaPlayer(iface);
+    IMFSimpleAudioVolume *service;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("%p.\n", iface);
+
+    if (SUCCEEDED(hr = media_player_get_volume(player, &service)))
+    {
+        hr = IMFSimpleAudioVolume_SetMute(service, mute);
+        IMFSimpleAudioVolume_Release(service);
+    }
+    return hr;
 }
 
 static HRESULT media_player_get_display_control(const struct media_player *player,
@@ -2295,6 +2378,7 @@ HRESULT WINAPI MFPCreateMediaPlayer(const WCHAR *url, BOOL start_playback, MFP_C
     if (object->callback)
         IMFPMediaPlayerCallback_AddRef(object->callback);
     object->options = options;
+    object->start_position = -1;
     object->output_window = window;
     InitializeCriticalSection(&object->cs);
     if (FAILED(hr = CreatePropertyStore(&object->propstore)))

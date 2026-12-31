@@ -46,6 +46,15 @@ WINE_DECLARE_DEBUG_CHANNEL(fps);
 
 static const struct vulkan_driver_funcs *driver_funcs;
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+# include "wine/igx_fw.h"
+# include "wine/igx_slot_heap.h"
+# include "wine/igamecx_guest_ptr.h"
+# undef SONAME_LIBVULKAN
+# define SONAME_LIBVULKAN "@rpath/libMoltenVK.dylib"
+#endif
+
 static const UINT EXTERNAL_MEMORY_WIN32_BITS = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
                                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
                                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
@@ -107,12 +116,39 @@ struct instance
 
     struct rb_tree objects;
     pthread_rwlock_t objects_lock;
+
+    struct list devices;
+    struct list surfaces;
 };
 
 static struct instance *instance_from_handle( VkInstance handle )
 {
     struct vulkan_instance *object = vulkan_instance_from_handle( handle );
     return CONTAINING_RECORD( object, struct instance, obj );
+}
+
+struct device
+{
+    struct list entry;
+    struct list memories;
+    struct list swapchains;
+    struct vulkan_device obj;
+};
+
+static pthread_mutex_t children_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void add_child( struct list *list, struct list *entry )
+{
+    pthread_mutex_lock( &children_lock );
+    list_add_tail( list, entry );
+    pthread_mutex_unlock( &children_lock );
+}
+
+static void remove_child( struct list *entry )
+{
+    pthread_mutex_lock( &children_lock );
+    list_remove( entry );
+    pthread_mutex_unlock( &children_lock );
 }
 
 struct device_memory
@@ -129,6 +165,9 @@ struct device_memory
     D3DKMT_HANDLE mutex;
     VkSemaphore semaphore;
     UINT64 semaphore_value;
+
+    struct vulkan_device *device;
+    struct list entry;
 };
 
 static inline struct device_memory *device_memory_from_handle( VkDeviceMemory handle )
@@ -142,6 +181,7 @@ struct surface
     struct vulkan_surface obj;
     struct client_surface *client;
     HWND hwnd;
+    struct list entry;
 };
 
 static struct surface *surface_from_handle( VkSurfaceKHR handle )
@@ -155,6 +195,8 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
+    struct vulkan_device *device;
+    struct list entry;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -190,6 +232,53 @@ static struct fence *fence_from_handle( VkFence handle )
     struct vulkan_fence *obj = vulkan_fence_from_handle( handle );
     return CONTAINING_RECORD( obj, struct fence, obj );
 }
+
+#ifdef __APPLE__
+static void retire_swapchain( void *ptr )
+{
+    struct swapchain *swapchain = ptr;
+    struct vulkan_device *device = swapchain->device;
+
+    device->p_vkDeviceWaitIdle( device->host.device );
+    device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+}
+
+static void retire_memory( void *ptr )
+{
+    struct device_memory *memory = ptr;
+    struct vulkan_device *device = memory->device;
+
+    device->p_vkDeviceWaitIdle( device->host.device );
+    device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
+}
+
+static void retire_surface( void *ptr )
+{
+    struct surface *surface = ptr;
+
+    surface->obj.instance->p_vkDestroySurfaceKHR( surface->obj.instance->host.instance, surface->obj.host.surface, NULL );
+}
+
+static void retire_device( void *ptr )
+{
+    struct vulkan_device *device = ptr;
+
+    device->p_vkDeviceWaitIdle( device->host.device );
+    device->p_vkDestroyDevice( device->host.device, NULL );
+}
+
+static void retire_instance( void *ptr )
+{
+    struct vulkan_instance *instance = ptr;
+
+    instance->p_vkDestroyInstance( instance->host.instance, NULL );
+}
+# define vk_own(obj, kind, release) igx_slot_own( (obj), (kind), (release) )
+# define vk_disown(obj) igx_slot_disown( (uint64_t)(uintptr_t)(obj) )
+#else
+# define vk_own(obj, kind, release) do {} while (0)
+# define vk_disown(obj) do {} while (0)
+#endif
 
 static VkResult allocate_external_host_memory( struct vulkan_device *device, VkMemoryAllocateInfo *alloc_info, uint32_t mem_flags,
                                                VkImportMemoryHostPointerInfoEXT *import_info )
@@ -607,6 +696,8 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     instance->obj.extensions = client_instance->extensions;
     list_init( &instance->utils_messengers );
     list_init( &instance->report_callbacks );
+    list_init( &instance->devices );
+    list_init( &instance->surfaces );
 
     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
     if ((res = p_vkCreateInstance( create_info, NULL /* allocator */, &host_instance ))) goto failed;
@@ -652,6 +743,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
         vulkan_instance_insert_object( &instance->obj, &physical_device->obj );
     }
     vulkan_instance_insert_object( &instance->obj, &instance->obj.obj );
+    vk_own( &instance->obj, IGX_SLOT_PARENT, retire_instance );
 
 failed:
     if (res)
@@ -666,12 +758,32 @@ failed:
     return res;
 }
 
+static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCallbacks *allocator );
+static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR client_surface, const VkAllocationCallbacks *allocator );
+static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, const VkAllocationCallbacks *allocator );
+static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_memory, const VkAllocationCallbacks *allocator );
+
 static void win32u_vkDestroyInstance( VkInstance client_instance, const VkAllocationCallbacks *allocator )
 {
     struct instance *instance = instance_from_handle( client_instance );
+    struct list *ptr;
 
     if (!instance) return;
 
+    while ((ptr = list_head( &instance->devices )))
+    {
+        struct device *device = LIST_ENTRY( ptr, struct device, entry );
+        WARN( "device %p was not destroyed\n", device );
+        win32u_vkDestroyDevice( device->obj.client.device, NULL );
+    }
+    while ((ptr = list_head( &instance->surfaces )))
+    {
+        struct surface *surface = LIST_ENTRY( ptr, struct surface, entry );
+        WARN( "surface %p was not destroyed\n", surface );
+        win32u_vkDestroySurfaceKHR( client_instance, surface->obj.client.surface, NULL );
+    }
+
+    vk_disown( &instance->obj );
     instance->obj.p_vkDestroyInstance( instance->obj.host.instance, NULL /* allocator */ );
     for (int i = 0; i < instance->obj.physical_device_count; i++)
         vulkan_instance_remove_object( &instance->obj, &instance->obj.physical_devices[i].obj );
@@ -788,6 +900,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     struct vulkan_instance *instance = physical_device->instance;
     VkDevice host_device, client_device = *client_device_ptr;
     struct vulkan_device *device;
+    struct device *impl;
     unsigned int queue_count, i;
     struct mempool pool = {0};
     VkResult res;
@@ -804,7 +917,10 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     /* We need to cache all queues within the device as each requires wrapping since queues are dispatchable objects. */
     for (queue_count = 0, i = 0; i < create_info->queueCreateInfoCount; i++) queue_count += create_info->pQueueCreateInfos[i].queueCount;
 
-    if (!(device = calloc( 1, offsetof(struct vulkan_device, queues[queue_count]) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!(impl = calloc( 1, offsetof(struct device, obj.queues[queue_count]) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    list_init( &impl->memories );
+    list_init( &impl->swapchains );
+    device = &impl->obj;
     device->extensions = client_device->extensions;
 
     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
@@ -825,12 +941,14 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     for (struct vulkan_queue *queue = device->queues; queue < device->queues + device->queue_count; queue++)
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
+    add_child( &CONTAINING_RECORD( instance, struct instance, obj )->devices, &impl->entry );
+    vk_own( device, IGX_SLOT_DEVICE, retire_device );
 
 failed:
     if (res)
     {
         WARN( "Failed to create device, res %d\n", res );
-        free( device );
+        free( impl );
     }
     mem_free( &pool );
     return res;
@@ -840,16 +958,33 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
 {
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
     struct vulkan_instance *instance = device->physical_device->instance;
+    struct device *impl = CONTAINING_RECORD( device, struct device, obj );
+    struct list *ptr;
     unsigned int i;
 
     if (!device) return;
 
+    while ((ptr = list_head( &impl->swapchains )))
+    {
+        struct swapchain *swapchain = LIST_ENTRY( ptr, struct swapchain, entry );
+        WARN( "swapchain %p was not destroyed\n", swapchain );
+        win32u_vkDestroySwapchainKHR( client_device, swapchain->obj.client.swapchain, NULL );
+    }
+    while ((ptr = list_head( &impl->memories )))
+    {
+        struct device_memory *memory = LIST_ENTRY( ptr, struct device_memory, entry );
+        WARN( "memory %p was not freed\n", memory );
+        win32u_vkFreeMemory( client_device, memory->obj.client.device_memory, NULL );
+    }
+
+    vk_disown( device );
+    remove_child( &impl->entry );
     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
     for (i = 0; i < device->queue_count; i++)
         instance->p_remove_object( instance, &device->queues[i].obj );
     instance->p_remove_object( instance, &device->obj );
 
-    free( device );
+    free( impl );
 }
 
 static VkQueue device_find_queue( VkDevice client_device, const VkDeviceQueueInfo2 *info )
@@ -934,7 +1069,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
     struct vulkan_physical_device *physical_device = device->physical_device;
     struct vulkan_instance *instance = device->physical_device->instance;
-    VkImportMemoryHostPointerInfoEXT host_pointer_info, *pointer_info = NULL;
+    VkImportMemoryHostPointerInfoEXT host_pointer_info = {0}, *pointer_info = NULL;
     VkExportMemoryWin32HandleInfoKHR export_win32 = {.dwAccess = GENERIC_ALL};
     VkImportMemoryWin32HandleInfoKHR *import_win32 = NULL;
     VkDeviceMemory host_device_memory = VK_NULL_HANDLE;
@@ -986,6 +1121,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
         (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )))
         return res;
+    if (host_pointer_info.sType) mapping = host_pointer_info.pHostPointer;
 
     if (!(memory = calloc( 1, sizeof(*memory) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -1080,7 +1216,10 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     vulkan_object_init( &memory->obj.obj, host_device_memory );
     memory->size = alloc_info->allocationSize;
     memory->vm_map = mapping;
+    memory->device = device;
     instance->p_insert_object( instance, &memory->obj.obj );
+    add_child( &CONTAINING_RECORD( device, struct device, obj )->memories, &memory->entry );
+    vk_own( memory, IGX_SLOT_OBJECT, retire_memory );
 
     *ret = memory->obj.client.device_memory;
     return VK_SUCCESS;
@@ -1092,6 +1231,11 @@ failed:
     d3dkmt_destroy_resource( memory->local );
     d3dkmt_destroy_mutex( memory->mutex );
     d3dkmt_destroy_sync( memory->sync );
+    if (mapping)
+    {
+        SIZE_T alloc_size = 0;
+        NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
+    }
     free( memory );
     return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
@@ -1117,6 +1261,8 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
         device->p_vkUnmapMemory2KHR( device->host.device, &info );
     }
 
+    vk_disown( memory );
+    remove_child( &memory->entry );
     device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
     instance->p_remove_object( instance, &memory->obj.obj );
 
@@ -1243,7 +1389,12 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
     }
 
 #ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && (UINT_PTR)*data >> 32)
+    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS &&
+#ifdef __APPLE__
+        ((UINT_PTR)*data - igamecx_guest_base32()) >> 32)
+#else
+        (UINT_PTR)*data >> 32)
+#endif
     {
         FIXME( "returned mapping %p does not fit 32-bit pointer\n", *data );
         device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );
@@ -1592,7 +1743,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
     if (!(surface = calloc( 1, sizeof(*surface) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     /* Windows allows surfaces to be created with no HWND, they return VK_ERROR_SURFACE_LOST_KHR later */
-    if (!(surface->hwnd = create_info->hwnd))
+    if (!(surface->hwnd = UlongToHandle( HandleToULong( create_info->hwnd ) )))
     {
         static const WCHAR staticW[] = {'s','t','a','t','i','c',0};
         UNICODE_STRING static_us = RTL_CONSTANT_STRING( staticW );
@@ -1620,6 +1771,8 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
     vulkan_object_init( &surface->obj.obj, host_surface );
     surface->obj.instance = instance;
     instance->p_insert_object( instance, &surface->obj.obj );
+    add_child( &CONTAINING_RECORD( instance, struct instance, obj )->surfaces, &surface->entry );
+    vk_own( surface, IGX_SLOT_OBJECT, retire_surface );
 
     if (dummy) NtUserDestroyWindow( dummy );
 
@@ -1638,7 +1791,10 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     TRACE( "instance %p, handle 0x%s, allocator %p\n", instance, wine_dbgstr_longlong( client_surface ), allocator );
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
 
+    vk_disown( surface );
+    remove_child( &surface->entry );
     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
+    if (driver_funcs->p_vulkan_surface_destroy) driver_funcs->p_vulkan_surface_destroy( surface->client );
     use_window_client_surface( surface->client, FALSE );
     client_surface_release( surface->client );
 
@@ -1984,7 +2140,10 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
     swapchain->extents = create_info->imageExtent;
+    swapchain->device = device;
     instance->p_insert_object( instance, &swapchain->obj.obj );
+    add_child( &CONTAINING_RECORD( device, struct device, obj )->swapchains, &swapchain->entry );
+    vk_own( swapchain, IGX_SLOT_SWAPCHAIN, retire_swapchain );
 
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;
@@ -2000,6 +2159,8 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+    vk_disown( swapchain );
+    remove_child( &swapchain->entry );
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
     instance->p_remove_object( instance, &swapchain->obj.obj );
 
@@ -3176,8 +3337,15 @@ static void lazydrv_map_device_extensions( struct vulkan_device_extensions *exte
     return driver_funcs->p_map_device_extensions( extensions );
 }
 
+static void lazydrv_vulkan_surface_destroy( struct client_surface *client )
+{
+    vulkan_driver_load();
+    if (driver_funcs->p_vulkan_surface_destroy) driver_funcs->p_vulkan_surface_destroy( client );
+}
+
 static const struct vulkan_driver_funcs lazydrv_funcs =
 {
+    .p_vulkan_surface_destroy = lazydrv_vulkan_surface_destroy,
     .p_vulkan_surface_create = lazydrv_vulkan_surface_create,
     .p_get_physical_device_presentation_support = lazydrv_get_physical_device_presentation_support,
     .p_map_instance_extensions = lazydrv_map_instance_extensions,
@@ -3192,7 +3360,14 @@ static void vulkan_init_once(void)
     VkResult res;
 
 #ifdef SONAME_LIBVULKAN
+# if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    (setenv)( "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0 );
+# endif
+# ifdef __APPLE__
+    vulkan_handle = igx_dlopen( SONAME_LIBVULKAN, RTLD_NOW );
+# else
     vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
+# endif
     if (!vulkan_handle)
     {
         const char *err = dlerror();

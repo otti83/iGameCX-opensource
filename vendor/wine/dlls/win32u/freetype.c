@@ -1452,6 +1452,10 @@ static void load_mac_fonts(void)
         return;
     }
 
+#if TARGET_OS_SIMULATOR
+    if (!getenv( "IGAMECX_MAC_FONTS" )) return;
+#endif
+
     CFDictionaryRef options;
     CTFontCollectionRef col;
     CFArrayRef descs;

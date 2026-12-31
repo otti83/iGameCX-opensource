@@ -126,6 +126,12 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEX
 
     dispatch->FunctionEntry = RtlLookupFunctionEntry( pc, &dispatch->ImageBase, dispatch->HistoryTable );
 
+    if (!dispatch->FunctionEntry && dispatch->ControlPcIsUnwound && context->Pc == context->Lr)
+    {
+        WARN( "no exception data for the caller %p\n", (void *)context->Pc );
+        return STATUS_UNHANDLED_EXCEPTION;
+    }
+
     if (RtlVirtualUnwind2( type, dispatch->ImageBase, pc, dispatch->FunctionEntry, context,
                            NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
                            NULL, NULL, NULL, &dispatch->LanguageHandler, 0 ))
@@ -224,10 +230,6 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     NTSTATUS status;
     ULONG_PTR frame;
     DWORD res;
-#ifdef __APPLE__
-    ULONG64 igx_prev_sp = 0;
-    int igx_sp_stagnation = 0;
-#endif
 
     context = *orig_context;
     dispatch.TargetPc      = 0;
@@ -242,27 +244,6 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
-#ifdef __APPLE__
-        if (context.Pc == 0)
-        {
-            ERR( "iGameCX F10: SEH frame Pc=0, breaking unwind\n" );
-            break;
-        }
-        if (context.Sp == igx_prev_sp)
-        {
-            if (++igx_sp_stagnation >= 4)
-            {
-                ERR( "iGameCX F10: SEH frame Sp stagnation (sp=%I64x), breaking unwind\n",
-                     (unsigned long long)context.Sp );
-                break;
-            }
-        }
-        else
-        {
-            igx_prev_sp = context.Sp;
-            igx_sp_stagnation = 0;
-        }
-#endif
 
         if (!is_valid_frame( dispatch.EstablisherFrame ))
         {

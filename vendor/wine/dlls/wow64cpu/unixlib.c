@@ -77,6 +77,7 @@ typedef struct
 static int (*p_fex_take_fault32)( igamecx_fex_thread_t *, igx_fault32 * );
 
 extern void igamecx_wow64_set_fex_thread( void *th );
+extern const volatile UINT *igamecx_syscall_frame_restore_flags(void);
 
 static igamecx_fex_ctx_t *fex_ctx;
 static UINT64 guest_base;
@@ -89,7 +90,6 @@ static ULONG  bop_syscall, bop_unixcall;
 
 static __thread igamecx_fex_thread_t *cur_thread;
 static igamecx_fex_thread_t *g_watch_thread;
-static __thread ULONG64 next_event_id;
 
 #define LOADSYM(v,n) do { \
         *(void **)&(v) = dlsym( RTLD_DEFAULT, (n) ); \
@@ -170,6 +170,10 @@ static void loader_coord_first_fault( const igx_state32 *st )
 }
 #endif
 
+static void (*p_fex_set_stop32)( UINT32, UINT32 );
+static int (*p_fex_get_stop32)( igamecx_fex_thread_t *, UINT32 * );
+static int (*p_fex_resume32)( igamecx_fex_thread_t *, const UINT32 * );
+static BOOL direct_unix_calls;
 static int (*p_fex_get_ymm_high)( igamecx_fex_thread_t *, UINT64 * );
 static int (*p_fex_set_ymm_high)( igamecx_fex_thread_t *, const UINT64 * );
 
@@ -191,6 +195,9 @@ static NTSTATUS wow64cpu_process_init( void *args )
     LOADSYM( p_fex_set_state32,        "igamecx_fex_set_state32" );
     *(void **)&p_fex_get_ymm_high = dlsym( RTLD_DEFAULT, "igamecx_fex_get_ymm_high" );
     *(void **)&p_fex_set_ymm_high = dlsym( RTLD_DEFAULT, "igamecx_fex_set_ymm_high" );
+    *(void **)&p_fex_set_stop32 = dlsym( RTLD_DEFAULT, "igamecx_fex_set_stop32" );
+    *(void **)&p_fex_get_stop32 = dlsym( RTLD_DEFAULT, "igamecx_fex_get_stop32" );
+    *(void **)&p_fex_resume32   = dlsym( RTLD_DEFAULT, "igamecx_fex_resume32" );
     LOADSYM( p_fex_set_rip,            "igamecx_fex_set_rip" );
     p_fex_dump_state = dlsym( RTLD_DEFAULT, "igamecx_fex_dump_current_guest_state" );
     LOADSYM( p_fex_set_guest_base,     "igamecx_fex_set_guest_base" );
@@ -207,6 +214,8 @@ static NTSTATUS wow64cpu_process_init( void *args )
         *(void **)&p_callback_run_boundary = dlsym( RTLD_DEFAULT, "igamecx_callback_run_boundary" );
         *(void **)&p_exception_copy_v2 = dlsym( RTLD_DEFAULT, "igamecx_exception_copy_v2" );
     }
+    env = getenv( "IGAMECX_WOW64_DIRECT_UNIX" );
+    direct_unix_calls = !(env && env[0] == '0');
     env = getenv( "IGAMECX_LOADER_DEP_DIAG" );
     dbg_loader_coord = env && env[0] == '1' && !env[1];
 
@@ -240,6 +249,7 @@ static NTSTATUS wow64cpu_process_init( void *args )
 
     bop_syscall  = p->bop_syscall;
     bop_unixcall = p->bop_unixcall;
+    if (p_fex_set_stop32) p_fex_set_stop32( bop_syscall, bop_unixcall );
     p_fex_register_exec_range( fex_ctx, guest_base + 0x10000, 0x100000000ull - 0x10000, 0 );
 
     p->guest_base = guest_base;
@@ -307,13 +317,13 @@ static void *watchdog_thread( void *arg )
     return NULL;
 }
 
-static void arm_resume( struct igx_wow64_run *p, ULONG event,
-                        const igx_state32 *stop, ULONG resume_eip, ULONG resume_esp )
+static void arm_resume( struct igx_wow64_run *p, ULONG event, ULONG64 event_id,
+                        ULONG stop_eip, ULONG stop_esp, ULONG resume_eip, ULONG resume_esp )
 {
     p->event = event;
-    p->event_id = ++next_event_id;
-    p->stop_eip = stop->eip;
-    p->stop_esp = stop->esp;
+    p->event_id = event_id;
+    p->stop_eip = stop_eip;
+    p->stop_esp = stop_esp;
     p->resume_eip = resume_eip;
     p->resume_esp = resume_esp;
 }
@@ -328,15 +338,15 @@ static int DECLSPEC_NOINLINE callback_traced_fex_run( igamecx_fex_thread_t *thre
     return result;
 }
 
-static NTSTATUS wow64cpu_run( void *args )
+static NTSTATUS run_guest( struct igx_wow64_run *p, igamecx_fex_thread_t *thread )
 {
-    struct igx_wow64_run *p = args;
     igx_state32 st;
+    UINT32 stop[3];
     ULONG in_event = p->event;
     ULONG64 in_event_id = p->event_id;
+    static ULONG64 last_event_id;
+    ULONG64 event_id = dbg_callback_boundary ? __atomic_add_fetch( &last_event_id, 1, __ATOMIC_RELAXED ) : 1;
     int rc;
-
-    if (!cur_thread) return STATUS_INVALID_DEVICE_STATE;
 
     if (dbg_callback_boundary && in_event == IGX_EVENT_SYSCALL && p->syscall_nr == 5)
     {
@@ -358,22 +368,27 @@ static NTSTATUS wow64cpu_run( void *args )
 
     if (in_event == IGX_EVENT_SYSCALL || in_event == IGX_EVENT_UNIXCALL)
     {
-        if (!p_fex_get_state32( cur_thread, &st )) return STATUS_UNSUCCESSFUL;
-        if (in_event_id && st.eip == p->stop_eip && st.esp == p->stop_esp)
+        BOOL applied;
+
+        if (p_fex_resume32)
         {
-            st.eax = (UINT32)p->result;
-            st.esp = p->resume_esp;
-            st.eip = p->resume_eip;
-            p_fex_set_state32( cur_thread, &st );
+            const UINT32 to[5] = { p->stop_eip, p->stop_esp, p->resume_eip, p->resume_esp, (UINT32)p->result };
+            applied = in_event_id && p_fex_resume32( thread, to );
         }
         else
         {
-            TRACE( "iGameCX: discarding stale resume for event %llu; guest is at "
-                   "%#lx/%#lx, stopped at %#lx/%#lx -- the service installed its own context\n",
-                   (unsigned long long)in_event_id,
-                   (unsigned long)st.eip, (unsigned long)st.esp,
-                   (unsigned long)p->stop_eip, (unsigned long)p->stop_esp );
+            if (!p_fex_get_state32( thread, &st )) return STATUS_UNSUCCESSFUL;
+            if ((applied = in_event_id && st.eip == p->stop_eip && st.esp == p->stop_esp))
+            {
+                st.eax = (UINT32)p->result;
+                st.esp = p->resume_esp;
+                st.eip = p->resume_eip;
+                p_fex_set_state32( thread, &st );
+            }
         }
+        if (!applied)
+            TRACE( "iGameCX: discarding stale resume for event %llu; the guest left %#lx/%#lx -- the service installed its own context\n",
+                   (unsigned long long)in_event_id, (unsigned long)p->stop_eip, (unsigned long)p->stop_esp );
     }
 
     p->event_id = 0;
@@ -389,12 +404,12 @@ static NTSTATUS wow64cpu_run( void *args )
     if (dbg_boptest)
     {
         igx_state32 b;
-        if (p_fex_get_state32( cur_thread, &b ))
+        if (p_fex_get_state32( thread, &b ))
         {
             fprintf( stderr, "[iGameCX P6-155] BOPTEST: eip %#lx -> BOP %#lx\n",
                      (unsigned long)b.eip, (unsigned long)bop_syscall );
             b.eip = bop_syscall;
-            p_fex_set_state32( cur_thread, &b );
+            p_fex_set_state32( thread, &b );
         }
     }
 
@@ -405,7 +420,7 @@ static NTSTATUS wow64cpu_run( void *args )
         {
             igx_state32 e;
             done = 1;
-            if (p_fex_get_state32( cur_thread, &e ))
+            if (p_fex_get_state32( thread, &e ))
             {
 #ifdef IGX_HAVE_MACH_VM
                 mach_vm_address_t a = (mach_vm_address_t)(ULONG_PTR)g2h( e.eip );
@@ -429,11 +444,18 @@ static NTSTATUS wow64cpu_run( void *args )
         }
     }
 
-    rc = p_callback_run_boundary ? callback_traced_fex_run( cur_thread ) : p_fex_run( cur_thread );
-    if (!p_fex_get_state32( cur_thread, &st )) return STATUS_UNSUCCESSFUL;
+    rc = p_callback_run_boundary ? callback_traced_fex_run( thread ) : p_fex_run( thread );
+    if (!p_fex_get_stop32 || !p_fex_get_stop32( thread, stop ) || rc < 0 || dbg_watchdog ||
+        (stop[0] != bop_syscall && stop[0] != bop_syscall + 1 && stop[0] != bop_unixcall && stop[0] != bop_unixcall + 1))
+    {
+        if (!p_fex_get_state32( thread, &st )) return STATUS_UNSUCCESSFUL;
+        stop[0] = st.eip;
+        stop[1] = st.esp;
+        stop[2] = st.eax;
+    }
 
-    p->eip = st.eip;
-    p->esp = st.esp;
+    p->eip = stop[0];
+    p->esp = stop[1];
 
     {
         static int traced;
@@ -446,8 +468,8 @@ static NTSTATUS wow64cpu_run( void *args )
         }
     }
 
-    if (rc < 0 || (st.eip != bop_syscall && st.eip != bop_syscall + 1 &&
-                   st.eip != bop_unixcall && st.eip != bop_unixcall + 1))
+    if (rc < 0 || (stop[0] != bop_syscall && stop[0] != bop_syscall + 1 &&
+                   stop[0] != bop_unixcall && stop[0] != bop_unixcall + 1))
     {
         static int dumped;
         if (dumped < 4 && dbg_watchdog)
@@ -469,20 +491,20 @@ static NTSTATUS wow64cpu_run( void *args )
     if (rc < 0)
     {
         p->event = IGX_EVENT_FAULT;
-        p->fault_addr = st.eip;
+        p->fault_addr = stop[0];
         p->fault_access = 8;
         p->fault_code = STATUS_ACCESS_VIOLATION;
         p->fault_nparams = 2;
         return STATUS_SUCCESS;
     }
 
-    if (st.eip == bop_syscall || st.eip == bop_syscall + 1)
+    if (stop[0] == bop_syscall || stop[0] == bop_syscall + 1)
     {
-        const UINT32 *stack = g2h( st.esp );
+        const UINT32 *stack = g2h( stop[1] );
         if (!stack) { p->event = IGX_EVENT_FAULT; p->fault_code = STATUS_ACCESS_VIOLATION; return STATUS_SUCCESS; }
-        arm_resume( p, IGX_EVENT_SYSCALL, &st, stack[0], st.esp + 4 );
-        p->syscall_nr = st.eax;
-        p->args = (ULONG64)(ULONG_PTR)g2h( st.esp + 8 );
+        arm_resume( p, IGX_EVENT_SYSCALL, event_id, stop[0], stop[1], stack[0], stop[1] + 4 );
+        p->syscall_nr = stop[2];
+        p->args = (ULONG64)(ULONG_PTR)g2h( stop[1] + 8 );
 
         if (dbg_callback_boundary && p->syscall_nr == 5)
         {
@@ -501,11 +523,11 @@ static NTSTATUS wow64cpu_run( void *args )
             }
         }
     }
-    else if (st.eip == bop_unixcall || st.eip == bop_unixcall + 1)
+    else if (stop[0] == bop_unixcall || stop[0] == bop_unixcall + 1)
     {
-        const UINT32 *stack = g2h( st.esp );
+        const UINT32 *stack = g2h( stop[1] );
         if (!stack) { p->event = IGX_EVENT_FAULT; p->fault_code = STATUS_ACCESS_VIOLATION; return STATUS_SUCCESS; }
-        arm_resume( p, IGX_EVENT_UNIXCALL, &st, stack[0], st.esp + 4 + 16 );
+        arm_resume( p, IGX_EVENT_UNIXCALL, event_id, stop[0], stop[1], stack[0], stop[1] + 4 + 16 );
         p->unix_handle = ((ULONG64)stack[2] << 32) | stack[1];
         p->unix_id     = stack[3];
         p->unix_args   = (ULONG64)(ULONG_PTR)g2h( stack[4] );
@@ -523,7 +545,7 @@ static NTSTATUS wow64cpu_run( void *args )
         }
         igx_fault32 f;
         memset( &f, 0, sizeof(f) );
-        if (p_fex_take_fault32( cur_thread, &f ) && f.valid)
+        if (p_fex_take_fault32( thread, &f ) && f.valid)
         {
             loader_coord_first_fault( &st );
             p->event = IGX_EVENT_FAULT;
@@ -542,6 +564,28 @@ static NTSTATUS wow64cpu_run( void *args )
         else p->event = IGX_EVENT_EXIT;
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS wow64cpu_run( void *args )
+{
+    struct igx_wow64_run *p = args;
+    igamecx_fex_thread_t *thread = cur_thread;
+    const volatile UINT *restore_flags;
+    NTSTATUS status;
+
+    if (!thread) return STATUS_INVALID_DEVICE_STATE;
+    p->direct = 0;
+    if (!direct_unix_calls) return run_guest( p, thread );
+    restore_flags = igamecx_syscall_frame_restore_flags();
+    while (!(status = run_guest( p, thread )) && p->event == IGX_EVENT_UNIXCALL)
+    {
+        p->direct = IGX_DIRECT_RUNNING;
+        p->result = ((const unixlib_entry_t *)(ULONG_PTR)p->unix_handle)[p->unix_id]( (void *)(ULONG_PTR)p->unix_args );
+        p->direct = IGX_DIRECT_DONE;
+        if (*restore_flags || cur_thread != thread) return STATUS_SUCCESS;
+        p->direct = 0;
+    }
+    return status;
 }
 
 static NTSTATUS wow64cpu_get_context( void *args )

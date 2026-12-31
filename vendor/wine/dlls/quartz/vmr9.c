@@ -98,6 +98,7 @@ struct quartz_vmr
     IDirect3DSurface9 **surfaces;
     DWORD num_surfaces;
     DWORD cur_surface;
+    IDirect3DSurface9 *shown;
     DWORD_PTR cookie;
 
     HWND clipping_window;
@@ -334,6 +335,7 @@ static HRESULT vmr_render(struct strmbase_renderer *iface, IMediaSample *sample)
     }
 
     IDirect3DSurface9_UnlockRect(info.lpSurf);
+    filter->shown = info.lpSurf;
 
     return IVMRImagePresenter9_PresentImage(filter->presenter, filter->cookie, &info);
 }
@@ -361,6 +363,15 @@ static HRESULT initialize_device(struct quartz_vmr *filter, VMR9AllocationInfo *
         WARN("Failed to initialize device (flags %#lx), hr %#lx.\n", info->dwFlags, hr);
         return hr;
     }
+
+    if (count > filter->num_surfaces)
+    {
+        IDirect3DSurface9 **surfaces = realloc(filter->surfaces, count * sizeof(*surfaces));
+
+        if (!surfaces) return E_OUTOFMEMORY;
+        filter->surfaces = surfaces;
+    }
+    filter->num_surfaces = count ? count : 1;
 
     for (i = 0; i < count; ++i)
     {
@@ -509,6 +520,7 @@ static void deallocate_surfaces(struct quartz_vmr *filter)
 
     if (filter->mode && filter->allocator && filter->presenter)
     {
+        filter->shown = NULL;
         for (i = 0; i < filter->num_surfaces; ++i)
             IDirect3DSurface9_Release(filter->surfaces[i]);
         free(filter->surfaces);
@@ -1200,13 +1212,16 @@ static HRESULT WINAPI VMR9WindowlessControl_GetNativeVideoSize(IVMRWindowlessCon
         LONG *width, LONG *height, LONG *aspect_width, LONG *aspect_height)
 {
     struct quartz_vmr *filter = impl_from_IVMRWindowlessControl9(iface);
-    const BITMAPINFOHEADER *bmiheader = get_filter_bitmap_header(filter);
+    const BITMAPINFOHEADER *bmiheader;
 
     TRACE("filter %p, width %p, height %p, aspect_width %p, aspect_height %p.\n",
             filter, width, height, aspect_width, aspect_height);
 
     if (!width || !height)
         return E_POINTER;
+    if (!filter->renderer.sink.pin.peer)
+        return VFW_E_NOT_CONNECTED;
+    bmiheader = get_filter_bitmap_header(filter);
 
     *width = bmiheader->biWidth;
     *height = bmiheader->biHeight;
@@ -1363,8 +1378,48 @@ static HRESULT WINAPI VMR9WindowlessControl_GetCurrentImage(IVMRWindowlessContro
 {
     struct quartz_vmr *This = impl_from_IVMRWindowlessControl9(iface);
 
-    FIXME("(%p/%p)->(...) stub\n", iface, This);
-    return E_NOTIMPL;
+    D3DLOCKED_RECT locked;
+    BITMAPINFOHEADER header;
+    D3DSURFACE_DESC desc;
+    DWORD layout;
+    HRESULT hr;
+    BYTE *image;
+
+    TRACE("filter %p, dib %p.\n", This, dib);
+
+    if (!dib)
+        return E_POINTER;
+    *dib = NULL;
+
+    EnterCriticalSection(&This->renderer.filter.stream_cs);
+    if (!This->shown)
+        hr = VFW_E_WRONG_STATE;
+    else if (SUCCEEDED(hr = IDirect3DSurface9_GetDesc(This->shown, &desc))
+            && SUCCEEDED(hr = IDirect3DSurface9_LockRect(This->shown, &locked, NULL, D3DLOCK_READONLY)))
+    {
+        const BITMAPINFOHEADER *video = get_filter_bitmap_header(This);
+        unsigned int width = video->biWidth, height = abs(video->biHeight);
+
+        layout = desc.Format == D3DFMT_X8R8G8B8 || desc.Format == D3DFMT_A8R8G8B8 ? 32
+                : desc.Format == D3DFMT_R8G8B8 ? 24 : desc.Format == D3DFMT_R5G6B5 ? 16
+                : desc.Format == D3DFMT_X1R5G5B5 ? 15 : desc.Format;
+        width = min(width, desc.Width);
+        height = min(height, desc.Height);
+        quartz_surface_to_dib(NULL, 0, layout, width, height, desc.Height, &header, NULL);
+        if (!(image = CoTaskMemAlloc(sizeof(header) + header.biSizeImage)))
+            hr = E_OUTOFMEMORY;
+        else if (SUCCEEDED(hr = quartz_surface_to_dib(locked.pBits, locked.Pitch, layout, width, height, desc.Height,
+                &header, image + sizeof(header))))
+        {
+            memcpy(image, &header, sizeof(header));
+            *dib = image;
+        }
+        else
+            CoTaskMemFree(image);
+        IDirect3DSurface9_UnlockRect(This->shown);
+    }
+    LeaveCriticalSection(&This->renderer.filter.stream_cs);
+    return hr;
 }
 
 static HRESULT WINAPI VMR9WindowlessControl_SetBorderColor(IVMRWindowlessControl9 *iface, COLORREF color)
@@ -2245,6 +2300,8 @@ static ULONG WINAPI VMR9_ImagePresenter_AddRef(IVMRImagePresenter9 *iface)
     return refcount;
 }
 
+static void default_presenter_free_device(struct default_presenter *presenter);
+
 static ULONG WINAPI VMR9_ImagePresenter_Release(IVMRImagePresenter9 *iface)
 {
     struct default_presenter *This = impl_from_IVMRImagePresenter9(iface);
@@ -2254,22 +2311,8 @@ static ULONG WINAPI VMR9_ImagePresenter_Release(IVMRImagePresenter9 *iface)
 
     if (!refcount)
     {
-        DWORD i;
-
+        default_presenter_free_device(This);
         IDirect3D9_Release(This->d3d9_ptr);
-
-        for (i = 0; i < This->num_surfaces; ++i)
-        {
-            IDirect3DSurface9 *surface = This->d3d9_surfaces[i];
-            if (surface)
-                IDirect3DSurface9_Release(surface);
-        }
-
-        if (This->d3d9_dev)
-            IDirect3DDevice9_Release(This->d3d9_dev);
-        free(This->d3d9_surfaces);
-        This->d3d9_surfaces = NULL;
-        This->num_surfaces = 0;
         free(This);
         return 0;
     }
@@ -2450,6 +2493,23 @@ static UINT d3d9_adapter_from_hwnd(IDirect3D9 *d3d9, HWND hwnd, HMONITOR *mon_ou
     return d3d9_adapter;
 }
 
+static void default_presenter_free_device(struct default_presenter *presenter)
+{
+    DWORD i;
+
+    for (i = 0; i < presenter->num_surfaces; ++i)
+    {
+        if (presenter->d3d9_surfaces[i])
+            IDirect3DSurface9_Release(presenter->d3d9_surfaces[i]);
+    }
+    free(presenter->d3d9_surfaces);
+    presenter->d3d9_surfaces = NULL;
+    presenter->num_surfaces = 0;
+    if (presenter->d3d9_dev)
+        IDirect3DDevice9_Release(presenter->d3d9_dev);
+    presenter->d3d9_dev = NULL;
+}
+
 static HRESULT WINAPI VMR9_SurfaceAllocator_InitializeDevice(IVMRSurfaceAllocator9 *iface,
         DWORD_PTR cookie, VMR9AllocationInfo *info, DWORD *numbuffers)
 {
@@ -2497,6 +2557,7 @@ static HRESULT WINAPI VMR9_SurfaceAllocator_InitializeDevice(IVMRSurfaceAllocato
         return VFW_E_DDRAW_CAPS_NOT_SUITABLE;
     }
 
+    default_presenter_free_device(This);
     This->d3d9_dev = device;
     IVMRSurfaceAllocatorNotify9_SetD3DDevice(This->SurfaceAllocatorNotify, This->d3d9_dev, This->hMon);
 
@@ -2511,6 +2572,7 @@ static HRESULT WINAPI VMR9_SurfaceAllocator_InitializeDevice(IVMRSurfaceAllocato
     {
         ERR("Failed to allocate surfaces, hr %#lx.\n", hr);
         IVMRSurfaceAllocator9_TerminateDevice(This->pVMR9->allocator, This->pVMR9->cookie);
+        default_presenter_free_device(This);
         return hr;
     }
 

@@ -141,6 +141,7 @@ static void igamecx_steam_fill_tree( NTSTATUS (*mk)( const char *, HANDLE * ),
                                      const char *cdll32, NTSTATUS *st_steam,
                                      NTSTATUS *st_active )
 {
+    const char *language = getenv( "IGAMECX_STEAM_LANGUAGE" );
     char path[256];
     HANDLE key = 0;
 
@@ -159,7 +160,7 @@ static void igamecx_steam_fill_tree( NTSTATUS (*mk)( const char *, HANDLE * ),
             snprintf( exe, sizeof(exe), "%s\\Steam.exe", spath );
             igamecx_reg_set_sz( key, "SteamExe", exe );
         }
-        igamecx_reg_set_sz( key, "Language", "english" );
+        igamecx_reg_set_sz( key, "Language", language && language[0] ? language : "english" );
         igamecx_reg_set_dword( key, "SteamPID", pid );
         igamecx_reg_set_dword( key, "Universe", 1 );
         NtClose( key );
@@ -446,9 +447,6 @@ void igamecx_steam_client_emu_seed(void)
     if (!igamecx_hkcu_create( "Software", &key )) NtClose( key );
     igamecx_steam_fill_tree( igamecx_hkcu_create, "Software", pid, spath,
                              cdll64, cdll32, &st_steam, &st_active );
-    if (!igamecx_hkcu_create( "Software\\Wow6432Node", &key )) NtClose( key );
-    igamecx_steam_fill_tree( igamecx_hkcu_create, "Software\\Wow6432Node", pid, spath,
-                             cdll64, cdll32, &st_steam32, &st_active32 );
 
     if (!igamecx_hklm_create( "Software", &key )) NtClose( key );
     igamecx_steam_fill_tree( igamecx_hklm_create, "Software", pid, spath,

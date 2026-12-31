@@ -1219,7 +1219,7 @@ static HRESULT WINAPI basic_video_GetCurrentImage(IBasicVideo *iface, LONG *size
 
     TRACE("window %p, size %p, image %p.\n", window, size, image);
 
-    if (!size || !image)
+    if (!size)
         return E_POINTER;
 
     return window->ops->get_current_image(window, size, image);
@@ -1323,4 +1323,84 @@ void video_window_cleanup(struct video_window *window)
         SendMessageW(window->hwnd, WM_QUARTZ_DESTROY, 0, 0);
         window->hwnd = NULL;
     }
+}
+
+static BYTE clamp_colour(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+HRESULT quartz_surface_to_dib(const BYTE *bits, LONG pitch, DWORD layout, unsigned int width, unsigned int height,
+        unsigned int surface_height, BITMAPINFOHEADER *header, BYTE *out)
+{
+    unsigned int x, y;
+
+    memset(header, 0, sizeof(*header));
+    header->biSize = sizeof(*header);
+    header->biWidth = width;
+    header->biHeight = height;
+    header->biPlanes = 1;
+    header->biBitCount = 32;
+    header->biSizeImage = width * height * 4;
+    if (!out)
+        return S_OK;
+
+    for (y = 0; y < height; ++y)
+    {
+        BYTE *dst = out + (size_t)(height - 1 - y) * width * 4;
+        const BYTE *src = bits + (size_t)y * pitch;
+
+        for (x = 0; x < width; ++x, dst += 4)
+        {
+            int l, u, v;
+
+            dst[3] = 0;
+            switch (layout)
+            {
+                case 32:
+                    memcpy(dst, src + x * 4, 3);
+                    continue;
+                case 24:
+                    memcpy(dst, src + x * 3, 3);
+                    continue;
+                case 16:
+                case 15:
+                {
+                    WORD p = ((const WORD *)src)[x];
+                    dst[0] = (p & 0x1f) * 255 / 31;
+                    dst[1] = layout == 16 ? ((p >> 5) & 0x3f) * 255 / 63 : ((p >> 5) & 0x1f) * 255 / 31;
+                    dst[2] = ((p >> (layout == 16 ? 11 : 10)) & 0x1f) * 255 / 31;
+                    continue;
+                }
+                case MAKEFOURCC('Y','U','Y','2'):
+                    l = src[x * 2]; u = src[(x & ~1) * 2 + 1]; v = src[(x & ~1) * 2 + 3];
+                    break;
+                case MAKEFOURCC('U','Y','V','Y'):
+                    l = src[x * 2 + 1]; u = src[(x & ~1) * 2]; v = src[(x & ~1) * 2 + 2];
+                    break;
+                case MAKEFOURCC('N','V','1','2'):
+                {
+                    const BYTE *uv = bits + (size_t)surface_height * pitch + (size_t)(y / 2) * pitch;
+                    l = src[x]; u = uv[x & ~1]; v = uv[(x & ~1) + 1];
+                    break;
+                }
+                case MAKEFOURCC('Y','V','1','2'):
+                {
+                    const BYTE *vp = bits + (size_t)surface_height * pitch;
+                    const BYTE *up = vp + (size_t)(surface_height / 2) * (pitch / 2);
+                    l = src[x];
+                    v = vp[(size_t)(y / 2) * (pitch / 2) + x / 2];
+                    u = up[(size_t)(y / 2) * (pitch / 2) + x / 2];
+                    break;
+                }
+                default:
+                    return VFW_E_INVALIDMEDIATYPE;
+            }
+            l = 298 * (l - 16) + 128; u -= 128; v -= 128;
+            dst[0] = clamp_colour((l + 516 * u) >> 8);
+            dst[1] = clamp_colour((l - 100 * u - 208 * v) >> 8);
+            dst[2] = clamp_colour((l + 409 * v) >> 8);
+        }
+    }
+    return S_OK;
 }

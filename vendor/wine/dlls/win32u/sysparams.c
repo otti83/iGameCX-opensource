@@ -7169,6 +7169,13 @@ int get_system_metrics( int index )
         return get_system_metrics( SM_CYMAXIMIZED ) - get_system_metrics( SM_CYMIN );
     case SM_CYKANJIWINDOW:
         return 0;
+    case SM_DIGITIZER:
+    case SM_MAXIMUMTOUCHES:
+    {
+        const char *env = getenv( "IGAMECX_TOUCH" );
+        if (!env || *env != '1') return 0;
+        return index == SM_DIGITIZER ? NID_INTEGRATED_TOUCH | NID_MULTI_INPUT | NID_READY : 10;
+    }
     case SM_MOUSEPRESENT:
         return 1;
     case SM_DEBUG:

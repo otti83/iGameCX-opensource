@@ -75,6 +75,7 @@ struct vmr7
     HMONITOR monitor;
     DWORD surface_count;
     DWORD surface_index;
+    IDirectDrawSurface7 *shown;
     DWORD_PTR cookie;
 
     HWND clipping_window;
@@ -281,6 +282,7 @@ static HRESULT vmr_render(struct strmbase_renderer *iface, IMediaSample *sample)
     }
 
     IDirectDrawSurface7_Unlock(info.lpSurf, NULL);
+    filter->shown = info.lpSurf;
 
     return IVMRImagePresenter_PresentImage(filter->presenter, filter->cookie, &info);
 }
@@ -468,6 +470,7 @@ static HRESULT vmr_connect(struct strmbase_renderer *iface, const AM_MEDIA_TYPE 
 
 static void deallocate_surfaces(struct vmr7 *filter)
 {
+    filter->shown = NULL;
     if (filter->mode && filter->allocator && filter->presenter)
     {
         for (DWORD i = 0; i < filter->surface_count; ++i)
@@ -571,10 +574,61 @@ static void vmr_get_default_rect(struct video_window *iface, RECT *rect)
     SetRect(rect, 0, 0, bitmap_header->biWidth, bitmap_header->biHeight);
 }
 
+static HRESULT vmr_copy_image(struct vmr7 *filter, BYTE **ret, LONG *size)
+{
+    DDSURFACEDESC2 desc = {.dwSize = sizeof(desc)};
+    BITMAPINFOHEADER header;
+    DWORD layout;
+    HRESULT hr;
+    BYTE *image;
+
+    *ret = NULL;
+    EnterCriticalSection(&filter->renderer.filter.stream_cs);
+    if (!filter->shown)
+        hr = VFW_E_WRONG_STATE;
+    else if (SUCCEEDED(hr = IDirectDrawSurface7_Lock(filter->shown, NULL, &desc, DDLOCK_READONLY | DDLOCK_WAIT, NULL)))
+    {
+        const BITMAPINFOHEADER *video = get_filter_bitmap_header(filter);
+        unsigned int width = min((DWORD)video->biWidth, desc.dwWidth), height = min((DWORD)abs(video->biHeight), desc.dwHeight);
+
+        layout = desc.ddpfPixelFormat.dwFlags & DDPF_FOURCC ? desc.ddpfPixelFormat.dwFourCC
+                : desc.ddpfPixelFormat.dwRGBBitCount == 16 && desc.ddpfPixelFormat.dwGBitMask == 0x3e0 ? 15
+                : desc.ddpfPixelFormat.dwRGBBitCount;
+        quartz_surface_to_dib(NULL, 0, layout, width, height, desc.dwHeight, &header, NULL);
+        if (!(image = CoTaskMemAlloc(sizeof(header) + header.biSizeImage)))
+            hr = E_OUTOFMEMORY;
+        else if (SUCCEEDED(hr = quartz_surface_to_dib(desc.lpSurface, desc.lPitch, layout, width, height, desc.dwHeight,
+                &header, image + sizeof(header))))
+        {
+            memcpy(image, &header, sizeof(header));
+            *ret = image;
+            *size = sizeof(header) + header.biSizeImage;
+        }
+        else
+            CoTaskMemFree(image);
+        IDirectDrawSurface7_Unlock(filter->shown, NULL);
+    }
+    LeaveCriticalSection(&filter->renderer.filter.stream_cs);
+    return hr;
+}
+
 static HRESULT vmr_get_current_image(struct video_window *iface, LONG *size, LONG *image)
 {
-    FIXME("stub!\n");
-    return E_NOTIMPL;
+    struct vmr7 *filter = impl_from_video_window(iface);
+    LONG needed = 0;
+    BYTE *copy;
+    HRESULT hr;
+
+    if (FAILED(hr = vmr_copy_image(filter, &copy, &needed)))
+        return hr;
+    if (image && *size < needed)
+        hr = E_OUTOFMEMORY;
+    else if (image)
+        memcpy(image, copy, needed);
+    else
+        *size = needed;
+    CoTaskMemFree(copy);
+    return hr;
 }
 
 static const struct video_window_ops window_ops =
@@ -1080,14 +1134,17 @@ static HRESULT WINAPI windowless_control_GetNativeVideoSize(IVMRWindowlessContro
         LONG *width, LONG *height, LONG *aspect_width, LONG *aspect_height)
 {
     struct vmr7 *filter = impl_from_IVMRWindowlessControl(iface);
-    const BITMAPINFOHEADER *bitmap_header = get_filter_bitmap_header(filter);
+    const BITMAPINFOHEADER *bitmap_header;
 
     TRACE("filter %p, width %p, height %p, aspect_width %p, aspect_height %p.\n",
             filter, width, height, aspect_width, aspect_height);
 
     if (!width || !height)
         return E_POINTER;
+    if (!filter->renderer.sink.pin.peer)
+        return VFW_E_NOT_CONNECTED;
 
+    bitmap_header = get_filter_bitmap_header(filter);
     *width = bitmap_header->biWidth;
     *height = bitmap_header->biHeight;
     if (aspect_width)
@@ -1204,8 +1261,14 @@ static HRESULT WINAPI windowless_control_DisplayModeChanged(IVMRWindowlessContro
 
 static HRESULT WINAPI windowless_control_GetCurrentImage(IVMRWindowlessControl *iface, BYTE **image)
 {
-    FIXME("iface %p, image %p, stub!\n", iface, image);
-    return E_NOTIMPL;
+    struct vmr7 *filter = impl_from_IVMRWindowlessControl(iface);
+    LONG size;
+
+    TRACE("filter %p, image %p.\n", filter, image);
+
+    if (!image)
+        return E_POINTER;
+    return vmr_copy_image(filter, image, &size);
 }
 
 static HRESULT WINAPI windowless_control_SetBorderColor(IVMRWindowlessControl *iface, COLORREF color)

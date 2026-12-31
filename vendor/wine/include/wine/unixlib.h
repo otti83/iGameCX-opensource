@@ -54,6 +54,14 @@ NTSYSAPI NTSTATUS ntdll_unmount_device( int fd, char *mount_point );
 
 NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
 
+#ifdef __APPLE__
+# define __wine_unix_setjmp _setjmp
+# define __wine_unix_longjmp _longjmp
+#else
+# define __wine_unix_setjmp setjmp
+# define __wine_unix_longjmp longjmp
+#endif
+
 #define __TRY \
     do { jmp_buf __jmp; \
          int __first = 1; \
@@ -66,7 +74,7 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
              ntdll_set_exception_jmp_buf( NULL ); \
              break; \
          } else { \
-             if (setjmp( __jmp )) { \
+             if (__wine_unix_setjmp( __jmp )) { \
                  do {
 
 #define __ENDTRY \

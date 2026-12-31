@@ -592,7 +592,7 @@ static HRESULT color_convert_init(struct color_convert *impl)
     video_frame_init_aperture(&impl->output_frame, &impl->output_format);
 
     av_opt_set(impl->context, "sws_flags", "neighbor", 0);
-    av_opt_set_int(impl->context, "threads", 0, 0);
+    av_opt_set_int(impl->context, "threads", 1, 0);
     av_opt_set_int(impl->context, "srcw", impl->input_frame.width, 0);
     av_opt_set_int(impl->context, "srch", impl->input_frame.height, 0);
     av_opt_set_pixel_fmt(impl->context, "src_format", impl->input_frame.format, 0);
@@ -953,6 +953,14 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     return S_OK;
 }
 
+static HRESULT sample_get_buffer(IMFSample *sample, IMFMediaBuffer **buffer)
+{
+    DWORD count;
+    if (SUCCEEDED(IMFSample_GetBufferCount(sample, &count)) && count == 1)
+        return IMFSample_GetBufferByIndex(sample, 0, buffer);
+    return IMFSample_ConvertToContiguousBuffer(sample, buffer);
+}
+
 static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
@@ -962,7 +970,7 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
 
     TRACE("converter %p, id %#lx, sample %p, flags %#lx.\n", impl, id, sample, flags);
 
-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer)))
+    if (FAILED(hr = sample_get_buffer(sample, &buffer)))
         return hr;
     if (SUCCEEDED(hr = MFCreateLegacyMediaBufferOnMFMediaBuffer(sample, buffer, 0, &dmo_buffer)))
     {
@@ -989,7 +997,7 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
     if (count != 1)
         return E_INVALIDARG;
 
-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(output->pSample, &buffer)))
+    if (FAILED(hr = sample_get_buffer(output->pSample, &buffer)))
         return hr;
     if (SUCCEEDED(hr = MFCreateLegacyMediaBufferOnMFMediaBuffer(output->pSample, buffer, 0,
             &dmo_output.pBuffer)))

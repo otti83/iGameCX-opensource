@@ -675,6 +675,12 @@ void WINAPI BTCpuSimulate(void)
     {
         NTSTATUS status = WOW64CPU_CALL( run, &run );
 
+        if (run.direct)
+        {
+            if (run.direct == IGX_DIRECT_RUNNING) run.result = status;
+            run.direct = 0;
+            continue;
+        }
         if (status)
         {
             ERR( "iGameCX: guest run failed: %#x — ending this thread. "

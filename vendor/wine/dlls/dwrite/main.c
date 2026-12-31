@@ -1544,6 +1544,32 @@ static HKEY open_fonts_key(void)
     return hkey;
 }
 
+static WCHAR *get_dos_font_path(const WCHAR *filename)
+{
+    WCHAR * (CDECL *get_dos_file_name)(const char *);
+    char *unix_name, *p;
+    WCHAR *dos, *ret = NULL;
+    int len;
+
+    if (filename[0] != '\\' || (filename[1] != '?' && filename[1] != '\\') || filename[2] != '?'
+            || filename[3] != '\\' || wcsnicmp(filename + 4, L"unix\\", 5))
+        return NULL;
+    get_dos_file_name = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_dos_file_name");
+    len = WideCharToMultiByte(CP_UTF8, 0, filename + 8, -1, NULL, 0, NULL, NULL);
+    if (!get_dos_file_name || !(unix_name = malloc(len)))
+        return NULL;
+    WideCharToMultiByte(CP_UTF8, 0, filename + 8, -1, unix_name, len, NULL, NULL);
+    for (p = unix_name; *p; p++)
+        if (*p == '\\') *p = '/';
+    if ((dos = get_dos_file_name(unix_name)))
+    {
+        ret = wcsdup(dos);
+        HeapFree(GetProcessHeap(), 0, dos);
+    }
+    free(unix_name);
+    return ret;
+}
+
 static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
 {
     unsigned int index = 0, value_size, max_name_count;
@@ -1615,6 +1641,14 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
                     value = ptrW;
                 }
 
+                {
+                    WCHAR *dos = get_dos_font_path(value);
+                    if (dos)
+                    {
+                        free(value);
+                        value = dos;
+                    }
+                }
                 paths[count++] = value;
                 value = NULL;
             }

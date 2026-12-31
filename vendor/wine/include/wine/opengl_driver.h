@@ -318,6 +318,7 @@ struct opengl_driver_funcs
     BOOL (*p_cleanup_thread)(void);
     BOOL broken_sharing;
     BOOL context_format;
+    BOOL bind_in_context;
 };
 
 #endif /* WINE_UNIX_LIB */

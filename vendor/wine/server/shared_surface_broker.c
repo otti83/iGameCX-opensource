@@ -20,15 +20,17 @@
 #include "request.h"
 #include "shared_surface.h"
 
-#if defined(__APPLE__) && TARGET_OS_OSX
+#ifdef __APPLE__
 
+#if TARGET_OS_OSX
 #include <bsm/libbsm.h>
+#include <servers/bootstrap.h>
+#endif
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <igamecx_shared_surface_mach.h>
 #include <poll.h>
 #include <pthread.h>
-#include <servers/bootstrap.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -56,6 +58,7 @@ struct broker_source
 static mach_port_t service_port;
 static int worker_socket;
 
+#if TARGET_OS_OSX
 uint64_t shared_surface_broker_id(void)
 {
     const unsigned char *p = (const unsigned char *)server_dir;
@@ -69,6 +72,13 @@ static void make_service_name( name_t name )
     snprintf( name, sizeof(name_t), IGX_SHARED_BROKER_NAME_FORMAT,
               (unsigned long long)shared_surface_broker_id() );
 }
+
+#else
+uint64_t shared_surface_broker_id(void)
+{
+    return service_port;
+}
+#endif
 
 static void source_destroy( struct object *obj )
 {
@@ -230,7 +240,11 @@ static void *broker_worker( void *arg )
             && MACH_MSGH_BITS_REMOTE( header->msgh_bits ) == MACH_MSG_TYPE_PORT_SEND
             && reply_port != MACH_PORT_NULL && reply_port != MACH_PORT_DEAD)
         {
+            #if TARGET_OS_OSX
             job.pid = audit_token_to_pid( trailer->msgh_audit );
+#else
+            job.pid = trailer->msgh_audit.val[5];
+#endif
             job.serial = serial++;
             if (header->msgh_id == IGX_SHARED_BROKER_CREATE
                 && header->msgh_size == sizeof(struct igx_shared_create_message)
@@ -305,17 +319,23 @@ static void *broker_worker( void *arg )
     return NULL;
 }
 
+#if TARGET_OS_OSX
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name,
                                            mach_port_t sp, uint64_t flags );
+#endif
 
 void init_shared_surface_broker(void)
 {
     struct broker_source *source;
     pthread_t thread;
+#if TARGET_OS_OSX
     mach_port_t bootstrap_port;
     name_t service_name;
+#endif
     int sockets[2];
+#if TARGET_OS_OSX
     make_service_name( service_name );
+#endif
     if (socketpair( AF_UNIX, SOCK_DGRAM, 0, sockets ) < 0)
         fatal_error( "shared surface broker socketpair: %s\n", strerror(errno) );
     fcntl( sockets[0], F_SETFL, O_NONBLOCK );
@@ -328,15 +348,22 @@ void init_shared_surface_broker(void)
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &service_port ) != KERN_SUCCESS
         || mach_port_insert_right( mach_task_self(), service_port, service_port,
                                    MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS
+#if TARGET_OS_OSX
         || task_get_bootstrap_port( mach_task_self(), &bootstrap_port ) != KERN_SUCCESS
-        || bootstrap_register2( bootstrap_port, service_name, service_port, 0 ) != KERN_SUCCESS)
+        || bootstrap_register2( bootstrap_port, service_name, service_port, 0 ) != KERN_SUCCESS
+#endif
+        )
         fatal_error( "shared surface Mach registration failed\n" );
+#if TARGET_OS_OSX
     mach_port_deallocate( mach_task_self(), bootstrap_port );
+#endif
     if (pthread_create( &thread, NULL, broker_worker, NULL ))
         fatal_error( "shared surface worker creation failed\n" );
     pthread_detach( thread );
+#if TARGET_OS_OSX
     if (getenv( "IGAMECX_SHARED_SURFACE_TRACE" ))
         fprintf( stderr, "[SHARE-BROKER] service=%s\n", service_name );
+#endif
 }
 
 #else

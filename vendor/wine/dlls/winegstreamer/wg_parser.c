@@ -26,6 +26,8 @@
 
 #include "config.h"
 
+#ifndef HAVE_FFMPEG
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1950,6 +1952,11 @@ static NTSTATUS wg_parser_destroy(void *args)
     return S_OK;
 }
 
+static NTSTATUS wg_vfw_unsupported(void *args)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
 #define X(name) [unix_ ## name] = name
@@ -2000,6 +2007,10 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     X(wg_muxer_push_sample),
     X(wg_muxer_read_data),
     X(wg_muxer_finalize),
+
+    [unix_wg_vfw_open] = wg_vfw_unsupported,
+    [unix_wg_vfw_decode] = wg_vfw_unsupported,
+    [unix_wg_vfw_close] = wg_vfw_unsupported,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_wg_funcs_count);
@@ -2397,8 +2408,14 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     X64(wg_muxer_push_sample),
     X64(wg_muxer_read_data),
     X(wg_muxer_finalize),
+
+    [unix_wg_vfw_open] = wg_vfw_unsupported,
+    [unix_wg_vfw_decode] = wg_vfw_unsupported,
+    [unix_wg_vfw_close] = wg_vfw_unsupported,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
 
 #endif  /* _WIN64 */
+
+#endif

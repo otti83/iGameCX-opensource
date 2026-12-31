@@ -1179,7 +1179,10 @@ static ULONG WINAPI video_renderer_sink_Release(IMFMediaSink *iface)
         if (renderer->mixer)
             IMFTransform_Release(renderer->mixer);
         if (renderer->presenter)
+        {
+            IMFVideoPresenter_ProcessMessage(renderer->presenter, MFVP_MESSAGE_ENDSTREAMING, 0);
             IMFVideoPresenter_Release(renderer->presenter);
+        }
         if (renderer->device_manager)
             IUnknown_Release(renderer->device_manager);
         if (renderer->clock)
@@ -1450,6 +1453,8 @@ static HRESULT WINAPI video_renderer_sink_Shutdown(IMFMediaSink *iface)
     else
     {
         renderer->flags |= EVR_SHUT_DOWN;
+        if (renderer->presenter)
+            IMFVideoPresenter_ProcessMessage(renderer->presenter, MFVP_MESSAGE_ENDSTREAMING, 0);
         /* Detach streams from the sink. */
         for (i = 0; i < renderer->stream_count; ++i)
         {
@@ -1725,6 +1730,7 @@ static void video_renderer_uninitialize(struct video_renderer *renderer)
 
     if (renderer->presenter)
     {
+        IMFVideoPresenter_ProcessMessage(renderer->presenter, MFVP_MESSAGE_ENDSTREAMING, 0);
         IMFVideoPresenter_Release(renderer->presenter);
         renderer->presenter = NULL;
     }

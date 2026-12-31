@@ -71,6 +71,55 @@ struct edit_line
     unsigned int           ctrl_mask;           /* mask for ctrl characters for completion */
 };
 
+struct cell
+{
+    WCHAR                  ch;
+    unsigned short         attr;
+    COLORREF               fg;
+    COLORREF               bg;
+};
+
+enum vt_parser
+{
+    VT_GROUND,
+    VT_ESCAPE,
+    VT_CHARSET,
+    VT_CSI,
+    VT_OSC,
+    VT_STRING
+};
+
+struct vt_cursor
+{
+    BOOL                   valid;
+    int                    x, y;
+    unsigned int           fg, bg;
+    BOOL                   bold, reverse, underline, graphics;
+};
+
+struct vt_state
+{
+    BOOL                   used;
+    enum vt_parser         state;
+    unsigned int           params[16];
+    unsigned int           param_count;
+    WCHAR                  prefix;
+    WCHAR                  intermediate;
+    WCHAR                  text[256];
+    unsigned int           text_len;
+    unsigned int           fg, bg;
+    BOOL                   bold, faint, reverse, underline, hidden;
+    BOOL                   graphics;
+    int                    margin_top;
+    int                    margin_bottom;
+    struct vt_cursor       cursor;
+    BOOL                   alternate;
+    struct cell           *main_data;
+    unsigned int           main_width, main_height;
+    RECT                   main_win;
+    struct vt_cursor       main_cursor;
+};
+
 struct console
 {
     HANDLE                 server;              /* console server handle */
@@ -111,6 +160,8 @@ struct console
     unsigned int           tty_cursor_y;
     unsigned int           tty_attr;            /* current tty char attributes */
     int                    tty_cursor_visible;  /* tty cursor visibility flag */
+    unsigned short         default_attr;
+    BOOL                   vt_cursor_keys;
 };
 
 struct screen_buffer
@@ -125,10 +176,15 @@ struct screen_buffer
     unsigned int           cursor_x;            /* position of cursor */
     unsigned int           cursor_y;            /* position of cursor */
     unsigned short         attr;                /* default fill attributes (screen colors) */
+    COLORREF               fg;
+    COLORREF               bg;
     unsigned short         popup_attr;          /* pop-up color attributes */
     unsigned int           max_width;           /* size (w-h) of the window given font size */
     unsigned int           max_height;
-    char_info_t           *data;                /* the data for each cell - a width x height matrix */
+    struct cell           *data;                /* the data for each cell - a width x height matrix */
+    char                   partial[4];
+    unsigned int           partial_len;
+    struct vt_state        vt;
     unsigned int           color_map[16];       /* color table */
     RECT                   win;                 /* current visible window on the screen buffer */
     struct font_info       font;                /* console font information */
@@ -139,12 +195,24 @@ struct screen_buffer
 NTSTATUS write_console_input( struct console *console, const INPUT_RECORD *records,
                               unsigned int count, BOOL flush );
 
+void write_key_char( struct console *console, WCHAR ch );
 void notify_screen_buffer_size( struct screen_buffer *screen_buffer );
 NTSTATUS change_screen_buffer_size( struct screen_buffer *screen_buffer, int new_width, int new_height );
+void new_line( struct screen_buffer *screen_buffer, RECT *update_rect );
+int put_char( struct screen_buffer *screen_buffer, int x, int y, WCHAR ch, BOOL wide );
+BOOL is_wide_char( struct console *console, WCHAR ch );
+void play_console_beep( struct console *console );
+NTSTATUS set_console_title( struct console *console, const WCHAR *in_title, size_t size );
+
+void vt_set_attr( struct screen_buffer *screen_buffer, unsigned int attr );
+void vt_leave_alternate( struct screen_buffer *screen_buffer );
+void vt_write( struct screen_buffer *screen_buffer, const WCHAR *buffer, size_t len, RECT *update );
+BOOL vt_key( struct console *console, unsigned int vk, unsigned int state );
 
 /* window.c */
 void update_console_font( struct console *console, const WCHAR *face_name, size_t face_name_size,
-                          unsigned int height, unsigned int weight );
+                          unsigned int width, unsigned int height, unsigned int weight );
+void show_window( struct console *console, int cmd );
 BOOL init_window( struct console *console );
 void init_message_window( struct console *console );
 void update_window_region( struct console *console, const RECT *update );

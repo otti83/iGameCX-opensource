@@ -2969,10 +2969,13 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     free( fd->nt_name );
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
-    fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
+    if (!(fd->unix_name = realpath( name, NULL )))
+    {
+        fd->unix_name = name;
+        name = NULL;
+    }
+    fd->closed->unix_name = fd->unix_name;
     free( name );
-    if (!fd->unix_name)
-        set_error( STATUS_NO_MEMORY );
     return;
 
 failed:

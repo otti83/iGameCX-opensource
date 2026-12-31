@@ -257,6 +257,8 @@ static PCRYPTPROV CRYPT_LoadProvider(PCWSTR pImage)
 	provider->pVTable->pbContextInfo = NULL;
 	provider->pVTable->cbContextInfo = 0;
 	provider->pVTable->pszProvName = NULL;
+
+	LdrAddRefDll( LDR_ADDREF_DLL_PIN, provider->hModule );
 	return provider;
 
 error:

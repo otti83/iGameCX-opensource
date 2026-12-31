@@ -659,6 +659,10 @@ static void d3dkmt_init_vulkan(void)
         .has_VK_KHR_external_fence_capabilities = 1,
     };
 
+#ifdef __APPLE__
+    (void)extensions;
+    return;
+#endif
     d3dkmt_vulkan_instance = vulkan_instance_create( &extensions );
     if (!d3dkmt_vulkan_instance) WARN( "Failed to create the vulkan instance\n" );
 }

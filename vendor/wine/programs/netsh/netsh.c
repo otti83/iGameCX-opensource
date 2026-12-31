@@ -29,5 +29,5 @@ int __cdecl wmain(int argc, WCHAR *argv[])
         WINE_FIXME(" %s", wine_dbgstr_w(argv[i]));
     WINE_FIXME("\n");
 
-    return 0;
+    return argc > 1 && (!wcsicmp( argv[1], L"advfirewall" ) || !wcsicmp( argv[1], L"firewall" )) ? 0 : 1;
 }

@@ -26,6 +26,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 #include "ntstatus.h"
 #include "winternl.h"
@@ -339,6 +341,32 @@ static void create_session( unsigned int id )
     free( id_strW );
 }
 
+static void create_drive_links( struct directory *dir )
+{
+    char path[] = "dosdevices/a:";
+    char target[] = "\\Device\\HarddiskVolume00";
+    struct unicode_str name, dest;
+    unsigned int volume = 1;
+    WCHAR *nameW, *destW;
+    struct stat st;
+
+    for (path[11] = 'a'; path[11] <= 'z'; path[11]++)
+    {
+        char drive[] = { path[11] - 'a' + 'A', ':', 0 };
+
+        if (path[11] != 'c' && path[11] != 'z' &&
+            (config_dir_fd == -1 || fstatat( config_dir_fd, path, &st, 0 ))) continue;
+        snprintf( target + sizeof("\\Device\\HarddiskVolume") - 1, 3, "%u", volume++ );
+        if (!(nameW = ascii_to_unicode_str( drive, &name ))) continue;
+        if ((destW = ascii_to_unicode_str( target, &dest )))
+        {
+            release_object( create_symlink( &dir->obj, name, OBJ_PERMANENT, dest, NULL ));
+            free( destW );
+        }
+        free( nameW );
+    }
+}
+
 void init_directories( struct fd *intl_fd )
 {
     /* Directories */
@@ -469,6 +497,7 @@ void init_directories( struct fd *intl_fd )
     release_object( create_symlink( &dir_global->obj, link_conin_str, OBJ_PERMANENT, link_currentin_str, NULL ));
     release_object( create_symlink( &dir_global->obj, link_conout_str, OBJ_PERMANENT, link_currentout_str, NULL ));
     release_object( create_symlink( &dir_global->obj, link_con_str, OBJ_PERMANENT, link_console_str, NULL ));
+    create_drive_links( dir_global );
 
     /* events */
     for (i = 0; i < ARRAY_SIZE( kernel_events ); i++)
